@@ -8,9 +8,29 @@ from app.backend.app.repository._rows import (
     export_row_to_record,
     revision_row_to_record,
 )
+from app.backend.app.repository._utils import decode_json_value
 
 
 class _HistoryMixin(_BackendCore):
+    def get_comparison_run(self, project_id: str, run_id: str | None = None) -> dict[str, Any] | None:
+        run = self.get_latest_analysis_run(project_id) if run_id is None else self.get_analysis_run(project_id, run_id)
+        if run is None:
+            return None
+        # The analysis stores the baseline and MDE, but variance and exposure per user
+        # belong to the project revision that was active when the analysis was saved.
+        with self._transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT payload_json FROM project_revisions
+                WHERE project_id = ? AND created_at <= ?
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                """,
+                (project_id, run["created_at"]),
+            ).fetchone()
+        if row is not None:
+            run["design_metrics"] = decode_json_value(row["payload_json"]).get("metrics", {})
+        return run
+
     def get_project_history(
         self,
         project_id: str,

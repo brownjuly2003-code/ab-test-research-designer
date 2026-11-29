@@ -1,75 +1,13 @@
 # Changelog
 
-## [Unreleased]
+## Trialmark preview · 2026-11-29.1
 
-### Security
+Experimental prerelease. Bundle and CLI interfaces may change.
 
-- backend dev lock: `pypdf` raised from `6.14.2` to `6.16.1` in
-  `app/backend/requirements-dev.in` and the recompiled hashed
-  `requirements-dev.txt`, clearing the six advisories the audit reported against
-  `6.14.2` (PYSEC-2026-3655, PYSEC-2026-3656, CVE-2026-82398, CVE-2026-84309,
-  CVE-2026-84310, CVE-2026-84311). `6.16.1` is the lowest published version that
-  clears all six. `pypdf` is a dev/test-only dependency: `requirements.in`, the
-  runtime lock, and the Docker image are untouched.
-- frontend: `nanoid` `3.3.16` → `3.3.18` (GHSA-2v37-7h3g-55p8, reached through
-  `vite` → `postcss`) and `undici` `7.28.0` → `7.29.1` (GHSA-8xcm-r25x-g524,
-  GHSA-4cwx-7wf7-3272, GHSA-m8rv-5g2x-5cg5, GHSA-jr45-8vmc-qm54,
-  GHSA-v3r7-h72x-cjcm, reached through `jsdom`). Both fixed versions sit inside
-  the ranges their dependents already declare, so this is a `package-lock.json`
-  refresh with no `package.json` change and no new `overrides` entry.
-- docs-site: `astro` `7.1.5` → `7.3.2` (GHSA-26w7-cxv4-gfx2, critical remote
-  code execution through AVIF image optimization; GHSA-376h-93r7-7g6f,
-  authorization bypass from a missing path-segment boundary check when stripping
-  the configured base), `sharp` `0.35.3` → `0.35.4` (GHSA-rgj7-g3m4-5g8c,
-  libheif), `js-yaml` `4.3.0` → `4.3.2` (GHSA-5p4m-2wfm-xmqj,
-  GHSA-2883-xcg3-v3hh), and `nanoid` `3.3.12` → `3.3.18` (GHSA-28wg-ghj8-5hjv,
-  GHSA-2v37-7h3g-55p8). `postcss` came along in range at `8.5.19` → `8.5.28`, so
-  `docs-site` now reports zero vulnerabilities at any severity rather than only
-  above the gate threshold.
-- docs-site `overrides.svgo` raised from `4.0.2` to `4.1.0`. The exact `4.0.2`
-  pin was added in v1.3.1 to fix GHSA-2p49-hgcm-8545, and that pinned version is
-  itself covered by GHSA-w27v-7q3p-w38r and GHSA-4vpr-x523-8j87: a pin taken to
-  clear one advisory became the reported vulnerable version under a later one.
-  The override is raised rather than dropped so `svgo` stays exactly pinned
-  across lock refreshes: `astro` `7.3.2` declares `svgo: ^4.0.1` and resolves
-  without any override, but a floating range could re-adopt a then-vulnerable
-  `4.x` on the next refresh. This is the raise-don't-drop rule in
-  `docs/specs/dependency-audit-gate.md`.
-- eslint-toolchain (`app/frontend/eslint-toolchain`): `brace-expansion` `5.0.8` →
-  `5.0.9` (GHSA-rgw5-rvv9-x895) and `js-yaml` `4.3.0` → `4.3.2`
-  (GHSA-5p4m-2wfm-xmqj, GHSA-2883-xcg3-v3hh). The `5.0.8` value was itself an
-  `overrides` pin added in v1.3.1 to clear GHSA-mh99-v99m-4gvg / CVE-2026-14257,
-  and GHSA-rgw5-rvv9-x895 reports that version as bypassing that very
-  mitigation — the second instance in this run of a pin becoming the vulnerable
-  version (`svgo` above was the first), so the override is raised to `5.0.9`
-  rather than dropped, and `brace-expansion-compat-preflight.cjs` moves its
-  `EXPECTED_BE_VERSION` constant with it. `js-yaml` is transitive through
-  `eslint` and was reached by a lockfile refresh, with no new `overrides` entry.
-  This tree is separately locked — its own `package.json`, `package-lock.json`
-  and `overrides` — and **no CI step audited it before this change**, so
-  `app/frontend`'s audit said nothing about it and its advisories were visible
-  only as Dependabot alerts on the default branch. A fourth step now audits it
-  in `dependency-audit`, appended **last** on purpose: the job's steps run
-  sequentially and the first failure ends the job, so a failure in the newly
-  gated tree cannot mask the three trees restored earlier in this run.
-- One advisory is deliberately left unfixed. `@vitest/mocker`
-  (GHSA-82fw-gwwq-j7x9) in `app/frontend` is moderate, below the CI
-  `--audit-level=high` threshold, and its only fix moves `vitest` to `4.1.11`,
-  outside the exact `4.1.10` pin the frontend declares; it stays reported rather
-  than forced. `npm audit` surfaces it on three package nodes (`vitest`,
-  `@vitest/mocker`, `@vitest/coverage-v8`), but they are one advisory, not
-  three. The `postcss` advisory previously expected to join it did **not** need
-  this treatment — it was fixed in range as part of the docs-site work above, so
-  `@vitest/mocker` is the only one left open in the whole run.
-- All four audit commands — `python -m pip_audit -r app/backend/requirements-dev.txt`,
-  `npm audit --audit-level=high` in `app/frontend`, the same in `docs-site`, and
-  the same in `app/frontend/eslint-toolchain` — have now been observed exiting 0
-  on one and the same working tree, which is the acceptance
-  `docs/specs/dependency-audit-gate.md` requires. That spec, added alongside the
-  backend fix, records the standing contract for the gate: it covers four
-  separately locked dependency trees, its steps run sequentially so an earlier
-  failure hides the later ones, and advisories are cleared by upgrading rather
-  than by suppression.
+- Freeze an experiment protocol, validate aggregate inputs, run an analysis, and record a human decision from the CLI or Workbench. A portable `.tmk` bundle binds the protocol, data source, estimates and decision.
+- Inspect ABX 0.1 bundles offline, verify lineage and optional signatures, and replay supported binary statistics. The conformance corpus includes valid and invalid examples.
+- Sequential reads enforce calibrated per-look sample floors on supported designs. The statistical oracle checks reference results, including group-sequential boundaries and multi-covariate CUPED.
+- Observed-results and survival analyses include more precise interval and Cox estimates. The audit viewer keeps entries and errors scoped to the active filter.
 
 ## [1.3.1] - 2026-07-30
 

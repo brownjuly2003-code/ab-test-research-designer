@@ -1,14 +1,19 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { t } from "../../i18n";
 import type { DecisionReadoutResponse, DecisionReason } from "../../lib/api";
-import { apiUrl } from "../../lib/experiment";
+import { formatPValue } from "../../lib/formatNumber";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { useProjectStore } from "../../stores/projectStore";
 import Icon from "../Icon";
-import { buildApiRequestHeaders, formatCappedProbabilityPercent, getDisplayedAnalysis } from "./resultsShared";
+import { formatEffect } from "./formatEffect";
+import { fetchExperimentResult, formatCappedProbabilityPercent, formatSampleProgress, getDisplayedAnalysis } from "./resultsShared";
 
 type Verdict = DecisionReadoutResponse["verdict"];
+type CopyAttempt = {
+  readout: DecisionReadoutResponse;
+  status: "pending" | "copied" | "failed";
+};
 
 // The execution surface has no shared "pill" colour modifiers, so the traffic light leans on the
 // semantic colour tokens directly (colour + text label, never colour alone).
@@ -33,13 +38,14 @@ function formatSignedPercent(value: number | null | undefined): string {
   return `${value > 0 ? "+" : ""}${value.toFixed(2)}%`;
 }
 
-function formatFraction(fraction: number | null | undefined): string {
-  // information_fraction is a fraction of the planned sample in [0, 1]; unlike a Bayesian
-  // win probability it can legitimately reach exactly 100% and shouldn't be capped.
-  if (fraction == null) {
-    return "—";
-  }
-  return `${(fraction * 100).toFixed(2)}%`;
+function assessmentNote(readout: DecisionReadoutResponse): string | undefined {
+  if (readout.decision_status === "not_evaluable") return t("results.decision.notEvaluable");
+}
+
+function policySourceLabel(source: string): string {
+  if (source === "design_mde_pct") return t("results.decision.sourceDesignMde");
+  if (source === "explicit") return t("results.decision.sourceExplicit");
+  return source;
 }
 
 export default function DecisionReadoutSection() {
@@ -50,20 +56,20 @@ export default function DecisionReadoutSection() {
   const activeProjectId = useProjectStore((state) => state.activeProjectId);
 
   const displayedAnalysis = getDisplayedAnalysis(selectedHistoryAnalysis, analysisResult);
+  if (!displayedAnalysis?.report) {
+    return null;
+  }
   const experimentId = selectedHistoryProjectId ?? resultsProjectId ?? activeProjectId;
-  const variantNames = displayedAnalysis?.report?.experiment_design?.variants.map((variant) => variant.name) ?? [];
+  const variantNames = displayedAnalysis.report.experiment_design?.variants.map((variant) => variant.name) ?? [];
+  return <DecisionReadoutCard key={experimentId ?? undefined} experimentId={experimentId} variantNames={variantNames} />;
+}
 
+function DecisionReadoutCard({ experimentId, variantNames }: { experimentId: string | null; variantNames: string[] }) {
   const [decision, setDecision] = useState<DecisionReadoutResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    setDecision(null);
-    setError("");
-    setLoading(false);
-    setCopied(false);
-  }, [experimentId]);
+  const [copyAttempt, setCopyAttempt] = useState<CopyAttempt | null>(null);
+  const metricType = decision?.policy?.metric_type;
 
   async function refresh(): Promise<void> {
     if (!experimentId) {
@@ -71,18 +77,9 @@ export default function DecisionReadoutSection() {
     }
     setLoading(true);
     setError("");
-    setCopied(false);
+    setCopyAttempt(null);
     try {
-      const response = await fetch(apiUrl(`/api/v1/experiments/${encodeURIComponent(experimentId)}/decision`), {
-        method: "GET",
-        headers: buildApiRequestHeaders()
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        const detail = typeof body.detail === "string" ? body.detail : t("results.decision.serviceUnavailable");
-        throw new Error(detail);
-      }
-      setDecision(body as DecisionReadoutResponse);
+      setDecision(await fetchExperimentResult(experimentId, "decision", t("results.decision.serviceUnavailable")));
     } catch (requestError) {
       setDecision(null);
       setError(requestError instanceof Error ? requestError.message : t("results.decision.serviceUnavailable"));
@@ -97,15 +94,35 @@ export default function DecisionReadoutSection() {
 
   function renderReason(kind: "reason" | "blocker", item: DecisionReason): string {
     const params = item.params ?? {};
+    const arm = params.arm != null ? armName(Number(params.arm)) : "";
+    const p = formatPValue(params.p_value as number | undefined, "comparison");
+    if (kind === "reason" && (item.code === "significant_win" || item.code === "significant_loss")
+        && params.effect_relative == null) {
+      if (typeof params.effect_absolute === "number") {
+        return t(`results.decision.reason.${item.code}_absolute`, {
+          arm, p, effect: formatEffect(params.effect_absolute, metricType, "percentagePoints")
+        });
+      }
+      return item.code === "significant_win"
+        ? t("results.decision.reason.significant_win_p_only", { arm, p })
+        : t("results.decision.reason.significant_loss_without_effect", { arm });
+    }
+    if (kind === "blocker" && item.code === "guardrail_breach" && Array.isArray(params.arms) && params.arms.length) {
+      return t("results.decision.blocker.guardrail_breach_arms", {
+        metric: params.metric, arms: params.arms.map(armName)
+      });
+    }
     return t(`results.decision.${kind}.${item.code}`, {
-      arm: params.arm != null ? armName(Number(params.arm)) : "",
+      arm,
+      floor: params.floor == null ? "" : String(params.floor),
       effect: formatSignedPercent(params.effect_relative as number | undefined),
-      p: formatNumber(params.p_value as number | undefined, 4),
+      p,
       probability: formatCappedProbabilityPercent(params.probability as number | undefined),
-      fraction: formatFraction(params.information_fraction as number | undefined),
-      mwe: formatNumber(params.mwe as number | undefined, 4),
-      ci_lower: formatNumber(params.ci_lower as number | undefined, 4),
-      ci_upper: formatNumber(params.ci_upper as number | undefined, 4),
+      threshold: formatCappedProbabilityPercent(params.probability_threshold as number | undefined),
+      fraction: formatSampleProgress(params.information_fraction as number | undefined),
+      mwe: formatEffect(params.mwe as number | undefined, metricType, "percentagePoints"),
+      ci_lower: formatEffect(params.ci_lower as number | undefined, metricType, "percentagePoints"),
+      ci_upper: formatEffect(params.ci_upper as number | undefined, metricType, "percentagePoints"),
       metric: params.metric != null ? String(params.metric) : ""
     });
   }
@@ -120,6 +137,8 @@ export default function DecisionReadoutSection() {
     ];
     const blockers = readout.blockers ?? [];
     const reasons = readout.reasons ?? [];
+    const note = assessmentNote(readout);
+    if (note) lines.push("", note);
     if (blockers.length > 0) {
       lines.push("", `## ${t("results.decision.blockersTitle")}`);
       blockers.forEach((blocker) => lines.push(`- ${renderReason("blocker", blocker)}`));
@@ -133,12 +152,16 @@ export default function DecisionReadoutSection() {
 
   async function copyMarkdown(readout: DecisionReadoutResponse): Promise<void> {
     const markdown = buildMarkdown(readout);
+    const attempt: CopyAttempt = { readout, status: "pending" };
+    setCopyAttempt(attempt);
+    let status: "copied" | "failed";
     try {
-      await navigator.clipboard?.writeText(markdown);
-      setCopied(true);
+      await navigator.clipboard.writeText(markdown);
+      status = "copied";
     } catch {
-      setCopied(false);
+      status = "failed";
     }
+    setCopyAttempt((current) => current === attempt ? { readout, status } : current);
   }
 
   function downloadMarkdown(readout: DecisionReadoutResponse): void {
@@ -153,11 +176,8 @@ export default function DecisionReadoutSection() {
     window.URL.revokeObjectURL(objectUrl);
   }
 
-  if (!displayedAnalysis?.report) {
-    return null;
-  }
-
   const verdictColors = decision ? VERDICT_COLORS[decision.verdict] : null;
+  const copyStatus = copyAttempt?.readout === decision ? copyAttempt.status : null;
   const blockers = decision?.blockers ?? [];
   const reasons = decision?.reasons ?? [];
 
@@ -193,8 +213,8 @@ export default function DecisionReadoutSection() {
               decision.policy.minimum_worthwhile_effect != null ? (
                 <span>
                   {t("results.decision.policyMwe", {
-                    mwe: formatNumber(decision.policy.minimum_worthwhile_effect, 4),
-                    source: decision.policy.mwe_source
+                    mwe: formatEffect(decision.policy.minimum_worthwhile_effect, metricType, "percentagePoints"),
+                    source: policySourceLabel(decision.policy.mwe_source)
                   })}
                 </span>
               ) : (
@@ -240,7 +260,7 @@ export default function DecisionReadoutSection() {
             </span>
           </div>
 
-          <p className="muted">{t(`results.decision.verdictHint.${decision.verdict}`)}</p>
+          <p className="muted">{assessmentNote(decision) ?? t(`results.decision.verdictHint.${decision.verdict}`)}</p>
 
           {blockers.length > 0 ? (
             <div style={{ display: "grid", gap: "6px" }}>
@@ -268,11 +288,14 @@ export default function DecisionReadoutSection() {
 
           <div className="actions" style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
             <button className="btn ghost" type="button" onClick={() => void copyMarkdown(decision)}>
-              {copied ? t("results.decision.export.copied") : t("results.decision.export.copy")}
+              {copyStatus === "copied" ? t("results.decision.export.copied") : t("results.decision.export.copy")}
             </button>
             <button className="btn ghost" type="button" onClick={() => downloadMarkdown(decision)}>
               {t("results.decision.export.download")}
             </button>
+            <span role="status" className="muted">
+              {copyStatus === "failed" && t("results.decision.export.copyFailed")}
+            </span>
           </div>
         </div>
       ) : null}

@@ -35,7 +35,8 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => {
 
   const syncPersistedProject: SyncPersistedProject = (
     record: ProjectRecordResponse,
-    serializedPayloadFallback: string
+    serializedPayloadFallback: string,
+    dirtyState
   ) => {
     const savedProjectId = typeof record.id === "string" ? record.id : null;
     const savedProject = toSavedProject(record);
@@ -45,7 +46,7 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => {
     applyStoreUpdate((state) => ({
       activeProjectId: savedProjectId,
       savedProjectSnapshot: persistedSnapshot,
-      dirtyState: {
+      dirtyState: dirtyState ?? {
         currentSerializedForm: persistedSnapshot,
         savedSerializedForm: persistedSnapshot
       },

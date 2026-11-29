@@ -13,6 +13,10 @@ from app.backend.app.schemas.api._experiment import (
     PLANNED_TESTS_BY_METRIC_TYPE,
     _validate_cluster_params,
 )
+from app.backend.app.stats.sequential import (
+    MAX_SEQUENTIAL_LOOKS,
+    sequential_sample_size_inflation,
+)
 
 
 class CalculationRequest(BaseModel):
@@ -66,6 +70,24 @@ class CalculationRequest(BaseModel):
             raise ValueError(translate("errors.schemas.traffic_split_length"))
         if any(weight <= 0 for weight in self.traffic_split):
             raise ValueError(translate("errors.schemas.traffic_split_positive"))
+        return self
+
+    @model_validator(mode="after")
+    def validate_sequential_power(self) -> "CalculationRequest":
+        if self.n_looks > 1:
+            # n_looks stays le=100 in the field so stored projects still load;
+            # sizing supports 20 looks, and the service's ValueError was a 400.
+            if self.n_looks > MAX_SEQUENTIAL_LOOKS:
+                raise ValueError(
+                    f"n_looks must be between 1 and {MAX_SEQUENTIAL_LOOKS}, got {self.n_looks}"
+                )
+            # The analytic K=1 control validates the same domain (positive fixed
+            # drift, validated alpha'/power range) without constructing a
+            # sequential design. Its ValueError becomes the existing
+            # request-validation 422 before the calculation service.
+            sequential_sample_size_inflation(
+                1, self.alpha / (self.variants_count - 1), self.power,
+            )
         return self
 
     @model_validator(mode="after")
@@ -284,6 +306,12 @@ class BanditRegretPoint(BaseModel):
 
 
 class BanditSimulationResponse(BaseModel):
+    """The best-arm index identifies the first arm with the highest input rate.
+    Its allocation is the share for that arm alone. The probability scores a
+    recommendation by final visit count across simulations. Any arm with the
+    highest rate counts as optimal, and tied visit counts split credit evenly.
+    """
+
     arm_allocation: list[float]
     best_arm_index: int
     best_arm_allocation: float
@@ -384,6 +412,9 @@ class CalculationSummaryResponse(BaseModel):
     mde_pct: float
     mde_absolute: float
     alpha: float
+    # Per-comparison alpha the sample size was computed for: alpha / (variants - 1) under the
+    # Bonferroni correction, alpha itself with two variants. None in analyses stored earlier.
+    adjusted_alpha: float | None = None
     power: float
     # Resolved planned analysis method the sample size was computed for ("z_test" when the request
     # did not name one). The margin echoes are populated only for a TOST equivalence plan.
@@ -421,6 +452,10 @@ class CalculationResponse(BaseModel):
     sequential_boundaries: list[dict[str, Any]] | None = None
     sequential_inflation_factor: float | None = None
     sequential_adjusted_sample_size: int | None = None
+    # The plan with interim looks: all variants and the days to reach the sequential maximum.
+    # ``results`` stays the fixed-horizon design.
+    sequential_total_sample_size: int | None = None
+    sequential_duration_days: int | None = None
     cuped_std: float | None = None
     cuped_sample_size_per_variant: int | None = None
     cuped_variance_reduction_pct: float | None = None

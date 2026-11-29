@@ -11,6 +11,9 @@ structural guards (validation, observation cap), the service response shape (Wal
 (round-trip, RU localization, Cox-with-additional-arms → 422, degenerate → 400).
 """
 
+import math
+from statistics import NormalDist
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -72,6 +75,19 @@ def test_all_censored_returns_none() -> None:
     )
 
 
+@pytest.mark.parametrize("control_size,treatment_size", [(2, 5000), (5000, 2)])
+def test_equal_event_fractions_in_unequal_tied_risk_sets(control_size: int, treatment_size: int) -> None:
+    # Exactly half of each arm has an event at time 1, so the Efron score at beta=0 is zero.
+    def arm(size: int) -> tuple[list[float], list[bool]]:
+        half = size // 2
+        return [1.0] * half + [2.0] * half, [True] * half + [False] * half
+
+    result = cox_ph_treatment_effect(*arm(control_size), *arm(treatment_size))
+    assert result is not None
+    assert result["hazard_ratio"] == pytest.approx(1.0, abs=1e-12)
+    assert result["p_value"] == pytest.approx(1.0, abs=1e-12)
+
+
 def test_monotone_likelihood_returns_none() -> None:
     # Every event in the control arm while the treatment arm outlives them all: β̂ → −∞.
     assert (
@@ -121,7 +137,7 @@ def test_service_populates_hazard_ratio_fields() -> None:
     # chi_square carries the Wald z² on 1 df for the Cox branch.
     assert response.chi_square == pytest.approx(14.5326, abs=1e-4)
     assert response.degrees_of_freedom == 1
-    assert response.p_value == pytest.approx(0.000138, abs=1e-6)
+    assert response.p_value == pytest.approx(0.0001377538, abs=1e-9)
     assert response.fh_rho is None and response.fh_gamma is None
 
 
@@ -182,6 +198,154 @@ def test_endpoint_cox_round_trip() -> None:
     assert body["chi_square"] == pytest.approx(14.5326, abs=1e-4)
     assert body["is_significant"] is True
     assert "hazard ratio" in body["interpretation"].lower()
+    assert "two-sided p-value" in body["interpretation"].lower()
+
+
+@pytest.mark.parametrize(("alpha", "level"), [
+    (0.0646, "93.54"),
+    (0.012345678901234567, "98.7654321098765433"),
+    (0.001, "99.9"),
+    (0.1, "90"),
+])
+def test_endpoint_cox_confidence_level_matches_requested_alpha(alpha: float, level: str) -> None:
+    response = TestClient(create_app()).post("/api/v1/results/survival", json={**_cox_payload(), "alpha": alpha})
+    assert response.status_code == 200
+    assert f"({level}% CI " in response.json()["interpretation"]
+
+
+@pytest.mark.parametrize("swap_arms", [False, True])
+def test_endpoint_cox_unequal_risk_sets_have_finite_estimate(swap_arms: bool) -> None:
+    # At the two event times the risk sets have sizes (200, 2) and (100, 1).
+    # One event per arm gives score 1 - 2*HR/(100 + HR), with information 1/2 at HR=100.
+    control = {
+        "durations": [1] * 100 + [2] + [3] * 99,
+        "events_observed": [False] * 100 + [True] + [False] * 99,
+    }
+    treatment = {"durations": [1, 3], "events_observed": [True, False]}
+    if swap_arms:
+        control, treatment = treatment, control
+    response = TestClient(create_app()).post("/api/v1/results/survival", json={
+        "test_type": "cox", "control_arm": control, "treatment_arm": treatment,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["hazard_ratio"] == pytest.approx(0.01 if swap_arms else 100.0, rel=1e-10)
+    assert body["log_hazard_ratio_se"] == pytest.approx(math.sqrt(2), abs=1e-6)
+    assert body["p_value"] == pytest.approx(math.erfc(math.log(100) / 2), rel=1e-10)
+
+
+@pytest.mark.parametrize("alpha,level,significant", [
+    (0.0600475, "93.99525", False),
+    (0.06004852, "93.995148", False),
+    (0.0600495, "93.99505", True),
+])
+@pytest.mark.parametrize("swap_arms", [False, True])
+def test_endpoint_cox_interval_near_one(alpha, level, significant, swap_arms) -> None:
+    # Five tied events versus one. Swapping the arms moves the near-null limit
+    # from the upper end to the lower end of the interval.
+    control = {"durations": [1] * 5 + [2], "events_observed": [True] * 5 + [False]}
+    treatment = {"durations": [1] + [2] * 5, "events_observed": [True] + [False] * 5}
+    if swap_arms:
+        control, treatment = treatment, control
+    fit = cox_ph_treatment_effect(
+        control["durations"], control["events_observed"],
+        treatment["durations"], treatment["events_observed"], alpha=alpha,
+    )
+    assert fit is not None
+    response = TestClient(create_app()).post(
+        "/api/v1/results/survival",
+        json={"test_type": "cox", "control_arm": control, "treatment_arm": treatment, "alpha": alpha},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["is_significant"] is significant
+    assert body["hazard_ratio_ci_lower"] == fit["hr_ci_lower"]
+    assert body["hazard_ratio_ci_upper"] == fit["hr_ci_upper"]
+    assert body["hazard_ratio"] == fit["hazard_ratio"]
+    beta = body["log_hazard_ratio"]
+    margin = -NormalDist().inv_cdf(alpha / 2) * body["log_hazard_ratio_se"]
+    interval = [math.exp(beta - margin), math.exp(beta + margin)]
+    assert (interval[0] < 1 < interval[1]) is (not significant)
+    assert interval == pytest.approx([body["hazard_ratio_ci_lower"], body["hazard_ratio_ci_upper"]], rel=1e-13)
+    assert f"({level}% CI " in body["interpretation"]
+    limits = body["interpretation"].split("% CI ")[1].split(")")[0].split(" – ")
+    lower, upper = map(float, limits)
+    assert lower != 1 and upper != 1
+    assert (lower < 1 < upper) is (not significant)
+    if significant:
+        assert (lower > 1) is swap_arms
+
+
+@pytest.mark.parametrize(("alpha", "expected_significant", "expected_upper"), [
+    (0.0600485664658116, False, 1.0000000000000002),
+    (0.06004856646581168, True, 0.9999999999999996),
+])
+def test_endpoint_cox_wald_threshold_is_invariant_to_arm_order(
+    alpha: float, expected_significant: bool, expected_upper: float,
+) -> None:
+    # At time 1 the Efron risk weights before applying HR are 36-5j and 36-j, j=0..5.
+    # Solving the score at 60 decimal digits gives p=0.06004856646581162946132.
+    control = {"durations": [1] * 5 + [2], "events_observed": [True] * 5 + [False]}
+    treatment = {"durations": [1] + [2] * 5, "events_observed": [True] + [False] * 5}
+    client = TestClient(create_app())
+    fits = []
+    for first, second in [(control, treatment), (treatment, control)]:
+        response = client.post("/api/v1/results/survival", json={
+            "test_type": "cox", "control_arm": first, "treatment_arm": second, "alpha": alpha,
+        })
+        assert response.status_code == 200
+        fits.append(response.json())
+    forward, reverse = fits
+    assert forward["p_value"] == reverse["p_value"]
+    assert forward["p_value"] == pytest.approx(0.06004856646581163, rel=0, abs=3e-17)
+    assert forward["is_significant"] is reverse["is_significant"] is expected_significant
+    assert forward["chi_square_unrounded"] == reverse["chi_square_unrounded"]
+    assert forward["log_hazard_ratio"] == -reverse["log_hazard_ratio"]
+    assert forward["log_hazard_ratio_se"] == reverse["log_hazard_ratio_se"]
+    upper = forward["hazard_ratio_ci_upper"]
+    lower = reverse["hazard_ratio_ci_lower"]
+    assert upper == pytest.approx(expected_upper, rel=0, abs=math.ulp(1.0))
+    assert lower == pytest.approx(1 / expected_upper, rel=0, abs=math.ulp(1.0))
+    assert upper != 1 and lower != 1
+    assert (upper < 1) is (lower > 1) is expected_significant
+
+
+@pytest.mark.parametrize("size,expected_hr", [(100, 1.0000255089), (1000, 1.0000002505008765)])
+@pytest.mark.parametrize("swap_arms", [False, True])
+def test_endpoint_cox_point_estimate_near_one(size: int, expected_hr: float, swap_arms: bool) -> None:
+    # Two events per arm, at slightly different positions in nearly equal risk sets.
+    censored = size - 2
+    events = [True, True] + [False] * censored
+    control = {"durations": [1, 4] + [5] * censored, "events_observed": events}
+    treatment = {"durations": [2, 3] + [5] * censored, "events_observed": events}
+    if swap_arms:
+        control, treatment = treatment, control
+        expected_hr = 1 / expected_hr
+    response = TestClient(create_app()).post("/api/v1/results/survival", json={
+        "test_type": "cox", "control_arm": control, "treatment_arm": treatment,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["hazard_ratio"] == pytest.approx(expected_hr, abs=1e-9)
+    assert body["log_hazard_ratio"] == pytest.approx(math.log(body["hazard_ratio"]), rel=0, abs=2e-16)
+    shown = body["interpretation"].split("hazard ratio ")[1].split()[0]
+    if swap_arms:
+        assert 0.99995 < float(shown) < 1
+    else:
+        assert 1 < float(shown) < 1.00005
+
+
+def test_endpoint_cox_displays_small_positive_lower_limit() -> None:
+    response = TestClient(create_app()).post("/api/v1/results/survival", json={
+        "test_type": "cox", "alpha": 0.001,
+        "control_arm": {"durations": [1] * 249 + [2], "events_observed": [True] * 249 + [False]},
+        "treatment_arm": {"durations": [1] + [2] * 249, "events_observed": [True] + [False] * 249},
+    })
+    assert response.status_code == 200
+    body = response.json()
+    shown = body["interpretation"].split("% CI ")[1].split()[0]
+    assert 0 < float(shown) < 0.00005
+    assert float(shown) == pytest.approx(body["hazard_ratio_ci_lower"], rel=0.001)
 
 
 def test_endpoint_cox_localizes_via_accept_language() -> None:

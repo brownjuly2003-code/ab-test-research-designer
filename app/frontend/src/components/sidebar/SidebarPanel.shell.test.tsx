@@ -13,6 +13,7 @@ vi.mock("../../lib/api", async (importOriginal) => {
 });
 
 import { listAuditLogRequest } from "../../lib/api";
+import type { AuditLogResponse } from "../../lib/types";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { changeValue, click, findButton, flushEffects, renderIntoDocument } from "../../test/dom";
@@ -79,6 +80,23 @@ function auditFilter(container: HTMLElement): HTMLSelectElement {
   return select;
 }
 
+function auditPage(projectId: string, total = 1): AuditLogResponse {
+  return {
+    entries: [{ id: 1, ts: "2026-03-07T12:00:00Z", action: "project.update", project_id: projectId, actor: `actor-${projectId}` }],
+    total
+  };
+}
+
+function pendingAuditPage() {
+  let resolve!: (page: AuditLogResponse) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<AuditLogResponse>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
 /**
  * The sidebar renders exactly one tab at a time, so a tab's component unmounts the moment the
  * operator visits another one. Anything the operator typed has to outlive that unmount, which is
@@ -121,7 +139,7 @@ describe("SidebarPanel tab state", () => {
     } finally {
       await view.unmount();
     }
-  }, 15000);
+  });
 
   it("keeps the audit-log project filter across a trip to the Projects tab", async () => {
     const view = await renderIntoDocument(<SidebarPanel />);
@@ -145,7 +163,73 @@ describe("SidebarPanel tab state", () => {
     } finally {
       await view.unmount();
     }
-  }, 15000);
+  });
+
+  it("keeps the selected project's audit rows and total when an older request finishes last", async () => {
+    const older = pendingAuditPage();
+    vi.mocked(listAuditLogRequest)
+      .mockReturnValueOnce(older.promise)
+      .mockResolvedValueOnce(auditPage("p-1", 4));
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await changeValue(auditFilter(view.container), "p-1");
+      expect(view.container.textContent).toContain("actor-p-1");
+      await act(async () => older.resolve(auditPage("p-2")));
+      expect(view.container.textContent).toContain("Showing 1 of 4 entries.");
+      expect(view.container.textContent).toContain("actor-p-1");
+      expect(view.container.textContent).not.toContain("actor-p-2");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps same-filter rows during refresh and hides them as soon as the audit filter changes", async () => {
+    const refresh = pendingAuditPage();
+    const filtered = pendingAuditPage();
+    vi.mocked(listAuditLogRequest)
+      .mockResolvedValueOnce(auditPage("p-2"))
+      .mockReturnValueOnce(refresh.promise)
+      .mockReturnValueOnce(filtered.promise);
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await click(findButton(view.container, "Refresh audit log"));
+      expect(view.container.textContent).toContain("actor-p-2");
+      await changeValue(auditFilter(view.container), "p-1");
+      expect(view.container.textContent).toContain("Loading audit log...");
+      expect(view.container.textContent).not.toContain("actor-p-2");
+
+      await act(async () => refresh.reject(new Error("Old refresh failed")));
+      expect(view.container.textContent).not.toContain("Old refresh failed");
+      expect(view.container.textContent).toContain("Loading audit log...");
+      await act(async () => filtered.resolve(auditPage("p-1")));
+      expect(view.container.textContent).toContain("actor-p-1");
+      expect(findButton(view.container, "Refresh audit log").disabled).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("shows a single error for the current audit filter and retries it", async () => {
+    vi.mocked(listAuditLogRequest)
+      .mockResolvedValueOnce(auditPage("p-2"))
+      .mockRejectedValueOnce(null)
+      .mockResolvedValueOnce(auditPage("p-1"));
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await changeValue(auditFilter(view.container), "p-1");
+      expect(view.container.textContent?.match(/Audit log unavailable\./g)).toHaveLength(1);
+      expect(view.container.textContent).not.toContain("actor-p-2");
+      await click(findButton(view.container, "Refresh audit log"));
+      expect(listAuditLogRequest).toHaveBeenLastCalledWith({ projectId: "p-1" });
+      expect(view.container.textContent).not.toContain("Audit log unavailable.");
+      expect(view.container.textContent).toContain("actor-p-1");
+    } finally {
+      await view.unmount();
+    }
+  });
 });
 
 /**
@@ -195,5 +279,5 @@ describe("SidebarPanel workspace import", () => {
     } finally {
       await view.unmount();
     }
-  }, 15000);
+  });
 });

@@ -11,6 +11,14 @@ from app.backend.app.config import get_settings
 from app.backend.app.main import create_app
 
 
+@pytest.fixture(autouse=True)
+def isolate_asos_evidence_seed(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "app.backend.app.main.seed_asos_evidence_runs",
+        lambda _repository: (),
+    )
+
+
 @pytest.fixture
 def temp_db_path(monkeypatch) -> Path:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
@@ -108,6 +116,8 @@ def test_startup_seed_populates_live_execution_blocks(monkeypatch, temp_db_path)
         # The demo design is sized for the effect its seeded data demonstrates, so this ship is a
         # *planned* fixed-horizon read — not a peek the decision guard would (rightly) refuse.
         assert live["sequential"]["information_fraction"] == 1.0
+        # The seed binds the monitoring plan, as exposure ingestion does.
+        assert live["sequential"]["plan_stored"] is True
         assert decision["verdict"] == "ship"
         assert decision["confidence"] == "high"
         assert live["guardrail"]["status"] == "ok"
@@ -161,54 +171,3 @@ def test_startup_seed_disabled_does_not_create_projects(monkeypatch, temp_db_pat
 
     assert response.status_code == 200
     assert response.json()["projects"] == []
-
-
-def test_restore_keeps_demo_seed_enabled_for_execution_top_up(monkeypatch, temp_db_path) -> None:
-    """A restored snapshot must NOT disable the demo seed.
-
-    ``seed_demo_workspace`` is idempotent and tops up execution data (and any newly
-    added demo) on top of the restore, so a snapshot predating the execution seed
-    (Phase 5) does not leave the hosted demo's live-stats surface empty. Regression
-    guard for the ``main.lifespan`` restore branch.
-    """
-    monkeypatch.setenv("AB_SEED_DEMO_ON_STARTUP", "true")
-    monkeypatch.setenv("AB_HF_SNAPSHOT_REPO", "fake/snapshot-repo")
-    monkeypatch.setenv("AB_HF_TOKEN", "fake-token")
-    # Disable the periodic push loop; the final shutdown push uses the fake below.
-    monkeypatch.setenv("AB_HF_SNAPSHOT_INTERVAL_SECONDS", "0")
-    get_settings.cache_clear()
-
-    class _FakeSnapshotService:
-        """restore_latest() reports success without touching the DB — models a
-        restored snapshot that predates the execution seed (designs only / empty)."""
-
-        last_restored_commit = "deadbeef"
-
-        def __init__(self, **_kwargs: object) -> None:
-            pass
-
-        async def restore_latest(self, **_kwargs: object) -> bool:
-            return True
-
-        async def push_snapshot(self) -> None:
-            return None
-
-    monkeypatch.setattr("app.backend.app.main.SnapshotService", _FakeSnapshotService)
-
-    with TestClient(create_app()) as client:
-        demo_projects = [
-            project
-            for project in client.get(
-                "/api/v1/projects", params={"status": "all", "limit": 200}
-            ).json()["projects"]
-            if project["project_name"].startswith("Demo - ")
-        ]
-        # Seed still ran despite the successful restore.
-        assert len(demo_projects) == 4
-
-        checkout = _demo_by_name(client, "Demo - Checkout Conversion")
-        ingestion = client.get(f"/api/v1/experiments/{checkout['id']}/ingestion").json()
-
-    # Execution data was topped up after the restore (live-stats surface populated).
-    assert ingestion["exposures_total"] > 0
-    assert ingestion["conversions_total"] > 0

@@ -25,12 +25,17 @@ PostgreSQL `AB_DATABASE_URL` *and* auth material that can gate writes. It refuse
 - **Config validation** (`app/backend/app/config.py`): `AB_ENV=production` with a non-PostgreSQL
   `AB_DATABASE_URL` raises at `get_settings()` — the process never starts. The same validation raises
   the shared-token minimum length from 8 to **24 characters** in production (`AB_API_TOKEN`,
-  `AB_READONLY_API_TOKEN`, `AB_ADMIN_TOKEN`).
+  `AB_READONLY_API_TOKEN`, `AB_ADMIN_TOKEN`), and since I-02 it also requires **auth material**:
+  `get_settings()` raises `ValueError` unless at least one of `AB_API_TOKEN`, `AB_ADMIN_TOKEN`,
+  `AB_API_KEYS_ONLY=true` or `AB_ALLOW_INSECURE_PRODUCTION=true` is set. A readonly token or
+  `AB_PUBLIC_DEMO` alone is not enough — the error names the variables and never echoes a value.
 - **Startup storage probe** (`app/backend/app/main.py`): in production the app confirms the backend
   resolved to PostgreSQL and that a live write-probe succeeds before serving; a missing or unwritable
   database raises `RuntimeError` with the probe detail instead of silently degrading.
 - **Startup auth gate** (`app/backend/app/main.py`): in production the app refuses to serve with no
-  auth material, because every mutating endpoint would then accept anonymous callers.
+  auth material, because every mutating endpoint would then accept anonymous callers. With
+  `AB_API_KEYS_ONLY=true` and no `AB_ADMIN_TOKEN`, this gate requires at least one active
+  write-scoped API key in the database.
 
 Local / demo behaviour is unchanged: with the default `AB_ENV=local`, SQLite stays valid and the
 8-character token minimum applies.
@@ -42,12 +47,20 @@ Any **one** of these satisfies the startup auth gate — each ends with anonymou
 | Bootstrap | What it gives you |
 | --- | --- |
 | `AB_API_TOKEN` | The write-scoped shared token. Simplest single-secret deployment. |
-| `AB_ADMIN_TOKEN` | Operator/bootstrap credential only. It unlocks `/api/v1/keys` and `/api/v1/webhooks` and issues the first write-scoped API key. Issued DB keys are never operator credentials — they are only `read` or `write`. Until a write key exists, mutating endpoints answer `401` — they are closed, not open. |
-| An active **write**-scoped API key already in the database | The steady state after the admin token has been retired. Write keys cannot manage keys/webhooks; keep or re-introduce `AB_ADMIN_TOKEN` for operator recovery. |
+| `AB_ADMIN_TOKEN` | Operator/bootstrap credential only. It unlocks `/api/v1/keys` and `/api/v1/webhooks` and issues the first write-scoped API key. Issued DB keys are never operator credentials — they are only `read` or `write`. Until a write key exists, mutating endpoints answer `401` — they are closed, not open. A write key may also carry `role`, the approval role its holder decides under; a decision recorded through it says `role_source: credential`, which is the only role provenance the service verifies. |
+| `AB_API_KEYS_ONLY=true` + an active **write**-scoped API key already in the database | The steady state after the admin token has been retired, now declared explicitly. Write keys cannot manage keys/webhooks; keep or re-introduce `AB_ADMIN_TOKEN` for operator recovery. |
 
 A read-only token (`AB_READONLY_API_TOKEN`) or `AB_PUBLIC_DEMO` **alone** does not satisfy the gate.
 Nothing would be open, but nothing could be written either — that is a broken production config, not a
 secure one, so it fails fast rather than serving a read-only service you did not ask for.
+
+`AB_API_KEYS_ONLY=true` excludes `AB_API_TOKEN`: the declaration says authentication comes from
+database API keys, and setting both is a `ValueError` from `get_settings()`. `AB_ADMIN_TOKEN` stays
+allowed next to it, for operator recovery. **Deployments that run on database keys alone must set
+`AB_API_KEYS_ONLY=true` explicitly** — before I-02 a tokenless keys-only deployment booted without
+declaring anything, which is why this reads as a breaking change. With the declaration, auth stays
+enabled even if every key row is later deleted outside the API: `/readyz` then reports
+`auth_mode: "closed"` instead of reopening anonymous writes.
 
 ### Escape hatch: `AB_ALLOW_INSECURE_PRODUCTION`
 
@@ -70,9 +83,10 @@ that would normally refuse to boot.
 | `AB_DATABASE_URL` | `postgresql://USER:PASSWORD@HOST:5432/DBNAME` | `postgres://` is also accepted. Required in production. |
 | `AB_DB_POOL_SIZE` | e.g. `10` | PostgreSQL connection-pool size; tune to expected concurrency. |
 | `AB_HOST` / `AB_PORT` | `0.0.0.0` / `8008` | Bind address and port the container exposes. |
-| `AB_API_TOKEN` | long random secret (≥ 24 chars in production) | Write-scoped token. Required unless you bootstrap through `AB_ADMIN_TOKEN` or an existing write API key — see the auth gate above. |
+| `AB_API_TOKEN` | long random secret (≥ 24 chars in production) | Write-scoped token. Required unless you bootstrap through `AB_ADMIN_TOKEN`, or declare `AB_API_KEYS_ONLY=true` with an existing write API key — see the auth gate above. |
 | `AB_READONLY_API_TOKEN` | long random secret (≥ 24 chars in production) | Optional read-only token for diagnostics. Does not satisfy the auth gate on its own. |
 | `AB_ADMIN_TOKEN` | long random secret (≥ 24 chars in production) | Static operator/bootstrap secret for `/api/v1/keys` and `/api/v1/webhooks`. Issued API keys support only `read`/`write` scopes and never replace this token. Satisfies the auth gate. Without it, operator endpoints return `401` / `admin_token_not_configured`. |
+| `AB_API_KEYS_ONLY` | `false` | Declares the keys-only bootstrap: auth comes from database API keys. `true` makes `AB_API_TOKEN` a configuration error (keep or use `AB_ADMIN_TOKEN` for recovery) and startup requires an active write-scoped key. Auth then stays enabled whatever the key table holds. |
 | `AB_ALLOW_INSECURE_PRODUCTION` | `false` | Escape hatch. `true` starts production with no auth material — mutating endpoints open to anyone — and logs a `WARNING` every boot. |
 | `AB_WORKSPACE_SIGNING_KEY` | long random secret (≥ 16 chars) | Signs workspace backups so they cannot be tampered with. |
 | `AB_CORS_ORIGINS` | your frontend origin(s) | Comma-separated; defaults to localhost dev origins. |
@@ -136,6 +150,26 @@ Use `/readyz` as the container/orchestrator readiness probe so traffic is only r
 PostgreSQL checks pass. It compares the schema version recorded in the database against the version
 this build requires (`503` while a migration is pending) and performs a real (rolled-back) write, so
 it catches a database that is unreachable, read-only, or behind the code.
+
+`/readyz` also reports `auth_mode`, because "ready" and "safe to send traffic to" are different
+questions and a deployment can answer yes to the first while every mutating endpoint accepts
+anonymous callers. The values are `token`, `readonly`, `dual_token`, `api_keys`, `hybrid`,
+`admin_only`, `public_demo`, `open` and `closed`; only `open` means nothing gates a mutation.
+Production cannot report `open`: configuration refuses to boot without auth material, and
+`auth_enabled()` stays true there whatever the key table holds, unless
+`AB_ALLOW_INSECURE_PRODUCTION=true` opts out. So `open` on a staging or shared development
+instance means that instance lost its token — the same condition logs a `event=auth_open` warning
+once at startup. A production deployment with no usable credential left (for example a keys-only
+deployment whose every key row was deleted outside the API) reports `closed`: authentication is
+still enforced, so mutations and `/readyz` itself answer `401`, but no credential can get in.
+Revoking a key does not cause this, and the API's hard delete requires `AB_ADMIN_TOKEN`, which
+keeps auth enabled on its own (I-02, `docs/specs/production-auth.md`).
+
+Note that `auth_mode` here is stricter than the field of the same name in
+`GET /api/v1/diagnostics`: the diagnostics value answers which of the two shared tokens and the API
+keys are in play, so it says `open` for an admin-token-only or public-demo deployment even though
+both already reject anonymous mutations. On a readiness probe that would be a lie in the dangerous
+direction, so those two cases have their own names.
 
 ## Ingestion: batch semantics, idempotency, limits
 
@@ -202,11 +236,22 @@ Diagnostics declare this explicitly:
 
 ## Retention and backup
 
-- **Legacy optional SQLite remote snapshot code.** The repository still contains optional
-  HF Dataset snapshot helpers (`AB_HF_*` env vars, unit-tested). They are **not** a supported
-  production backup path, not a publication target, and outside project closure. Prefer
-  managed PostgreSQL backups (below) or signed workspace exports for durable recovery.
-- **Backups.** Use managed PostgreSQL automated backups, or schedule `pg_dump`:
+- **Workspace JSON** restores saved projects, analysis runs, export history and project revisions. To recover a running experiment with its original ID, exposures, conversions and stored monitoring plan, take a database backup.
+- **Local SQLite** supports a consistent snapshot while the application is running, including committed writes in the WAL. Set `AB_DB_PATH` to the active SQLite file and choose a fresh destination filename. Run this example with Python.
+
+  ```python
+  import os
+  import sqlite3
+  from contextlib import closing
+  from pathlib import Path
+
+  source = Path(os.environ["AB_DB_PATH"]).resolve(strict=True)
+  with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
+      db.execute("VACUUM INTO ?", ("experiment-backup.sqlite3",))
+  ```
+
+  To rehearse recovery, copy the snapshot into an empty directory. Start a separate SQLite instance of the application with `AB_DB_PATH` pointing to that copy and `AB_DATABASE_URL` unset. Open the existing experiment and check its assignments, conversion counts and monitoring plan.
+- **PostgreSQL.** Use managed automated backups or schedule `pg_dump`.
 
   ```bash
   pg_dump "$AB_DATABASE_URL" --format=custom --file "abtest-$(date +%F).dump"
@@ -260,8 +305,9 @@ views. `X-Request-Id` / `X-Process-Time-Ms` response headers remain the per-requ
 
 1. PostgreSQL provisioned, reachable from the app host, credentials in a secret store.
 2. `AB_ENV=production` and a `postgresql://` `AB_DATABASE_URL` set.
-3. Auth material set — `AB_API_TOKEN`, or `AB_ADMIN_TOKEN`, or an existing write-scoped API key
-   (≥ 24 chars for shared tokens; the app refuses to start without one of the three). Plus
+3. Auth material set — `AB_API_TOKEN`, or `AB_ADMIN_TOKEN`, or `AB_API_KEYS_ONLY=true` with an
+   existing write-scoped API key (≥ 24 chars for shared tokens; `get_settings()` refuses to load
+   without one of these, and startup refuses to boot without a write-capable credential). Plus
    `AB_WORKSPACE_SIGNING_KEY`, and optionally `AB_READONLY_API_TOKEN`.
 4. `AB_CORS_ORIGINS` restricted to your real frontend origin(s).
 5. Deploy, then verify `GET /readyz` returns `200` / `ready` before routing traffic.

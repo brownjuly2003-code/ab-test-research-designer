@@ -94,7 +94,7 @@ import {
   sections,
   type FullPayload
 } from "./lib/experiment";
-import { changeFiles, changeValue, click, findButton, findButtonByAriaLabel, flushEffects, mockBlobDownloadGlobals, renderIntoDocument } from "./test/dom";
+import { changeFiles, changeValue, click, findButton, findButtonByAriaLabel, flushEffects, mockBlobDownloadGlobals, renderIntoDocument, waitForSelector } from "./test/dom";
 
 const apiSessionTokenStorageKey = "ab-test-research-designer:api-token:v1";
 const themeStorageKey = "ab-test-research-designer:theme:v1";
@@ -774,7 +774,9 @@ describe("App UI flow", () => {
     try {
       await flushEffects();
 
-      let link = view.container.querySelector(".topbar-link");
+      let link = Array.from(view.container.querySelectorAll(".topbar-link")).find(
+        (candidate) => candidate.textContent === "Theory"
+      );
       if (!(link instanceof HTMLAnchorElement)) {
         throw new Error("Topbar theory link was not rendered");
       }
@@ -787,7 +789,9 @@ describe("App UI flow", () => {
       });
       await flushEffects();
 
-      link = view.container.querySelector(".topbar-link");
+      link = Array.from(view.container.querySelectorAll(".topbar-link")).find(
+        (candidate) => candidate.textContent === "Теория"
+      );
       if (!(link instanceof HTMLAnchorElement)) {
         throw new Error("Topbar theory link disappeared after the language change");
       }
@@ -854,10 +858,10 @@ describe("App UI flow", () => {
 
       await click(findButton(view.container, "Start from template"));
       await flushEffects();
-      // Lazy-loaded gallery: poll until the dynamic chunk resolves and mounts.
-      for (let attempt = 0; attempt < 50 && !document.querySelector('[role="dialog"]'); attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-        await flushEffects();
+      // Lazy-loaded gallery: wait until the dynamic chunk resolves and mounts.
+      const dialog = await waitForSelector('[role="dialog"]');
+      if (!(dialog instanceof HTMLDivElement)) {
+        throw new Error("Template gallery dialog was not rendered");
       }
 
       expect(document.body.textContent).toContain("Experiment templates");
@@ -1822,17 +1826,19 @@ describe("App UI flow", () => {
       await click(findButton(view.container, "Stored checkout test"));
       await flushEffects();
 
-      await click(findButtonByAriaLabel(view.container, "Archive Stored checkout test"));
+      const archive = findButtonByAriaLabel(view.container, "Archive Stored checkout test");
+      await click(archive);
       await flushEffects();
 
-      expect(findButtonByAriaLabel(view.container, "Archive Stored checkout test").textContent).toContain("Sure? (3)");
+      expect(archive.textContent).toBe("Sure? (3)");
+      expect(archive.getAttribute("aria-label")).toBe("Sure? (3) — Archive Stored checkout test");
       expect(archiveProjectRequest).not.toHaveBeenCalled();
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1000);
       });
 
-      await click(findButtonByAriaLabel(view.container, "Archive Stored checkout test"));
+      await click(archive);
       await flushEffects();
 
       expect(archiveProjectRequest).toHaveBeenCalledWith("p-1");
@@ -1865,10 +1871,11 @@ describe("App UI flow", () => {
     try {
       await flushEffects();
 
-      await click(findButtonByAriaLabel(view.container, "Archive Stored checkout test"));
+      const archive = findButtonByAriaLabel(view.container, "Archive Stored checkout test");
+      await click(archive);
       await flushEffects();
 
-      expect(findButtonByAriaLabel(view.container, "Archive Stored checkout test").textContent).toContain("Sure? (3)");
+      expect(archive.textContent).toBe("Sure? (3)");
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(3100);
@@ -1952,17 +1959,19 @@ describe("App UI flow", () => {
     try {
       await flushEffects();
 
-      await click(findButtonByAriaLabel(view.container, "Delete Stored checkout test"));
+      const remove = findButtonByAriaLabel(view.container, "Delete Stored checkout test");
+      await click(remove);
       await flushEffects();
 
-      expect(findButtonByAriaLabel(view.container, "Delete Stored checkout test").textContent).toContain("Sure? (3)");
+      expect(remove.textContent).toBe("Sure? (3)");
+      expect(remove.getAttribute("aria-label")).toBe("Sure? (3) — Delete Stored checkout test");
       expect(deleteProjectRequest).not.toHaveBeenCalled();
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1000);
       });
 
-      await click(findButtonByAriaLabel(view.container, "Delete Stored checkout test"));
+      await click(remove);
       await flushEffects();
 
       expect(deleteProjectRequest).toHaveBeenCalledWith("p-1");

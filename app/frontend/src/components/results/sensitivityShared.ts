@@ -1,7 +1,5 @@
-import type { AnalysisResponsePayload } from "../../lib/experiment";
-import { apiUrl, buildApiPayload } from "../../lib/experiment";
+import { apiUrl, type AnalysisResponsePayload, type MetricsDraftSection } from "../../lib/experiment";
 import type { SensitivityRequest, SensitivityResponse } from "../../lib/generated/api-contract";
-import { readDraftBootstrap } from "../../stores/draftStore";
 import { buildApiRequestHeaders } from "./resultsShared";
 
 const defaultMdeValues = [0.1, 0.5, 1, 2, 5];
@@ -61,7 +59,10 @@ function buildSensitivityScale(defaultValues: number[], currentValue: number, li
   return Array.from(selected).sort((left, right) => left - right);
 }
 
-export function buildSensitivityPayload(analysis: AnalysisResponsePayload): SensitivityRequest | null {
+export function buildSensitivityPayload(
+  analysis: AnalysisResponsePayload,
+  metrics: Pick<MetricsDraftSection, "metric_type" | "std_dev">
+): SensitivityRequest | null {
   const summary = analysis.calculations.calculation_summary;
   const results = analysis.calculations.results;
   const trafficSplit = analysis.report.experiment_design?.traffic_split ?? [];
@@ -94,17 +95,14 @@ export function buildSensitivityPayload(analysis: AnalysisResponsePayload): Sens
   if (summary.metric_type !== "continuous" && summary.metric_type !== "ratio") {
     return null;
   }
-  const requestMetricType = summary.metric_type === "ratio" ? "ratio" : "continuous";
-
-  const persistedDraft = buildApiPayload(readDraftBootstrap().form);
-  if (persistedDraft.metrics.metric_type !== requestMetricType || persistedDraft.metrics.std_dev === null) {
+  if (metrics.metric_type !== summary.metric_type || metrics.std_dev === "") {
     return null;
   }
 
   return {
-    metric_type: requestMetricType,
+    metric_type: summary.metric_type,
     baseline_mean: summary.baseline_value,
-    std_dev: persistedDraft.metrics.std_dev,
+    std_dev: metrics.std_dev,
     variants,
     alpha: summary.alpha,
     daily_traffic: results.effective_daily_traffic,

@@ -14,6 +14,7 @@ container-free (see `test_postgres_backend.py` for the live-PostgreSQL coverage)
 """
 
 import logging
+import sqlite3
 import sys
 import uuid
 from pathlib import Path
@@ -44,7 +45,6 @@ class _ProductionRepository(ProjectRepository):
     """
 
     backend_name = "postgres"
-    supports_snapshots = False
 
 
 def _production_repository_factory(db_path: Path) -> Any:
@@ -65,7 +65,14 @@ def _production_env(monkeypatch, **env: str) -> Path:
     monkeypatch.setenv("AB_DATABASE_URL", POSTGRES_URL)
     monkeypatch.setenv("AB_DB_PATH", str(db_path))
     monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
-    for name in ("AB_API_TOKEN", "AB_READONLY_API_TOKEN", "AB_ADMIN_TOKEN", "AB_ALLOW_INSECURE_PRODUCTION", "AB_PUBLIC_DEMO"):
+    for name in (
+        "AB_API_TOKEN",
+        "AB_READONLY_API_TOKEN",
+        "AB_ADMIN_TOKEN",
+        "AB_ALLOW_INSECURE_PRODUCTION",
+        "AB_PUBLIC_DEMO",
+        "AB_API_KEYS_ONLY",
+    ):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -155,8 +162,9 @@ def _experiment_payload() -> dict:
 
 
 def test_production_refuses_to_start_without_auth_material(monkeypatch) -> None:
-    """The finding itself: no token, no key, production — the process must not boot."""
-    db_path = _production_env(monkeypatch)
+    """The finding itself, still reachable since I-02 moved the first gate into configuration:
+    a keys-only declaration with no write key, no token — the process must not boot."""
+    db_path = _production_env(monkeypatch, AB_API_KEYS_ONLY="true")
 
     with patch("app.backend.app.main.ProjectRepository", _production_repository_factory(db_path)):
         with pytest.raises(RuntimeError, match="refuses to start without auth material"):
@@ -248,8 +256,9 @@ def test_production_admin_token_bootstraps_a_write_key_and_scopes_hold(monkeypat
 
 
 def test_production_starts_on_an_existing_write_api_key_with_no_shared_tokens(monkeypatch) -> None:
-    """The steady state after the admin token is retired: the only auth material is a key in the database."""
-    db_path = _production_env(monkeypatch)
+    """The steady state after the admin token is retired: the only auth material is a key in the
+    database, declared with AB_API_KEYS_ONLY=true since I-02 made tokenless production invalid."""
+    db_path = _production_env(monkeypatch, AB_API_KEYS_ONLY="true")
     seed_repository = ProjectRepository(str(db_path))
     plaintext_key = seed_repository.create_api_key(name="Existing write key", scope="write")["plaintext_key"]
 
@@ -264,6 +273,42 @@ def test_production_starts_on_an_existing_write_api_key_with_no_shared_tokens(mo
 
     assert anonymous_create.status_code == 401
     assert key_create.status_code == 200
+    get_settings.cache_clear()
+
+
+def test_production_requires_token_stays_closed_when_key_rows_vanish_outside_the_api(monkeypatch) -> None:
+    """I-02 R4, end to end: the gap this change closes.
+
+    A keys-only production deployment whose only key rows are deleted directly in the
+    database used to reopen: auth_enabled() went false and anonymous writes went
+    through. It must stay closed instead — 401 for the anonymous caller, 401 for the
+    deleted key, and 401 on /readyz, which is itself a protected path once auth is on.
+    """
+    db_path = _production_env(monkeypatch, AB_API_KEYS_ONLY="true")
+    seed_repository = ProjectRepository(str(db_path))
+    plaintext_key = seed_repository.create_api_key(name="Vanishing write key", scope="write")["plaintext_key"]
+
+    with patch("app.backend.app.main.ProjectRepository", _production_repository_factory(db_path)):
+        with TestClient(create_app()) as client:
+            keyed_create = client.post("/api/v1/projects", json=_experiment_payload(), headers=_bearer(plaintext_key))
+            connection = sqlite3.connect(db_path)
+            try:
+                connection.execute("DELETE FROM api_keys")
+                connection.commit()
+            finally:
+                connection.close()
+            anonymous_create = client.post("/api/v1/projects", json=_experiment_payload())
+            stale_key_create = client.post(
+                "/api/v1/projects",
+                json=_experiment_payload(),
+                headers=_bearer(plaintext_key),
+            )
+            anonymous_readyz = client.get("/readyz")
+
+    assert keyed_create.status_code == 200
+    assert anonymous_create.status_code == 401
+    assert stale_key_create.status_code == 401
+    assert anonymous_readyz.status_code == 401
     get_settings.cache_clear()
 
 
@@ -290,6 +335,48 @@ def test_production_write_token_mutates_and_readonly_token_is_forbidden(monkeypa
     assert readonly_list.status_code == 200
     assert anonymous_create.status_code == 401
     get_settings.cache_clear()
+
+
+def test_production_survival_reports_undefined_comparison(monkeypatch) -> None:
+    db_path = _production_env(monkeypatch, AB_API_TOKEN=WRITE_TOKEN)
+    payload = {
+        "control_arm": {"durations": [1, 2], "events_observed": [True, True]},
+        "treatment_arm": {"durations": [0, 0], "events_observed": [False, False]},
+    }
+    with patch("app.backend.app.main.ProjectRepository", _production_repository_factory(db_path)):
+        with TestClient(create_app()) as client:
+            response = client.post("/api/v1/results/survival", json=payload, headers=_bearer(WRITE_TOKEN))
+    get_settings.cache_clear()
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "bad_request"
+    assert "insufficient information to compare all arms" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "control_event,treatment_event,language,reason",
+    [
+        (False, False, "en", "no events were observed in either arm"),
+        (True, False, "en", "events were observed in only one arm"),
+        (False, True, "ru", "события наблюдались только в одной группе"),
+        (True, True, "en", "could not estimate a finite hazard ratio"),
+    ],
+)
+def test_production_cox_reports_undefined_fit(monkeypatch, control_event, treatment_event, language, reason) -> None:
+    db_path = _production_env(monkeypatch, AB_API_TOKEN=WRITE_TOKEN)
+    # Follow-up in the control arm ends before the treatment event at time 2.
+    payload = {
+        "test_type": "cox",
+        "control_arm": {"durations": [1, 1], "events_observed": [control_event, False]},
+        "treatment_arm": {"durations": [2, 3], "events_observed": [treatment_event, False]},
+    }
+    headers = {**_bearer(WRITE_TOKEN), "Accept-Language": language}
+    with patch("app.backend.app.main.ProjectRepository", _production_repository_factory(db_path)):
+        with TestClient(create_app()) as client:
+            response = client.post("/api/v1/results/survival", json=payload, headers=headers)
+    get_settings.cache_clear()
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "bad_request"
+    assert reason in response.json()["detail"]
 
 
 def test_production_value_error_detail_is_generic(monkeypatch) -> None:

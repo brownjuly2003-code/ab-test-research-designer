@@ -1,10 +1,32 @@
 // @vitest-environment jsdom
 
+import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import ObservedResultsSection from "../ObservedResultsSection";
+import { LEGACY_RESULTS_LINEAGE_DISCLOSURE, browserDraftStorageKey, cloneInitialState } from "../../../lib/experiment";
+import { useAnalysisStore } from "../../../stores/analysisStore";
+import { readDraftBootstrap, useDraftStore } from "../../../stores/draftStore";
 import { changeValue, click, findButton, flushEffects, flushLazy, renderIntoDocument } from "../../../test/dom";
-import { buildAnalysisResult, resetResultsStores, seedResultsStores } from "./resultsTestUtils";
+import { useProjectStore } from "../../../stores/projectStore";
+import { buildActiveProject, buildAnalysisResult, buildProjectHistory, descriptiveTrimmedResult, pendingResponse, resetResultsStores, seedResultsStores } from "./resultsTestUtils";
+
+async function runBinaryAnalysis(container: HTMLElement) {
+  for (const [field, value] of [
+    ["control-conversions", "10"], ["control-users", "100"],
+    ["treatment-conversions", "14"], ["treatment-users", "100"]
+  ]) {
+    await changeValue(container.querySelector<HTMLInputElement>(`#results-${field}`)!, value);
+  }
+  await click(findButton(container, "Analyze results"));
+}
+
+const binaryResult = {
+  metric_type: "binary" as const, observed_effect: 4, observed_effect_relative: 40,
+  control_rate: 10, treatment_rate: 14, ci_level: 0.95, ci_lower: -5, ci_upper: 13,
+  p_value: 0.38, test_statistic: 0.87, is_significant: false, power_achieved: 0.14,
+  verdict: "Inconclusive", interpretation: "Four percentage points."
+};
 
 describe("ObservedResultsSection", () => {
   beforeEach(() => {
@@ -14,7 +36,317 @@ describe("ObservedResultsSection", () => {
 
   afterEach(() => {
     resetResultsStores();
+    useDraftStore.setState(useDraftStore.getInitialState(), true);
+    localStorage.removeItem(browserDraftStorageKey);
     vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["empty body", new Response(null, { status: 204 })],
+    ["invalid JSON", new Response("<html>Unavailable</html>")],
+    ["missing statistics", Response.json({ metric_type: "binary" })],
+    ["different method", Response.json({ ...binaryResult, metric_type: "fisher_exact" })],
+    ["partial inference", Response.json({ ...binaryResult, p_value: null })],
+    ["invalid probability", Response.json({ ...binaryResult, p_value: 2 })],
+    ["unsupported lineage", Response.json({ ...binaryResult, lineage: { ...LEGACY_RESULTS_LINEAGE_DISCLOSURE, is_verifiable_evidence: true } })]
+  ] as const)("rejects an unusable analysis response (%s) and accepts a valid retry", async (_label, response) => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(response).mockResolvedValueOnce(Response.json(binaryResult)));
+    const onChange = vi.fn();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={onChange} />);
+    try {
+      await runBinaryAnalysis(view.container);
+      expect(view.container.querySelector(".error")?.textContent).toBe("Results analysis unavailable.");
+      expect(onChange).toHaveBeenLastCalledWith(null);
+      expect(findButton(view.container, "Save to project").disabled).toBe(true);
+      await click(findButton(view.container, "Analyze results"));
+      expect(view.container.querySelector(".error")).toBeNull();
+      expect(onChange).toHaveBeenLastCalledWith(binaryResult);
+      expect(findButton(view.container, "Save to project").disabled).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("saves the last successful input and result together after a malformed recalculation", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(binaryResult))
+      .mockResolvedValueOnce(Response.json(null)).mockResolvedValueOnce(Response.json(buildActiveProject()));
+    vi.stubGlobal("fetch", fetchMock);
+    const onChange = vi.fn();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={onChange} />);
+    try {
+      await runBinaryAnalysis(view.container);
+      await changeValue(view.container.querySelector("#results-control-conversions")!, "12");
+      await click(findButton(view.container, "Analyze results"));
+      expect(view.container.querySelector(".error")?.textContent).toBe("Results analysis unavailable.");
+      expect(onChange).toHaveBeenLastCalledWith(binaryResult);
+      await click(findButton(view.container, "Save to project"));
+      const saved = JSON.parse(String(fetchMock.mock.calls[2][1]?.body)).additional_context.observed_results;
+      expect(saved.analysis).toEqual(binaryResult);
+      expect(saved.request.binary.control_conversions).toBe(10);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("restores the inputs for a damaged saved calculation and lets the user recalculate", async () => {
+    const draft = cloneInitialState();
+    const observed_results = {
+      request: { metric_type: "binary", binary: { control_conversions: 10, control_users: 100, treatment_conversions: 14, treatment_users: 100 } },
+      analysis: { ...binaryResult, power_achieved: "unavailable" }
+    };
+    localStorage.setItem(browserDraftStorageKey, JSON.stringify({ ...draft, additional_context: { ...draft.additional_context, observed_results } }));
+    useDraftStore.getState().readDraftBootstrap();
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(binaryResult)));
+    const onChange = vi.fn();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={onChange} />);
+    try {
+      expect(view.container.querySelector<HTMLInputElement>("#results-control-conversions")?.value).toBe("10");
+      expect(view.container.querySelector(".error")?.textContent).toBe("Results analysis unavailable.");
+      expect(onChange).toHaveBeenLastCalledWith(null);
+      expect(findButton(view.container, "Save to project").disabled).toBe(true);
+      await click(findButton(view.container, "Analyze results"));
+      expect(onChange).toHaveBeenLastCalledWith(binaryResult);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps confirmed observed results in the next project save and the restored browser draft", async () => {
+    useDraftStore.getState().updateDraftField("project.project_name", "Current experiment");
+    // Another tab can replace the stored copy while this wizard still has its own draft.
+    localStorage.setItem(browserDraftStorageKey, JSON.stringify(cloneInitialState()));
+    const project = buildActiveProject();
+    const analysis = { ...binaryResult, lineage: LEGACY_RESULTS_LINEAGE_DISCLOSURE };
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(analysis))
+      .mockResolvedValueOnce(Response.json(project)).mockResolvedValueOnce(Response.json(project))
+      .mockResolvedValueOnce(Response.json(buildProjectHistory(buildAnalysisResult())))
+      .mockResolvedValueOnce(Response.json({ project_id: project.id, revisions: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      await runBinaryAnalysis(view.container);
+      await click(findButton(view.container, "Save to project"));
+      const first = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+      expect(first.project.project_name).toBe("Current experiment");
+      const saved = first.additional_context.observed_results;
+      expect(saved.analysis).toEqual(analysis);
+      expect(readDraftBootstrap().form.additional_context.observed_results).toEqual(saved);
+      expect(useProjectStore.getState().hasUnsavedChanges).toBe(false);
+
+      useDraftStore.getState().updateDraftField("project.project_name", "Renamed experiment");
+      await act(async () => {
+        const outcome = await useProjectStore.getState().saveProject(useDraftStore.getState().draft, null, null);
+        expect(outcome?.savedProjectId).toBe(project.id);
+      });
+      expect(fetchMock.mock.calls[2][1]?.method).toBe("PUT");
+      const next = JSON.parse(String(fetchMock.mock.calls[2][1]?.body));
+      expect(next.project.project_name).toBe("Renamed experiment");
+      expect(next.additional_context.observed_results).toEqual(saved);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("preserves edits made while saving results and marks them as unsaved", async () => {
+    const save = pendingResponse();
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(binaryResult)).mockReturnValueOnce(save.promise));
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      await runBinaryAnalysis(view.container);
+      await click(findButton(view.container, "Save to project"));
+      useDraftStore.getState().updateDraftField("additional_context.llm_context", "Edited during save");
+      expect(await useProjectStore.getState().saveProject(useDraftStore.getState().draft, null, null)).toBeNull();
+      expect(fetch).toHaveBeenCalledTimes(2);
+      await act(() => save.resolve(Response.json(buildActiveProject())));
+      const { additional_context } = useDraftStore.getState().draft;
+      expect(additional_context.llm_context).toBe("Edited during save");
+      expect(additional_context.observed_results?.analysis).toEqual(binaryResult);
+      expect(useProjectStore.getState().hasUnsavedChanges).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["failed save", "switched project", "restored revision"])("keeps the current draft intact after a %s", async (outcome) => {
+    const save = pendingResponse();
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(binaryResult)).mockReturnValueOnce(save.promise));
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      await runBinaryAnalysis(view.container);
+      await click(findButton(view.container, "Save to project"));
+      if (outcome === "switched project") {
+        await act(() => seedResultsStores({ activeProject: buildActiveProject("p-2") }));
+      } else if (outcome === "restored revision") {
+        const revision = cloneInitialState();
+        revision.project.project_name = "Restored revision";
+        useDraftStore.getState().replaceDraft(revision, { markDirty: true });
+      }
+      const draft = useDraftStore.getState().draft;
+      await act(() => save.resolve(outcome === "failed save"
+        ? Response.json({ detail: "Save failed" }, { status: 500 })
+        : Response.json(buildActiveProject())));
+      expect(useDraftStore.getState().draft).toBe(draft);
+      expect(useProjectStore.getState().activeProjectId).toBe(outcome === "switched project" ? "p-2" : "p-1");
+      if (outcome === "failed save") expect(view.container.textContent).toContain("Save failed");
+      if (outcome === "restored revision") expect(useProjectStore.getState().hasUnsavedChanges).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["method", "conversions"] as const)("can rerun after editing %s while an observed analysis is pending", async (edit) => {
+    const first = pendingResponse();
+    const second = pendingResponse();
+    const fetchMock = vi.fn<typeof fetch>().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+      .mockResolvedValueOnce(Response.json(buildActiveProject()));
+    vi.stubGlobal("fetch", fetchMock);
+    const onChange = vi.fn();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={onChange} />);
+    try {
+      await runBinaryAnalysis(view.container);
+      const run = findButton(view.container, "Analyzing...");
+      const changedMethod = edit === "method";
+      if (changedMethod) {
+        await click(findButton(view.container, "Fisher's exact (small samples)"));
+      } else {
+        await changeValue(view.container.querySelector("#results-treatment-conversions")!, "17");
+      }
+      expect(run.disabled).toBe(false);
+      await click(run);
+      const submitted = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+      expect(submitted.metric_type).toBe(changedMethod ? "fisher_exact" : "binary");
+      expect(submitted.binary.treatment_conversions).toBe(changedMethod ? 14 : 17);
+
+      await act(() => first.resolve(changedMethod
+        ? Response.json({ ...binaryResult, verdict: "Superseded result" })
+        : Response.json({ detail: "Superseded error" }, { status: 422 })));
+      expect(run.disabled).toBe(true);
+      expect(view.container.textContent).not.toContain("Superseded");
+      expect(onChange).toHaveBeenLastCalledWith(null);
+      expect(findButton(view.container, "Save to project").disabled).toBe(true);
+
+      const current = { ...binaryResult, metric_type: submitted.metric_type, verdict: "Updated result" };
+      await act(() => second.resolve(Response.json(current)));
+      expect(onChange).toHaveBeenLastCalledWith(current);
+      await click(findButton(view.container, "Save to project"));
+      const saved = JSON.parse(String(fetchMock.mock.calls[2][1]?.body)).additional_context.observed_results;
+      expect(saved).toMatchObject({ request: submitted, analysis: current });
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["success", "error"])("ignores a late analysis %s after switching projects", async (outcome) => {
+    const first = pendingResponse();
+    const second = pendingResponse();
+    const fetchMock = vi.fn<typeof fetch>().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+      .mockResolvedValueOnce(Response.json({ ...buildActiveProject("p-2"), project_name: "Second project" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const onChange = vi.fn();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={onChange} />);
+    try {
+      await runBinaryAnalysis(view.container);
+      await act(() => seedResultsStores({ activeProject: buildActiveProject("p-2") }));
+      await runBinaryAnalysis(view.container);
+      await act(() => first.resolve(outcome === "success"
+        ? Response.json({ ...binaryResult, verdict: "First project result" })
+        : Response.json({ detail: "First project error" }, { status: 500 })));
+
+      expect(onChange).toHaveBeenLastCalledWith(null);
+      expect(view.container.textContent).not.toContain("First project");
+      expect(findButton(view.container, "Save to project").disabled).toBe(true);
+      expect(findButton(view.container, "Analyzing...").disabled).toBe(true);
+
+      const current = { ...binaryResult, verdict: "Second project result" };
+      await act(() => second.resolve(Response.json(current)));
+      expect(onChange).toHaveBeenLastCalledWith(current);
+      await click(findButton(view.container, "Save to project"));
+      const [url, init] = fetchMock.mock.calls[2];
+      expect(String(url)).toMatch(/\/projects\/p-2$/);
+      expect(JSON.parse(String(init?.body)).additional_context.observed_results.analysis).toEqual(current);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["success", "error"])("ignores a late save %s after opening a history run", async (outcome) => {
+    const save = pendingResponse();
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(binaryResult))
+      .mockReturnValueOnce(save.promise);
+    vi.stubGlobal("fetch", fetchMock);
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      await runBinaryAnalysis(view.container);
+      await click(findButton(view.container, "Save to project"));
+      expect(fetchMock.mock.calls[1][1]?.method).toBe("PUT");
+      await act(() => seedResultsStores({ selectedHistoryRunId: "run-1" }));
+      await act(() => save.resolve(outcome === "success"
+        ? Response.json({ ...buildActiveProject(), project_name: "Previous draft" })
+        : Response.json({ detail: "Previous draft save failed" }, { status: 500 })));
+      expect(view.container.textContent).not.toContain("Previous draft");
+      expect(findButton(view.container, "Save to project").disabled).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("cannot save the previous project's result while the next project loads its plan", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json(binaryResult)));
+    const onChange = vi.fn();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={onChange} />);
+    try {
+      await runBinaryAnalysis(view.container);
+      expect(findButton(view.container, "Save to project").disabled).toBe(false);
+      const nextProject = buildActiveProject("p-2");
+      await act(() => useProjectStore.setState({ activeProject: nextProject, activeProjectId: nextProject.id }));
+      expect(onChange).toHaveBeenLastCalledWith(null);
+      expect(view.container.textContent).not.toContain(binaryResult.interpretation);
+      expect(view.container.querySelector<HTMLButtonElement>("button.btn.ghost:not(:disabled)")).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["p-1", null])("keeps an unlinked plan from %s out of a newly opened project", async (originId) => {
+    useAnalysisStore.setState({ resultsProjectId: null });
+    useProjectStore.setState({ activeProjectId: originId, activeProject: originId ? buildActiveProject(originId) : null });
+    const draft = cloneInitialState();
+    draft.additional_context.observed_results = {
+      request: { metric_type: "binary", binary: { control_conversions: 10, control_users: 100, treatment_conversions: 14, treatment_users: 100 } },
+      analysis: binaryResult
+    };
+    localStorage.setItem(browserDraftStorageKey, JSON.stringify(draft));
+    useDraftStore.getState().readDraftBootstrap();
+    const onChange = vi.fn();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={onChange} />);
+    try {
+      expect(view.container.textContent).toContain(binaryResult.interpretation);
+      await act(() => useProjectStore.setState({ activeProject: buildActiveProject("p-2"), activeProjectId: "p-2" }));
+      expect(onChange).toHaveBeenLastCalledWith(null);
+      expect(view.container.textContent).not.toContain(binaryResult.interpretation);
+    } finally {
+      localStorage.removeItem(browserDraftStorageKey);
+      await view.unmount();
+    }
+  });
+
+  it("keeps an in-flight calculation when its own draft is first saved as a project", async () => {
+    useAnalysisStore.setState({ resultsProjectId: null });
+    useProjectStore.setState({ activeProject: null, activeProjectId: null });
+    const calculation = pendingResponse();
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockReturnValueOnce(calculation.promise));
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      await runBinaryAnalysis(view.container);
+      await act(() => useProjectStore.setState({ isSavingProject: true, activeProject: buildActiveProject("p-1"), activeProjectId: "p-1" }));
+      await act(() => useProjectStore.setState({ isSavingProject: false }));
+      await act(() => useAnalysisStore.setState({ resultsProjectId: "p-1" }));
+      await act(() => calculation.resolve(Response.json(binaryResult)));
+      expect(view.container.textContent).toContain(binaryResult.interpretation);
+      expect(findButton(view.container, "Save to project").disabled).toBe(false);
+    } finally {
+      await view.unmount();
+    }
   });
 
   it("renders the post-test form for actual results", async () => {
@@ -25,6 +357,37 @@ describe("ObservedResultsSection", () => {
       expect(view.container.textContent).toContain("Enter actual experiment results");
       expect(view.container.textContent).toContain("Control conversions");
       expect(view.container.textContent).toContain("Analyze results");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["binary", "continuous"] as const)("requires two observations in each arm before submitting a %s analysis", async (metricType) => {
+    seedResultsStores({ analysis: buildAnalysisResult({ metricType }) });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...binaryResult, metric_type: metricType }));
+    vi.stubGlobal("fetch", fetchMock);
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      const input = (id: string) => view.container.querySelector<HTMLInputElement>(`#results-${id}`)!;
+      const fields = metricType === "binary" ? ["conversions"] : ["mean", "std"];
+      const sizeField = metricType === "binary" ? "users" : "n";
+      for (const arm of ["control", "treatment"]) {
+        for (const field of fields) await changeValue(input(`${arm}-${field}`), "1");
+        await changeValue(input(`${arm}-${sizeField}`), "2");
+      }
+      const analyze = findButton(view.container, "Analyze results");
+      for (const arm of ["control", "treatment"]) {
+        const size = input(`${arm}-${sizeField}`);
+        await changeValue(size, "1");
+        await click(analyze);
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(size.validity.rangeUnderflow).toBe(true);
+        await changeValue(size, "2");
+      }
+      await click(analyze);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const request = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+      expect(request[metricType]).toMatchObject({ [`control_${sizeField}`]: 2, [`treatment_${sizeField}`]: 2 });
     } finally {
       await view.unmount();
     }
@@ -48,6 +411,47 @@ describe("ObservedResultsSection", () => {
       // The default seeded plan is binary -> the exact small-sample alternative is offered.
       expect(view.container.textContent).toContain("Fisher's exact (small samples)");
       expect(view.container.textContent).not.toContain("Fisher's exact (small samples)Mann");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("renders an undefined binary relative lift as n/a", async () => {
+    const response = {
+      metric_type: "binary",
+      observed_effect: 1,
+      observed_effect_relative: null,
+      control_rate: 0,
+      treatment_rate: 1,
+      ci_lower: 0.4048,
+      ci_upper: 1.8309,
+      ci_level: 0.95,
+      p_value: 0.0015,
+      test_statistic: 3.17,
+      is_significant: true,
+      power_achieved: 0.88,
+      verdict: "Statistically significant uplift at alpha=0.050",
+      interpretation: "Treatment improved conversion from a zero control rate."
+    };
+    const fetchMock = vi.fn(async (..._args: unknown[]) => ({ ok: true, json: async () => response }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      await flushEffects();
+      const byId = (id: string) => view.container.querySelector<HTMLInputElement>(`#${id}`)!;
+      await changeValue(byId("results-control-conversions"), "0");
+      await changeValue(byId("results-control-users"), "1000");
+      await changeValue(byId("results-treatment-conversions"), "10");
+      await changeValue(byId("results-treatment-users"), "1000");
+
+      await click(findButton(view.container, "Analyze results"));
+      await flushEffects();
+
+      const relativeChangeCard = Array.from(view.container.querySelectorAll(".card")).find(
+        (card) => card.querySelector("strong")?.textContent === "Relative change"
+      );
+      expect(relativeChangeCard?.textContent).toBe("Relative changen/a");
     } finally {
       await view.unmount();
     }
@@ -110,6 +514,18 @@ describe("ObservedResultsSection", () => {
       expect(view.container.textContent).toContain("Fisher's exact two-sided p-value");
       expect(view.container.textContent).toContain("1.3420");
       expect(view.container.textContent).toContain("526.3952");
+
+      // Responses saved before the lineage contract existed still fail closed in the UI.
+      const lineageDisclosure = view.container.querySelector(
+        '[role="note"][aria-labelledby="observed-results-lineage-title"]'
+      );
+      expect(lineageDisclosure).not.toBeNull();
+      expect(lineageDisclosure?.textContent).toContain("Partial evidence lineage");
+      expect(lineageDisclosure?.textContent).toContain("0 of 5 required references available");
+      for (const missingReference of ["Protocol", "Metric", "Query", "Source", "Runner"]) {
+        expect(lineageDisclosure?.textContent).toContain(missingReference);
+      }
+      expect(lineageDisclosure?.textContent).toContain("not verifiable Trialmark evidence");
     } finally {
       await view.unmount();
     }
@@ -166,7 +582,8 @@ describe("ObservedResultsSection", () => {
     }
   });
 
-  it("runs a Poisson rate analysis from events over exposure on any plan", async () => {
+  it.each(["binary", "count"] as const)("runs a Poisson rate analysis from events over exposure on a %s plan", async (plan) => {
+    seedResultsStores({ analysis: buildAnalysisResult({ metricType: plan }) });
     const response = {
       metric_type: "count",
       observed_effect: 0.15,
@@ -189,9 +606,12 @@ describe("ObservedResultsSection", () => {
     const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
     try {
       await flushEffects();
-      // The Poisson rate test is plan-independent: offered even on the default binary plan.
-      await click(findButton(view.container, "Rate (Poisson)"));
-      await flushEffects();
+      const rateButton = findButton(view.container, "Rate (Poisson)");
+      if (plan === "binary") {
+        await click(rateButton);
+        await flushEffects();
+      }
+      expect(rateButton.getAttribute("aria-pressed")).toBe("true");
 
       const byId = (id: string) => view.container.querySelector<HTMLInputElement>(`#${id}`)!;
       await changeValue(byId("results-control-events"), "10");
@@ -217,6 +637,36 @@ describe("ObservedResultsSection", () => {
       expect(view.container.textContent).toContain("rate ratio");
       expect(view.container.textContent).toContain("Poisson exact two-sided p-value");
     } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps a saved binary result in percentage points when opening the Poisson form on a count plan", async () => {
+    seedResultsStores({ analysis: buildAnalysisResult({ metricType: "count" }) });
+    const draft = cloneInitialState();
+    draft.metrics.metric_type = "count";
+    draft.additional_context.observed_results = {
+      request: { metric_type: "binary", binary: { control_conversions: 10, control_users: 100, treatment_conversions: 14, treatment_users: 100 } },
+      analysis: {
+        metric_type: "binary", observed_effect: 4, observed_effect_relative: 40,
+        control_rate: 10, treatment_rate: 14, ci_level: 0.95, ci_lower: -5.2, ci_upper: 13.3,
+        p_value: 0.38, test_statistic: 0.87, is_significant: false, power_achieved: 0.14,
+        verdict: "Inconclusive", interpretation: "Observed conversion increased by four percentage points."
+      }
+    };
+    localStorage.setItem(browserDraftStorageKey, JSON.stringify(draft));
+    useDraftStore.getState().readDraftBootstrap();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      expect(view.container.querySelector<HTMLInputElement>("#results-control-conversions")?.value).toBe("10");
+      await click(findButton(view.container, "Rate (Poisson)"));
+      expect(view.container.querySelector("#results-control-events")).not.toBeNull();
+      expect(view.container.textContent).toContain("+4.0000 pp");
+      expect(view.container.textContent).toContain("[-5.2000 pp, 13.3000 pp]");
+      expect(view.container.textContent).toContain("Effect in percentage points");
+      expect(view.container.textContent).toContain("Control rate");
+    } finally {
+      localStorage.removeItem(browserDraftStorageKey);
       await view.unmount();
     }
   });
@@ -515,6 +965,30 @@ describe("ObservedResultsSection", () => {
       // The trimmed-mean prose is surfaced.
       expect(view.container.textContent).toContain("trimmed mean");
     } finally {
+      await view.unmount();
+    }
+  });
+
+  it("restores a descriptive trimmed result and renders its effect without a confidence plot", async () => {
+    seedResultsStores({ analysis: buildAnalysisResult({ metricType: "continuous" }) });
+    const draft = cloneInitialState();
+    draft.additional_context.observed_results = {
+      request: { metric_type: "trimmed_t", ranked: { control_values: Array(5).fill(5), treatment_values: Array(5).fill(8) } },
+      analysis: descriptiveTrimmedResult
+    };
+    localStorage.setItem(browserDraftStorageKey, JSON.stringify(draft));
+    useDraftStore.getState().readDraftBootstrap();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      await flushEffects();
+      expect(view.container.textContent).toContain(descriptiveTrimmedResult.interpretation);
+      expect(view.container.textContent).toContain("+3.0000");
+      expect(view.container.textContent).toContain("60.00%");
+      expect(view.container.textContent).not.toContain("Significant: No");
+      expect(view.container.textContent).not.toContain("Forest plot");
+      expect(view.container.querySelector("#results-trim-ranked")).not.toBeNull();
+    } finally {
+      localStorage.removeItem(browserDraftStorageKey);
       await view.unmount();
     }
   });

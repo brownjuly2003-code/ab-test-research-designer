@@ -1,4 +1,4 @@
-import type { ResultsRequestPayload } from "../../lib/experiment";
+import type { ResultsAnalysisResponse, ResultsRequestPayload } from "../../lib/experiment";
 
 // The observed-results form supports the two planned metric types plus alternative tests offered on
 // the same data — Mann–Whitney (non-parametric), bootstrap/permutation, quantile treatment effect,
@@ -7,14 +7,13 @@ import type { ResultsRequestPayload } from "../../lib/experiment";
 // ("count") for event-over-exposure data.
 export type ObservedMetricType = "binary" | "continuous" | "equivalence" | "mann_whitney" | "bootstrap" | "quantile" | "trimmed_t" | "fisher_exact" | "boschloo_exact" | "barnard_exact" | "count";
 
-// The local toggle selection: "parametric" is the default analysis (t-test / z-test); the rest are
-// the alternative tests offered on the same data per base metric type.
-export type ObservedTestSelection = "parametric" | "mann_whitney" | "bootstrap" | "quantile" | "trimmed_t" | "equivalence" | "fisher_exact" | "boschloo_exact" | "barnard_exact" | "count";
+// "parametric" selects the base plan's default. The other values select an explicit analyzer.
+export type ObservedTestSelection = "parametric" | Exclude<ObservedMetricType, "continuous">;
 
 // The plan's underlying metric type, as resolved from the calculation summary (see
 // resolveObservedMetricType). Ratio is kept distinct because the generic observed-results form only
 // offers approximations; the exact ratio post-hoc analyzer lives in its own raw-pair section.
-export type ObservedBaseMetricType = "binary" | "continuous" | "ratio";
+export type ObservedBaseMetricType = "binary" | "continuous" | "ratio" | "count";
 
 // Which raw-input form an analyzer reads. Fisher's exact reuses the binary 2x2 form; the rank-based
 // tests share the ranked raw-sample form; TOST reuses the continuous summary form plus a margin.
@@ -73,8 +72,7 @@ export type ActualResultsState = {
 // dedicated raw-pair ratio analyzer and offer conscious approximations (continuous or count), rather
 // than rendering the wrong 2x2-conversions form without warning.
 export function resolveObservedMetricType(metricType: string): ObservedBaseMetricType {
-  if (metricType === "continuous") return "continuous";
-  if (metricType === "ratio") return "ratio";
+  if (metricType === "continuous" || metricType === "ratio" || metricType === "count") return metricType;
   return "binary";
 }
 
@@ -99,6 +97,11 @@ const BASE_DEFAULT_TESTS: Record<ObservedBaseMetricType, BaseDefaultDescriptor> 
     labelKey: "results.observedResults.testType.zTest",
     hintKey: "results.observedResults.testType.fisherHint"
   },
+  count: {
+    metricType: "count",
+    labelKey: "results.observedResults.testType.rate",
+    hintKey: "results.observedResults.testType.rateHint"
+  },
   continuous: {
     metricType: "continuous",
     labelKey: "results.observedResults.testType.parametric",
@@ -112,7 +115,7 @@ const BASE_DEFAULT_TESTS: Record<ObservedBaseMetricType, BaseDefaultDescriptor> 
 };
 
 // Every alternative test offered alongside the default, in toggle display order. `availableFor` lists
-// the base plans whose toggle shows the option (count is plan-independent, so all three). Each option
+// the base plans whose toggle shows the option. Each option
 // resolves to the analyzer of the same name.
 type AlternativeTestDescriptor = {
   test: Exclude<ObservedTestSelection, "parametric">;
@@ -123,15 +126,17 @@ type AlternativeTestDescriptor = {
 };
 
 const ALTERNATIVE_TESTS: readonly AlternativeTestDescriptor[] = [
-  { test: "fisher_exact", metricType: "fisher_exact", availableFor: ["binary"], labelKey: "results.observedResults.testType.fisherExact", hintKey: "results.observedResults.testType.fisherHint" },
-  { test: "boschloo_exact", metricType: "boschloo_exact", availableFor: ["binary"], labelKey: "results.observedResults.testType.boschloo", hintKey: "results.observedResults.testType.boschlooHint" },
-  { test: "barnard_exact", metricType: "barnard_exact", availableFor: ["binary"], labelKey: "results.observedResults.testType.barnard", hintKey: "results.observedResults.testType.barnardHint" },
+  // Count plans previously offered all four binary tests. Saved analyses retain their original form.
+  { test: "binary", ...BASE_DEFAULT_TESTS.binary, availableFor: ["count"] },
+  { test: "fisher_exact", metricType: "fisher_exact", availableFor: ["binary", "count"], labelKey: "results.observedResults.testType.fisherExact", hintKey: "results.observedResults.testType.fisherHint" },
+  { test: "boschloo_exact", metricType: "boschloo_exact", availableFor: ["binary", "count"], labelKey: "results.observedResults.testType.boschloo", hintKey: "results.observedResults.testType.boschlooHint" },
+  { test: "barnard_exact", metricType: "barnard_exact", availableFor: ["binary", "count"], labelKey: "results.observedResults.testType.barnard", hintKey: "results.observedResults.testType.barnardHint" },
   { test: "mann_whitney", metricType: "mann_whitney", availableFor: ["continuous"], labelKey: "results.observedResults.testType.mannWhitney", hintKey: "results.observedResults.testType.hint" },
   { test: "bootstrap", metricType: "bootstrap", availableFor: ["continuous"], labelKey: "results.observedResults.testType.bootstrap", hintKey: "results.observedResults.testType.bootstrapHint" },
   { test: "quantile", metricType: "quantile", availableFor: ["continuous"], labelKey: "results.observedResults.testType.quantile", hintKey: "results.observedResults.testType.quantileHint" },
   { test: "trimmed_t", metricType: "trimmed_t", availableFor: ["continuous"], labelKey: "results.observedResults.testType.trimmedT", hintKey: "results.observedResults.testType.trimmedTHint" },
   { test: "equivalence", metricType: "equivalence", availableFor: ["continuous"], labelKey: "results.observedResults.testType.equivalence", hintKey: "results.observedResults.testType.equivalenceHint" },
-  { test: "count", metricType: "count", availableFor: ["binary", "continuous", "ratio"], labelKey: "results.observedResults.testType.rate", hintKey: "results.observedResults.testType.rateHint" }
+  { test: "count", ...BASE_DEFAULT_TESTS.count, availableFor: ["binary", "continuous", "ratio"] }
 ];
 
 // The input form each analyzer reads. Consumed by the view to pick which fields to render.
@@ -316,16 +321,17 @@ export function observedTestLabelKey(base: ObservedBaseMetricType, test: Observe
   return BASE_DEFAULT_TESTS[base].labelKey;
 }
 
+export function observedEffectUsesPercentagePoints(metricType: ResultsAnalysisResponse["metric_type"]): boolean {
+  return metricType !== "ratio" && observedFormKind(metricType) === "binary";
+}
+
 export function formatObservedValue(
   value: number,
-  metricType: ObservedMetricType,
+  metricType: ResultsAnalysisResponse["metric_type"],
   options: { signed?: boolean; withUnit?: boolean } = {}
 ): string {
   const signedPrefix = options.signed && value > 0 ? "+" : "";
-  // Binary, Fisher's exact and Boschloo's exact all report a proportion difference in percentage
-  // points; they share the "binary" input form, so key the unit off that predicate.
-  const usesPercentagePoints = observedFormKind(metricType) === "binary";
-  const unit = options.withUnit ? (usesPercentagePoints ? " pp" : "") : "";
+  const unit = options.withUnit && observedEffectUsesPercentagePoints(metricType) ? " pp" : "";
   return `${signedPrefix}${value.toFixed(4)}${unit}`;
 }
 
@@ -346,6 +352,14 @@ export function parseSampleValues(text: string): number[] | null {
     values.push(value);
   }
   return values;
+}
+
+// Parse at least two numbers without shifting positions when a pasted cell is empty.
+export function parseNumericCells(text: string): number[] | null {
+  // A spreadsheet may append a line break after the last value.
+  const cells = text.replace(/(?:\r\n|[\r\n])$/, "").split(/\r\n|[,;\t\r\n]/);
+  if (cells.some(cell => cell.trim() === "")) return null;
+  return parseSampleValues(text);
 }
 
 function toFieldValue(value: number | undefined): string {
@@ -471,8 +485,8 @@ function parseContinuousForm(
     !Number.isFinite(continuous.treatment_mean) ||
     !(continuous.treatment_std > 0) ||
     !Number.isInteger(continuous.treatment_n) ||
-    continuous.control_n < 1 ||
-    continuous.treatment_n < 1 ||
+    continuous.control_n < 2 ||
+    continuous.treatment_n < 2 ||
     !(continuous.alpha >= 0.001 && continuous.alpha <= 0.1)
   ) {
     return null;
@@ -595,9 +609,9 @@ export function buildResultsRequest(
       !Number.isInteger(binary.treatment_conversions) ||
       !Number.isInteger(binary.treatment_users) ||
       binary.control_conversions < 0 ||
-      binary.control_users < 1 ||
+      binary.control_users < 2 ||
       binary.treatment_conversions < 0 ||
-      binary.treatment_users < 1 ||
+      binary.treatment_users < 2 ||
       binary.control_conversions > binary.control_users ||
       binary.treatment_conversions > binary.treatment_users ||
       !(binary.alpha >= 0.001 && binary.alpha <= 0.1)

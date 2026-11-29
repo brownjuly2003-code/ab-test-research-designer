@@ -2,10 +2,10 @@ import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ExportFormat, ResultsAnalysisResponse } from "../lib/experiment";
-import { apiUrl, buildApiPayload } from "../lib/experiment";
+import { apiUrl } from "../lib/experiment";
 import { formatLocalizedTimestamp } from "../lib/formatDate";
 import { useAnalysisStore } from "../stores/analysisStore";
-import { readDraftBootstrap, useDraftStore } from "../stores/draftStore";
+import { useDraftStore } from "../stores/draftStore";
 import { useProjectStore } from "../stores/projectStore";
 import Accordion from "./Accordion";
 import ResultsSkeleton from "./ResultsSkeleton";
@@ -30,6 +30,7 @@ import WarningsSection from "./results/WarningsSection";
 import type { SensitivityResponse } from "../lib/generated/api-contract";
 import { buildApiRequestHeaders } from "./results/resultsShared";
 import { buildSensitivityPayload, fetchSensitivityData, isAbortError } from "./results/sensitivityShared";
+import { usePostHocResults } from "./results/usePostHocResults";
 
 type ResultsPanelProps = { onExportReport?: (format: ExportFormat) => void; readonly [key: string]: unknown };
 
@@ -70,7 +71,7 @@ export default function ResultsPanel(_props: ResultsPanelProps) {
   const [sensitivityData, setSensitivityData] = useState<SensitivityResponse | null>(null);
   const [sensitivityLoading, setSensitivityLoading] = useState(false);
   const [sensitivityError, setSensitivityError] = useState("");
-  const [resultsAnalysis, setResultsAnalysis] = useState<ResultsAnalysisResponse | null>(null);
+  const postHoc = usePostHocResults(analysis.isAnalyzing ? null : displayedAnalysis, project.activeProjectId, project.selectedHistoryRun?.id, project.isSavingProject);
   const [standaloneExporting, setStandaloneExporting] = useState(false);
   const [standaloneExportError, setStandaloneExportError] = useState("");
   const [hasLiveData, setHasLiveData] = useState(false);
@@ -89,7 +90,7 @@ export default function ResultsPanel(_props: ResultsPanelProps) {
       setSensitivityError(displayedAnalysis?.report && project.selectedHistoryRun ? t("results.panel.sensitivityUnavailableHistorical") : "");
       return;
     }
-    const payload = buildSensitivityPayload(displayedAnalysis);
+    const payload = buildSensitivityPayload(displayedAnalysis, useDraftStore.getState().draft.metrics);
     if (!payload) {
       setSensitivityData(null);
       setSensitivityLoading(false);
@@ -167,8 +168,20 @@ export default function ResultsPanel(_props: ResultsPanelProps) {
     setStandaloneExporting(true);
     setStandaloneExportError("");
     try {
-      const persistedDraft = buildApiPayload(readDraftBootstrap().form);
-      const response = await fetch(apiUrl("/api/v1/export/html-standalone"), { method: "POST", headers: buildApiRequestHeaders(), body: JSON.stringify({ project_name: project.activeProject?.project_name || persistedDraft.project.project_name || "AB Test Research Designer", hypothesis: project.selectedHistoryRun ? null : persistedDraft.hypothesis.hypothesis_statement || persistedDraft.hypothesis.change_description || null, calculation: displayedAnalysis.calculations, design: displayedAnalysis.report.experiment_design, ai_advice: displayedAnalysis.advice, sensitivity: sensitivityData, results: resultsAnalysis }) });
+      const draft = useDraftStore.getState().draft;
+      const response = await fetch(apiUrl("/api/v1/export/html-standalone"), {
+        method: "POST",
+        headers: buildApiRequestHeaders(),
+        body: JSON.stringify({
+          project_name: project.activeProject?.project_name || draft.project.project_name || "AB Test Research Designer",
+          hypothesis: project.selectedHistoryRun ? null : draft.hypothesis.hypothesis_statement || draft.hypothesis.change_description || null,
+          calculation: displayedAnalysis.calculations,
+          design: displayedAnalysis.report.experiment_design,
+          ai_advice: displayedAnalysis.advice,
+          sensitivity: sensitivityData,
+          results: postHoc.forExport
+        })
+      });
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
         throw new Error(typeof body.detail === "string" ? body.detail : t("results.panel.standaloneExportFailed"));
@@ -211,6 +224,13 @@ export default function ResultsPanel(_props: ResultsPanelProps) {
     ? ["decision", "execution", "planning", "posthoc"]
     : ["planning", "posthoc", "execution", "decision"];
 
+  function resultBadge(result: ResultsAnalysisResponse | null, fallback: string) {
+    if (!result) return { badge: fallback };
+    return result.is_significant
+      ? { badge: t("results.panel.badges.significant"), badgeColor: "accent" as const }
+      : { badge: t("results.panel.badges.review"), badgeColor: "warn" as const };
+  }
+
   const stageContent: Record<StageKey, ReactNode> = {
     planning: (
       <>
@@ -220,21 +240,27 @@ export default function ResultsPanel(_props: ResultsPanelProps) {
         <Accordion title={t("results.panel.accordion.powerCurve")} badge={sensitivityData?.cells?.length ? t("results.panel.cellsCount", { count: sensitivityData.cells.length }) : t("results.panel.badges.pending")}><PowerCurveSection sensitivityData={sensitivityData} sensitivityLoading={sensitivityLoading} sensitivityUnavailableMessage={sensitivityError || t("results.panel.sensitivityUnavailableForConfiguration")} /></Accordion>
         <Accordion title={t("results.panel.accordion.sequentialDesign")} badge={t("results.panel.looksCount", { count: displayedAnalysis?.calculations.sequential_boundaries?.length ?? 0 })}><SequentialDesignSection /></Accordion>
         {showBayesianPosterior ? <Accordion title={t("results.panel.accordion.bayesianPosterior")} badge={displayedAnalysis?.calculations.bayesian_credibility != null ? t("results.panel.credibilityInterval", { percent: Math.round(displayedAnalysis.calculations.bayesian_credibility * 100) }) : t("results.panel.badges.planning")}><BayesianSection /></Accordion> : null}
-        <Accordion title={t("results.panel.accordion.bandit")} badge={t("results.panel.badges.planning")}><BanditSection /></Accordion>
+        <Accordion title={t("results.panel.accordion.bandit")} badge={t("results.panel.badges.planning")}><BanditSection key={postHoc.revision} displayedAnalysis={displayedAnalysis} /></Accordion>
         <Accordion title={t("results.panel.accordion.riskAssessment")} badge={t("results.panel.itemsCount", { count: riskItemsCount })}><RisksSection /></Accordion>
         <Accordion title={t("results.panel.accordion.warningsAndRisks")} badge={t("results.panel.warningsCount", { count: warnings.length })} badgeColor={warningBadgeColor} defaultOpen={warnings.length > 0}><WarningsSection /></Accordion>
       </>
     ),
     posthoc: (
       <>
-        <Accordion title={t("results.panel.accordion.observedResults")} badge={resultsAnalysis ? (resultsAnalysis.is_significant ? t("results.panel.badges.significant") : t("results.panel.badges.review")) : t("results.panel.badges.postTest")} badgeColor={resultsAnalysis ? (resultsAnalysis.is_significant ? "accent" : "warn") : "accent"} defaultOpen><ObservedResultsSection onResultsAnalysisChange={setResultsAnalysis} /></Accordion>
-        <Accordion title={t("results.panel.accordion.ratioResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><RatioResultsSection onResultsAnalysisChange={setResultsAnalysis} /></Suspense></Accordion>
-        <Accordion title={t("results.panel.accordion.categoricalResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><CategoricalResultsSection /></Suspense></Accordion>
-        <Accordion title={t("results.panel.accordion.pairedResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><PairedResultsSection /></Suspense></Accordion>
-        <Accordion title={t("results.panel.accordion.omnibusResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><OmnibusResultsSection /></Suspense></Accordion>
-        <Accordion title={t("results.panel.accordion.survivalResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><SurvivalResultsSection /></Suspense></Accordion>
-        <Accordion title={t("results.panel.accordion.srmCheck")} badge={t("results.panel.badges.manual")}><SrmCheckSection /></Accordion>
-        <Accordion title={t("results.panel.accordion.multipleTesting")} badge={t("results.panel.badges.manual")}><MultipleTestingSection /></Accordion>
+        <Accordion title={t("results.panel.accordion.observedResults")} {...resultBadge(postHoc.observed, t("results.panel.badges.postTest"))} defaultOpen>
+          <ObservedResultsSection onResultsAnalysisChange={postHoc.setObservedResult} />
+        </Accordion>
+        <Accordion title={t("results.panel.accordion.ratioResults")} {...resultBadge(postHoc.ratio, t("results.panel.badges.manual"))}>
+          <Suspense fallback={<div className="status" aria-busy={true} />}>
+            <RatioResultsSection key={postHoc.revision} onResultsAnalysisChange={postHoc.setRatioResult} />
+          </Suspense>
+        </Accordion>
+        <Accordion title={t("results.panel.accordion.categoricalResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><CategoricalResultsSection key={postHoc.revision} /></Suspense></Accordion>
+        <Accordion title={t("results.panel.accordion.pairedResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><PairedResultsSection key={postHoc.revision} /></Suspense></Accordion>
+        <Accordion title={t("results.panel.accordion.omnibusResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><OmnibusResultsSection key={postHoc.revision} /></Suspense></Accordion>
+        <Accordion title={t("results.panel.accordion.survivalResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><SurvivalResultsSection key={postHoc.revision} /></Suspense></Accordion>
+        <Accordion title={t("results.panel.accordion.srmCheck")} badge={t("results.panel.badges.manual")}><SrmCheckSection key={postHoc.revision} /></Accordion>
+        <Accordion title={t("results.panel.accordion.multipleTesting")} badge={t("results.panel.badges.manual")}><MultipleTestingSection key={postHoc.revision} /></Accordion>
       </>
     ),
     execution: (

@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import BanditSection from "../BanditSection";
-import { click, findButton, flushEffects, renderIntoDocument } from "../../../test/dom";
-import { buildAnalysisResult, resetResultsStores, seedResultsStores } from "./resultsTestUtils";
+import { changeValue, click, findButton, flushEffects, renderIntoDocument } from "../../../test/dom";
+import { buildAnalysisResult, pendingResponse } from "./resultsTestUtils";
 
 const banditResponse = {
   arm_allocation: [0.18, 0.82],
@@ -22,18 +23,12 @@ const banditResponse = {
 };
 
 describe("BanditSection", () => {
-  beforeEach(() => {
-    resetResultsStores();
-    seedResultsStores();
-  });
-
   afterEach(() => {
-    resetResultsStores();
     vi.unstubAllGlobals();
   });
 
   it("renders the simulation form for binary metrics", async () => {
-    const view = await renderIntoDocument(<BanditSection />);
+    const view = await renderIntoDocument(<BanditSection displayedAnalysis={buildAnalysisResult()} />);
     try {
       await flushEffects();
 
@@ -46,10 +41,7 @@ describe("BanditSection", () => {
   });
 
   it("shows the binary-only notice for continuous metrics", async () => {
-    resetResultsStores();
-    seedResultsStores({ analysis: buildAnalysisResult({ metricType: "continuous" }) });
-
-    const view = await renderIntoDocument(<BanditSection />);
+    const view = await renderIntoDocument(<BanditSection displayedAnalysis={buildAnalysisResult({ metricType: "continuous" })} />);
     try {
       await flushEffects();
 
@@ -60,23 +52,72 @@ describe("BanditSection", () => {
     }
   });
 
-  it("renders allocation and convergence after simulating", async () => {
-    const fetchMock = vi.fn(async () => ({
-      ok: true,
-      json: async () => banditResponse
-    }));
+  it("shows the assumed best rate and hides the allocation while repeating a simulation", async () => {
+    const pending = pendingResponse();
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(banditResponse)).mockReturnValueOnce(pending.promise);
     vi.stubGlobal("fetch", fetchMock);
 
-    const view = await renderIntoDocument(<BanditSection />);
+    const view = await renderIntoDocument(<BanditSection displayedAnalysis={buildAnalysisResult()} />);
     try {
-      await flushEffects();
       await click(findButton(view.container, "Simulate bandit"));
-      await flushEffects();
-      await flushEffects();
-      await flushEffects();
 
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(view.container.textContent).toContain("Bandit concentrates traffic on Treatment");
+      expect(view.container.textContent).toContain("Highest assumed conversion rate: Treatment");
+      expect(view.container.textContent).toContain("Expected traffic allocation");
+      await click(findButton(view.container, "Simulate bandit"));
+      expect(view.container.textContent).not.toContain("Expected traffic allocation");
+      await act(() => pending.resolve(Response.json(banditResponse)));
+      expect(view.container.textContent).toContain("Expected traffic allocation");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    ["rate", "#bandit-rate-0", "4.1"],
+    ["horizon", "#bandit-horizon", "250"]
+  ])("ignores a late result and clears completed output after editing the %s", async (_, selector, value) => {
+    const pending = pendingResponse();
+    const horizon = selector === "#bandit-horizon" ? 250 : 2000;
+    const current = { ...banditResponse, horizon, regret_curve: [
+      banditResponse.regret_curve[0], { ...banditResponse.regret_curve[1], step: horizon }
+    ] };
+    const api = vi.fn<typeof fetch>().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(Response.json(current));
+    vi.stubGlobal("fetch", api);
+    const view = await renderIntoDocument(<BanditSection displayedAnalysis={buildAnalysisResult()} />);
+    try {
+      await click(findButton(view.container, "Simulate bandit"));
+      await changeValue(view.container.querySelector<HTMLInputElement>(selector)!, value);
+      await click(findButton(view.container, "Simulate bandit"));
+      expect(api).toHaveBeenCalledTimes(2);
+      expect(view.container.textContent).toContain("Expected traffic allocation");
+      await act(() => pending.resolve(Response.json({ detail: "Obsolete simulation" }, { status: 503 })));
+      expect(view.container.textContent).not.toContain("Obsolete simulation");
+      await changeValue(view.container.querySelector<HTMLInputElement>(selector)!, "");
+      expect(view.container.textContent).not.toContain("Expected traffic allocation");
+      expect(findButton(view.container, "Simulate bandit").disabled).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    ["an empty payload", {}],
+    ["another horizon", { ...banditResponse, horizon: 1500 }],
+    ["another arm count", { ...banditResponse, arm_allocation: [0.18, 0.8, 0.02] }],
+    ["another best rate", { ...banditResponse, best_arm_index: 0, best_arm_allocation: 0.18 }],
+    ["invalid probability", { ...banditResponse, probability_best_arm: 1.05 }],
+    ["unnormalized traffic", { ...banditResponse, arm_allocation: [0.25, 0.82] }],
+    ["inconsistent final regret", { ...banditResponse, final_uniform_regret: 11 }],
+    ["missing final step", { ...banditResponse, regret_curve: banditResponse.regret_curve.slice(0, 1) }]
+  ])("rejects a simulation with %s before displaying the chart", async (_, invalid) => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(invalid)).mockResolvedValueOnce(Response.json(banditResponse)));
+    const view = await renderIntoDocument(<BanditSection displayedAnalysis={buildAnalysisResult()} />);
+    try {
+      await click(findButton(view.container, "Simulate bandit"));
+      expect(view.container.querySelector(".error")?.textContent).toBe("Bandit simulation unavailable.");
+      expect(view.container.textContent).not.toContain("Expected traffic allocation");
+      await click(findButton(view.container, "Simulate bandit"));
       expect(view.container.textContent).toContain("Expected traffic allocation");
     } finally {
       await view.unmount();

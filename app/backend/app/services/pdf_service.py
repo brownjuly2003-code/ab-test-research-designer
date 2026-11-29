@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from io import BytesIO
 from textwrap import fill
 from typing import Any
@@ -14,9 +15,17 @@ from matplotlib.axes import Axes
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.figure import Figure
 
+from app.backend.app.services.calculations_service import (
+    allocated_traffic_fraction,
+    binary_sensitivity_candidates,
+    default_planned_test,
+    planned_design_size,
+    power_curve_sample_sizes,
+)
 from app.backend.app.stats.binary import calculate_binary_sample_size
 from app.backend.app.stats.continuous import calculate_continuous_sample_size
 from app.backend.app.stats.duration import estimate_experiment_duration_days
+from app.backend.app.stats.poisson_rate import calculate_poisson_rate_sample_size
 
 PAGE_SIZE = (8.27, 11.69)
 
@@ -127,43 +136,102 @@ def _revision_lines(revisions: list[dict[str, Any]]) -> list[str]:
 
 
 def _candidate_mde_values(current_mde: float) -> list[float]:
-    candidates = [
-        max(1.0, current_mde * 0.5),
-        current_mde,
-        current_mde * 1.5,
-        current_mde * 2.0,
-    ]
-    rounded = sorted({round(value, 2) for value in candidates if value > 0})
-    return rounded[:4]
+    # Scale the entered percentage without rounding small effects to zero or
+    # introducing binary floating-point artifacts in the exported labels.
+    mde = Decimal(str(current_mde))
+    candidates = (max(Decimal(1), mde / 2), mde, mde * Decimal("1.5"), mde * 2)
+    return sorted({float(value) for value in candidates if value > 0})
+
+
+def sensitivity_grid_is_simplified(calculations: dict[str, Any], traffic_split: object) -> bool:
+    """Whether the what-if grid leaves out something the design was sized with.
+
+    ``_build_sensitivity_rows`` sizes a design with the default test of its metric (the
+    z-test, the Poisson rate test for a count metric) at equal allocation and without a
+    cluster design effect. A design planned with another test, with a design effect other
+    than one or as a z-test on an unequal split has other sizes, and an export has to say so
+    next to the grid. The other tests size equal arms whatever the split, as the grid does.
+    """
+    summary = calculations.get("calculation_summary")
+    if not isinstance(summary, dict):
+        summary = {}
+    grid_test = default_planned_test(summary.get("metric_type"))
+    planned_test = summary.get("planned_test") or grid_test
+    design_effect = calculations.get("design_effect")
+    return (
+        planned_test != grid_test
+        or (
+            isinstance(design_effect, (int, float))
+            and not isinstance(design_effect, bool)
+            and design_effect != 1
+        )
+        or (
+            planned_test == "z_test"
+            and isinstance(traffic_split, list)
+            and len(set(traffic_split)) > 1
+        )
+    )
+
+
+def _grid_traffic_fraction(project_payload: dict[str, Any]) -> float:
+    """The traffic share a holdout and mutually exclusive tests leave to the design."""
+    constraints = project_payload.get("constraints")
+    if not isinstance(constraints, dict):
+        return 1.0
+    try:
+        fraction = allocated_traffic_fraction(
+            constraints.get("holdout_fraction"), constraints.get("mutually_exclusive_experiments")
+        )
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 1.0
+    return fraction if 0 < fraction <= 1 else 1.0
 
 
 def _build_sensitivity_rows(project_payload: dict[str, Any], calculations: dict[str, Any]) -> list[dict[str, object]]:
     metrics = project_payload.get("metrics", {})
     setup = project_payload.get("setup", {})
     metric_type = str(metrics.get("metric_type", "binary"))
+    baseline = float(metrics.get("baseline_value", 0.01 if metric_type == "binary" else 1.0))
     alpha = float(calculations.get("calculation_summary", {}).get("alpha", 0.05))
     variants_count = int(setup.get("variants_count", len(setup.get("traffic_split", [50, 50])) or 2))
     traffic_split = [int(value) for value in setup.get("traffic_split", [50, 50])]
     expected_daily_traffic = int(setup.get("expected_daily_traffic", 1))
     audience_share = float(setup.get("audience_share_in_test", 1.0))
     current_mde = float(calculations.get("calculation_summary", {}).get("mde_pct", 5.0))
+    traffic_fraction = _grid_traffic_fraction(project_payload)
     rows: list[dict[str, object]] = []
 
-    for mde in _candidate_mde_values(current_mde):
+    candidates = _candidate_mde_values(current_mde)
+    if metric_type == "binary":
+        candidates = binary_sensitivity_candidates(baseline, current_mde, candidates)
+    for mde in candidates:
         row: dict[str, object] = {"effect_size": mde}
         for power in (0.8, 0.9):
-            if metric_type == "continuous":
+            # The closed form the design's default test is sized with. A ratio metric is the
+            # continuous formula on its linearized value and a count metric the Poisson rate
+            # one: both went through the binary formula, which fails for a baseline of one
+            # or more and means nothing below it.
+            if metric_type in ("continuous", "ratio"):
                 calculation = calculate_continuous_sample_size(
-                    baseline_mean=float(metrics.get("baseline_value", 1.0)),
-                    std_dev=float(metrics.get("std_dev", 1.0)),
+                    baseline_mean=baseline,
+                    std_dev=float(metrics.get("std_dev") or 1.0),
                     mde_pct=mde,
                     alpha=alpha,
                     power=power,
                     variants_count=variants_count,
                 )
+            elif metric_type == "count":
+                calculation = calculate_poisson_rate_sample_size(
+                    baseline_rate=baseline,
+                    mde_pct=mde,
+                    alpha=alpha,
+                    power=power,
+                    exposure_per_user=float(metrics.get("exposure_per_user") or 1.0),
+                    variants_count=variants_count,
+                )
             else:
                 calculation = calculate_binary_sample_size(
-                    baseline_rate=float(metrics.get("baseline_value", 0.01)),
+                    baseline_rate=baseline,
                     mde_pct=mde,
                     alpha=alpha,
                     power=power,
@@ -174,6 +242,7 @@ def _build_sensitivity_rows(project_payload: dict[str, Any], calculations: dict[
                 expected_daily_traffic=expected_daily_traffic,
                 audience_share_in_test=audience_share,
                 traffic_split=traffic_split,
+                traffic_allocation_fraction=traffic_fraction,
             )
             row[f"n_{int(power * 100)}"] = int(calculation["sample_size_per_variant"])
             row[f"days_{int(power * 100)}"] = int(duration["estimated_duration_days"])
@@ -182,41 +251,18 @@ def _build_sensitivity_rows(project_payload: dict[str, Any], calculations: dict[
     return rows
 
 
-def _build_power_curve_points(calculations: dict[str, Any], metrics: dict[str, Any]) -> tuple[list[float], list[int]]:
-    summary = calculations.get("calculation_summary", {})
-    results = calculations.get("results", {})
-    sample_size = int(results.get("sample_size_per_variant", 0) or 0)
-    alpha = float(summary.get("alpha", 0.05))
-    metric_type = str(summary.get("metric_type", "binary"))
-    mde_pct = float(summary.get("mde_pct", 5.0))
-    baseline_value = float(summary.get("baseline_value", 0.01))
-    std_dev = metrics.get("std_dev")
+def _build_power_curve_points(
+    calculations: dict[str, Any], variants_count: int | None = None
+) -> tuple[list[float], list[int]]:
+    """The fixed-horizon size per variant at four power levels.
+
+    Rescaled from the size the analysis computed. The points used to be computed again as a
+    two-variant z-test at the nominal alpha, so the curve of a three-variant, unequal-split,
+    cluster or non-z-test design did not pass through its own plan.
+    """
     powers = [0.7, 0.8, 0.9, 0.95]
-
-    if sample_size <= 0:
-        return powers, [0, 0, 0, 0]
-
-    points: list[int] = []
-    for power in powers:
-        if metric_type == "continuous":
-            calculation = calculate_continuous_sample_size(
-                baseline_mean=baseline_value,
-                std_dev=float(std_dev or 1.0),
-                mde_pct=mde_pct,
-                alpha=alpha,
-                power=power,
-                variants_count=2,
-            )
-        else:
-            calculation = calculate_binary_sample_size(
-                baseline_rate=baseline_value,
-                mde_pct=mde_pct,
-                alpha=alpha,
-                power=power,
-                variants_count=2,
-            )
-        points.append(int(calculation["sample_size_per_variant"]))
-    return powers, points
+    points = power_curve_sample_sizes(calculations, powers, variants_count=variants_count)
+    return powers, points if points is not None else [0, 0, 0, 0]
 
 
 def generate_report_pdf(project: dict[str, Any], analysis: dict[str, Any], revisions: list[dict[str, Any]]) -> bytes:
@@ -229,7 +275,11 @@ def generate_report_pdf(project: dict[str, Any], analysis: dict[str, Any], revis
     traffic_split = report.get("experiment_design", {}).get("traffic_split", setup.get("traffic_split", []))
     expected_daily_traffic = setup.get("expected_daily_traffic", "-")
     sensitivity_rows = _build_sensitivity_rows(payload, calculations)
-    powers, sample_sizes = _build_power_curve_points(calculations, metrics)
+    mde_pct = calculations.get("calculation_summary", {}).get("mde_pct")
+    mde_label = str(mde_pct).removesuffix(".0") if mde_pct is not None else "-"
+    powers, sample_sizes = _build_power_curve_points(
+        calculations, len(traffic_split) if isinstance(traffic_split, list) else None
+    )
     buffer = BytesIO()
 
     with PdfPages(buffer) as pdf:
@@ -240,7 +290,7 @@ def generate_report_pdf(project: dict[str, Any], analysis: dict[str, Any], revis
         summary_fig.text(0.07, 0.84, f"Created: {_format_timestamp(project.get('created_at'))}", fontsize=10)
         summary_fig.text(0.07, 0.815, f"Metric type: {metrics.get('metric_type', '-')}", fontsize=10)
         summary_fig.text(0.07, 0.79, f"Primary metric: {metrics.get('primary_metric_name', '-')}", fontsize=10)
-        summary_fig.text(0.07, 0.765, f"MDE: {_format_value(calculations.get('calculation_summary', {}).get('mde_pct'))}%", fontsize=10)
+        summary_fig.text(0.07, 0.765, f"MDE: {mde_label}%", fontsize=10)
         summary_fig.text(0.07, 0.74, "Test type: two-tailed (default)", fontsize=10)
         variant_axis = summary_fig.add_axes((0.07, 0.12, 0.86, 0.54))
         variant_rows = [
@@ -257,23 +307,48 @@ def generate_report_pdf(project: dict[str, Any], analysis: dict[str, Any], revis
         results_fig = plt.figure(figsize=PAGE_SIZE)
         _page_title(results_fig, "Sample Size Results", "Required sample, traffic, and guardrail detectability")
         sample_axis = results_fig.add_axes((0.07, 0.58, 0.86, 0.28))
+        fixed_results = calculations.get("results", {})
+        try:
+            planned = planned_design_size(calculations)
+        except (KeyError, TypeError):
+            planned = {
+                "sequential": False,
+                "sample_size_per_variant": fixed_results.get("sample_size_per_variant"),
+                "estimated_duration_days": fixed_results.get("estimated_duration_days"),
+            }
         sample_rows = [
             [
                 str(variant.get("name", f"Variant {index + 1}")),
-                _format_value(calculations.get("results", {}).get("sample_size_per_variant")),
+                _format_value(planned["sample_size_per_variant"]),
                 _format_value(expected_daily_traffic),
-                _format_value(calculations.get("results", {}).get("estimated_duration_days")),
+                _format_value(planned["estimated_duration_days"]),
             ]
             for index, variant in enumerate(variants)
         ]
         _render_table(sample_axis, sample_rows, ["Variant", "Required n", "Daily traffic", "Duration (days)"])
+        if planned["sequential"]:
+            results_fig.text(
+                0.07,
+                0.50,
+                fill(
+                    "Group-sequential plan with "
+                    f"{len(calculations.get('sequential_boundaries') or [])} looks: required n and "
+                    "duration are the maximum of the sequential design. Fixed-horizon design: "
+                    f"{_format_value(fixed_results.get('sample_size_per_variant'))} per variant, "
+                    f"{_format_value(fixed_results.get('estimated_duration_days'))} days; the "
+                    "sensitivity table and the power curve below are fixed-horizon.",
+                    110,
+                ),
+                fontsize=9,
+                va="top",
+            )
         results_fig.text(
             0.07,
             0.53,
             "Power settings: "
             f"alpha={_format_value(calculations.get('calculation_summary', {}).get('alpha'))}, "
             f"power={_format_value(calculations.get('calculation_summary', {}).get('power'))}, "
-            f"MDE={_format_value(calculations.get('calculation_summary', {}).get('mde_pct'))}%",
+            f"MDE={mde_label}%",
             fontsize=10,
         )
         guardrail_axis = results_fig.add_axes((0.07, 0.12, 0.86, 0.33))
@@ -293,10 +368,21 @@ def generate_report_pdf(project: dict[str, Any], analysis: dict[str, Any], revis
         _page_title(chart_fig, "Power Curve", "Power curve plus a compact sensitivity table")
         chart_axis = chart_fig.add_axes((0.10, 0.55, 0.80, 0.28))
         chart_axis.plot(powers, sample_sizes, marker="o", linewidth=2.5, color="#0f766e")
-        chart_axis.set_title("Power Curve", fontsize=12)
+        chart_axis.set_title("Power Curve (approximation)", fontsize=12)
         chart_axis.set_xlabel("Power target")
         chart_axis.set_ylabel("Sample size / variant")
         chart_axis.grid(True, linestyle="--", linewidth=0.6, alpha=0.35)
+        chart_notes = [
+            "Sizes at the other power levels are rescaled from the computed size with normal "
+            "quantiles: an approximation, coarser for exact tests."
+        ]
+        if sensitivity_grid_is_simplified(calculations, traffic_split):
+            chart_notes.append(
+                "The sensitivity table is a simplified model: the size for the metric's "
+                "default test at equal allocation, without this design's planned test, cluster "
+                "design effect or traffic split."
+            )
+        chart_fig.text(0.07, 0.485, fill(" ".join(chart_notes), 125), fontsize=8.5, va="top")
         sensitivity_axis = chart_fig.add_axes((0.07, 0.12, 0.86, 0.30))
         sensitivity_table_rows = [
             [

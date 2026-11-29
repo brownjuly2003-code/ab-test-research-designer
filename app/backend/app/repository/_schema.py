@@ -108,6 +108,7 @@ def create_api_key_tables(connection: sqlite3.Connection) -> None:
             name TEXT NOT NULL,
             key_hash TEXT NOT NULL UNIQUE,
             scope TEXT NOT NULL,
+            role TEXT,
             created_at TEXT NOT NULL,
             last_used_at TEXT,
             revoked_at TEXT,
@@ -406,6 +407,22 @@ def create_execution_tables(connection: sqlite3.Connection) -> None:
         ON excluded_users (experiment_id, user_id)
         """
     )
+    # Monitoring plan: the planned sample size and look boundaries an experiment is read
+    # against, stored at its first read with exposures. Live stats used to recompute the plan
+    # from the design on every read, so a release that changed the sizing moved the look counts
+    # of experiments already running. One row per experiment; replaced only when the design
+    # inputs change.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS monitoring_plans (
+            experiment_id TEXT PRIMARY KEY,
+            plan_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY(experiment_id) REFERENCES projects(id) ON DELETE CASCADE
+        )
+        """
+    )
 
 
 def migrate_db(connection: sqlite3.Connection) -> None:
@@ -463,6 +480,16 @@ def migrate_db(connection: sqlite3.Connection) -> None:
             connection.execute(
                 f"UPDATE {event_table} SET occurred_at = created_at WHERE occurred_at IS NULL"
             )
+
+    # Approval role on an issued key (I-01): a decision recorded through this key
+    # can say its role came from a credential rather than from the policy default.
+    # Nullable, so every key issued before this column keeps its old meaning.
+    api_key_columns = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(api_keys)").fetchall()
+    }
+    if "role" not in api_key_columns:
+        connection.execute("ALTER TABLE api_keys ADD COLUMN role TEXT")
 
     # Webhook outbox (F-09): deliveries are queued in the database and claimed by a
     # worker under a lease, so retries survive a restart. Rows that were mid-flight

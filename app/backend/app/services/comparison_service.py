@@ -1,9 +1,11 @@
 from statistics import median
 from typing import Any
 
-from app.backend.app.stats.binary import calculate_binary_sample_size
-from app.backend.app.stats.continuous import calculate_continuous_sample_size
-from app.backend.app.stats.duration import estimate_experiment_duration_days
+from app.backend.app.services.calculations_service import (
+    binary_sensitivity_candidates,
+    calculate_experiment_metrics,
+    planned_design_size,
+)
 
 RISK_CATEGORIES = ("statistical", "product", "technical", "operational")
 WARNING_SEVERITY_ORDER = {"high": 3, "medium": 2, "low": 1}
@@ -87,21 +89,13 @@ def _warning_severity(analysis_run: dict[str, Any]) -> str:
 
 
 def _build_sensitivity_scale(default_values: list[float], current_value: float, limit: int) -> list[float]:
-    normalized_current = round(float(current_value), 4)
-    available = sorted({round(float(value), 4) for value in [*default_values, normalized_current]})
-    if len(available) <= limit:
-        return available
-
-    selected = {normalized_current}
-    remaining = sorted(
-        (value for value in available if value != normalized_current),
-        key=lambda value: (abs(value - normalized_current), value),
+    # Rounding identifies a nearby default to replace; sizing uses the saved value.
+    rounded_current = round(current_value, 4)
+    nearest = sorted(
+        (value for value in default_values if value != rounded_current),
+        key=lambda value: (abs(value - current_value), value),
     )
-    for value in remaining:
-        if len(selected) >= limit:
-            break
-        selected.add(value)
-    return sorted(selected)
+    return sorted([current_value, *nearest[:limit - 1]])
 
 
 def _build_sensitivity(project: dict[str, Any], analysis_run: dict[str, Any]) -> dict[str, Any] | None:
@@ -116,10 +110,11 @@ def _build_sensitivity(project: dict[str, Any], analysis_run: dict[str, Any]) ->
 
     if variants < 2 or len(traffic_split) != variants:
         return None
-    if metric_type not in {"binary", "continuous"}:
+    if metric_type not in {"binary", "continuous", "ratio", "count"}:
         return None
 
-    current_mde = summary.get("mde_absolute") if metric_type == "continuous" else summary.get("mde_pct")
+    absolute_mde = metric_type in {"continuous", "ratio"}
+    current_mde = summary.get("mde_absolute") if absolute_mde else summary.get("mde_pct")
     current_power = summary.get("power")
     baseline_value = summary.get("baseline_value")
     alpha = summary.get("alpha")
@@ -127,45 +122,60 @@ def _build_sensitivity(project: dict[str, Any], analysis_run: dict[str, Any]) ->
     if not all(isinstance(value, (int, float)) for value in (current_mde, current_power, baseline_value, alpha, daily_traffic)):
         return None
 
-    mde_values = _build_sensitivity_scale(DEFAULT_MDE_VALUES, float(current_mde), 5)
+    metrics = analysis_run.get("design_metrics")
+    if metrics is None and project["updated_at"] <= analysis_run["created_at"]:
+        # Older workspaces can lack revision history.
+        metrics = project["payload"]["metrics"]
+    if (absolute_mde or metric_type == "count") and (not metrics or metrics.get("metric_type") != metric_type):
+        return None
+    metrics = metrics or {}
+    std_dev = metrics.get("std_dev")
+    if absolute_mde and (not isinstance(std_dev, (int, float)) or std_dev <= 0 or baseline_value <= 0):
+        return None
+    # Calculate a fixed-horizon design for each cell, with the saved test, split,
+    # clustering and traffic constraints. The saved effective traffic already
+    # includes the audience share.
+    sizing_inputs = {
+        "metric_type": metric_type,
+        "baseline_value": baseline_value,
+        "std_dev": std_dev,
+        "exposure_per_user": metrics.get("exposure_per_user"),
+        "planned_test": summary.get("planned_test"),
+        "equivalence_margin_pct": summary.get("equivalence_margin_pct"),
+        "alpha": alpha,
+        "variants_count": variants,
+        "traffic_split": traffic_split,
+        "randomization_unit": experiment_design.get("randomization_unit"),
+        "avg_cluster_size": calculations.get("avg_cluster_size"),
+        "icc": calculations.get("icc"),
+        "expected_daily_traffic": daily_traffic,
+        "audience_share_in_test": 1,
+        "holdout_fraction": results.get("holdout_fraction"),
+        "mutually_exclusive_experiments": results.get("mutually_exclusive_experiments"),
+    }
+    defaults = DEFAULT_MDE_VALUES
+    if metric_type == "binary":
+        defaults = binary_sensitivity_candidates(float(baseline_value), float(current_mde), defaults)
+    mde_values = _build_sensitivity_scale(defaults, float(current_mde), 5)
     power_values = _build_sensitivity_scale(DEFAULT_POWER_VALUES, float(current_power), 4)
     cells: list[dict[str, float | int]] = []
 
     for mde in mde_values:
+        mde_pct = mde / baseline_value * 100 if absolute_mde else mde
+        if mde == current_mde:
+            mde_pct = summary.get("mde_pct", mde_pct)
         for power in power_values:
-            if metric_type == "continuous":
-                std_dev = project.get("payload", {}).get("metrics", {}).get("std_dev")
-                if not isinstance(std_dev, (int, float)) or std_dev <= 0:
-                    return None
-                calculation = calculate_continuous_sample_size(
-                    baseline_mean=float(baseline_value),
-                    std_dev=float(std_dev),
-                    mde_pct=(float(mde) / float(baseline_value)) * 100,
-                    alpha=float(alpha),
-                    power=float(power),
-                    variants_count=variants,
-                )
-            else:
-                calculation = calculate_binary_sample_size(
-                    baseline_rate=float(baseline_value),
-                    mde_pct=float(mde),
-                    alpha=float(alpha),
-                    power=float(power),
-                    variants_count=variants,
-                )
-
-            duration = estimate_experiment_duration_days(
-                sample_size_per_variant=int(calculation["sample_size_per_variant"]),
-                expected_daily_traffic=float(daily_traffic),
-                audience_share_in_test=1,
-                traffic_split=traffic_split,
-            )
+            try:
+                calculation = calculate_experiment_metrics({**sizing_inputs, "mde_pct": mde_pct, "power": power})["results"]
+            except ValueError:
+                # An incomplete saved analysis can still be compared without its optional grid.
+                return None
             cells.append(
                 {
                     "mde": float(mde),
                     "power": float(power),
                     "sample_size_per_variant": int(calculation["sample_size_per_variant"]),
-                    "duration_days": float(duration["estimated_duration_days"]),
+                    "duration_days": float(calculation["estimated_duration_days"]),
                 }
             )
 
@@ -300,6 +310,8 @@ def _comparison_highlights(
 def _comparison_entry(project: dict[str, Any], analysis_run: dict[str, Any]) -> dict[str, Any]:
     report = analysis_run["analysis"]["report"]
     calculations = analysis_run["analysis"]["calculations"]
+    # The same numbers the report quotes: the sequential maximum for a plan with interim looks.
+    planned = planned_design_size(calculations)
     warning_codes = _warning_codes(analysis_run)
     primary_metrics = report.get("metrics_plan", {}).get("primary", [])
 
@@ -312,9 +324,9 @@ def _comparison_entry(project: dict[str, Any], analysis_run: dict[str, Any]) -> 
         "analysis_run_id": analysis_run["id"],
         "metric_type": calculations["calculation_summary"]["metric_type"],
         "primary_metric": primary_metrics[0] if primary_metrics else project["payload"]["metrics"]["primary_metric_name"],
-        "sample_size_per_variant": calculations["results"]["sample_size_per_variant"],
-        "total_sample_size": calculations["results"]["total_sample_size"],
-        "estimated_duration_days": calculations["results"]["estimated_duration_days"],
+        "sample_size_per_variant": planned["sample_size_per_variant"],
+        "total_sample_size": planned["total_sample_size"],
+        "estimated_duration_days": planned["estimated_duration_days"],
         "warnings_count": len(warning_codes),
         "warning_codes": warning_codes,
         "risk_highlights": _risk_highlights(analysis_run),

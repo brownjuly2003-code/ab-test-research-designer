@@ -415,6 +415,9 @@ from app.backend.app.schemas.api._results import (
     CategoricalResultsResponse as CategoricalResultsResponse,
 )
 from app.backend.app.schemas.api._results import (
+    DescriptiveTrimmedResult as DescriptiveTrimmedResult,
+)
+from app.backend.app.schemas.api._results import (
     ObservedResultsBinary as ObservedResultsBinary,
 )
 from app.backend.app.schemas.api._results import (
@@ -425,6 +428,9 @@ from app.backend.app.schemas.api._results import (
 )
 from app.backend.app.schemas.api._results import (
     ObservedResultsRanked as ObservedResultsRanked,
+)
+from app.backend.app.schemas.api._results import (
+    ObservedResultsResponse as ObservedResultsResponse,
 )
 from app.backend.app.schemas.api._results import (
     OmnibusGroupSummary as OmnibusGroupSummary,
@@ -557,6 +563,8 @@ __all__ = [
     "ReadinessResponse",
     "ResultsRequest",
     "ResultsResponse",
+    "ObservedResultsResponse",
+    "DescriptiveTrimmedResult",
     "SensitivityCell",
     "SensitivityRequest",
     "SensitivityResponse",

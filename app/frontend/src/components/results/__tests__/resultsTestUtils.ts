@@ -11,6 +11,23 @@ import { useProjectStore } from "../../../stores/projectStore";
 const initialAnalysisState = useAnalysisStore.getState();
 const initialProjectState = useProjectStore.getState();
 
+export const descriptiveTrimmedResult = {
+  metric_type: "trimmed_t" as const,
+  observed_effect: 3, observed_effect_relative: 60, ci_level: 0.95,
+  ci_lower: null, ci_upper: null, p_value: null, test_statistic: null,
+  is_significant: null, power_achieved: null,
+  verdict: "Cannot compute: zero standard error",
+  interpretation: "The trimmed means differ by 3. The confidence interval is unavailable."
+};
+
+export function pendingResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 export const defaultSensitivityData = {
   cells: [
     {
@@ -38,7 +55,7 @@ export function resetResultsStores() {
 export function buildAnalysisResult(options: {
   adviceAvailable?: boolean;
   adviceErrorCode?: string;
-  metricType?: "binary" | "continuous" | "ratio";
+  metricType?: AnalysisResponsePayload["calculations"]["calculation_summary"]["metric_type"];
 } = {}): AnalysisResponsePayload {
   const metricType = options.metricType ?? "binary";
   // Ratio sizing is delta-method-on-continuous under the hood (WS2), so it shares the continuous

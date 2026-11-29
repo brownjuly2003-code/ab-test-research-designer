@@ -10,6 +10,7 @@ from app.backend.app.stats.always_valid import default_mixture_variance
 from .common import _annotate_multiple_comparison, _expected_absolute_effect
 from .cuped import _build_cuped_block
 from .guardrails import _build_guardrail_block
+from .per_look import per_look_applicability
 from .primary import (
     _build_comparison,
     _build_ratio_comparisons,
@@ -39,9 +40,15 @@ def build_live_stats(
     identity_resolution_summary: dict[str, Any] | None = None,
     exclusion_summary: dict[str, Any] | None = None,
     population_diagnostics: dict[str, Any] | None = None,
+    monitoring_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the live-stats payload from a stored experiment design and the current
     per-variation analysis aggregates (``repository.get_experiment_analysis_aggregates``).
+
+    ``monitoring_plan`` is the stored plan (``repository.get_monitoring_plan``): the planned
+    sample size and look boundaries the read is evaluated against. ``None`` or a plan for other
+    sizing inputs is replaced by a plan computed from the design for this read only, and the
+    sequential block then reports ``plan_stored: False``.
 
     ``cuped_aggregates`` (``repository.get_cuped_aggregates``) carries the per-variation CUPED
     sufficient statistics over users with a pre-period covariate; ``None`` / empty keeps the
@@ -76,7 +83,7 @@ def build_live_stats(
 
     metric_type = metrics.get("metric_type", "binary")
     primary_metric_name = metrics.get("primary_metric_name", "")
-    baseline_value = float(metrics.get("baseline_value", 0.0))
+    baseline_value = float(metrics.get("baseline_value") or 0.0)
     alpha = float(metrics.get("alpha", 0.05))
     variants_count = int(setup.get("variants_count", 2))
     traffic_split = setup.get("traffic_split", [])
@@ -147,7 +154,19 @@ def build_live_stats(
         variants_count=variants_count,
         total_exposed=exposures_total,
         comparisons=comparisons,
+        monitoring_plan=monitoring_plan,
     )
+    comparison_aggregates = ratio_aggregates if metric_type == "ratio" else aggregates
+    counts_available = (comparison_aggregates or {}).get("variations") is not None
+    planned_shares = expected_fractions if traffic_split and all(weight > 0 for weight in traffic_split) else []
+    for comparison in comparisons:
+        applicability = per_look_applicability(
+            project_payload, sequential, comparison, planned_shares, counts_available=counts_available
+        )
+        comparison["per_look_applicability"] = applicability
+        if applicability["action"] == "block" and applicability["subject"] == "obf":
+            comparison["sequential_significant"] = None
+
     exposed_by_index = {
         int(arm["variation_index"]): int(arm["exposed_users"]) for arm in arms
     }

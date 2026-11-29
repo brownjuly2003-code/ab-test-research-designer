@@ -314,7 +314,7 @@
   "a.km.wT": "instantes de evento distintos",
   "a.km.wD": "eventos en el instante t<sub>i</sub>",
   "a.km.wN": "en riesgo justo antes de t<sub>i</sub>",
-  "a.km.ex": "Curva de churn del control del conjunto de datos de abajo: Ŝ(25) = <span class='num'>0,25</span> [0,005; 0,495] — al día 25 solo queda una cuarta parte, y con esta muestra el intervalo muestra honestamente lo poco que eso queda fijado.",
+  "a.km.ex": "En el ejemplo siguiente, la retención estimada en el grupo de control el día 25 es del <span class='num'>25 %</span> (IC del 95 % entre el 0,5 % y el 49,5 %). La mediana del tiempo hasta el abandono corresponde al primer día en que la retención cae al 50 % o menos. En el grupo de control ocurre el día 14. En el grupo experimental la retención sigue en el 58,3 % el día 30, por lo que aún no se ha alcanzado la mediana.",
   "a.lr.tag": "Análisis · supervivencia",
   "a.lr.h4": "Log-rank y Fleming–Harrington",
   "a.lr.p": "El test de log-rank compara curvas enteras, no un punto: en cada instante de evento acumula los eventos observados contra los esperados en el grupo 1 (Mantel–Cox, O − E sobre la varianza V). <strong>Fleming–Harrington G(ρ,γ)</strong> es la familia ponderada: ρ &gt; 0 acentúa las diferencias tempranas, γ &gt; 0 las tardías; G(0,0) es exactamente log-rank. Para k grupos el estadístico es la forma cuadrática zᵀV⁻¹z ~ χ²(k−1).",

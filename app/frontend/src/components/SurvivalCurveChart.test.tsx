@@ -27,10 +27,10 @@ type AxeMatcher = {
 };
 
 const series = [
-  { time: 0, control: 1, treatment: 1 },
-  { time: 6, control: 0.9, treatment: 0.857143 },
-  { time: 10, control: 0.72, treatment: 0.752941 },
-  { time: 23, control: 0.1, treatment: 0.448179 }
+  { time: 0, survival: [1, 1] },
+  { time: 6, survival: [0.9, 0.857143] },
+  { time: 10, survival: [0.72, 0.752941] },
+  { time: 23, survival: [0.1, 0.448179] }
 ];
 
 describe("SurvivalCurveChart", () => {
@@ -38,34 +38,60 @@ describe("SurvivalCurveChart", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders a labelled survival-curve region", async () => {
+  it("names the keyboard-focusable plot and shows a point for an arm observed only at time zero", async () => {
     const view = await renderIntoDocument(
       <SurvivalCurveChart
-        series={series}
-        controlLabel="Control"
-        treatmentLabel="Treatment"
-        ariaLabel="Kaplan-Meier survival curves for the control and treatment arms"
+        series={[
+          { time: 0, survival: [0.5, 1] },
+          { time: 0.25, survival: [null, 0.5] }
+        ]}
+        armLabels={["Control", "Treatment"]}
+        ariaLabel="Kaplan-Meier survival curves"
         timeAxisLabel="Time"
         survivalAxisLabel="Survival S(t)"
       />
     );
     try {
       await flushEffects();
-      const region = view.container.querySelector('[role="img"]');
-      expect(region).not.toBeNull();
-      expect(region?.getAttribute("aria-label")).toContain("survival");
+      const plot = view.container.querySelector('svg[role="application"][tabindex="0"]')!;
+      expect(plot.getAttribute("aria-label")).toBe("Kaplan-Meier survival curves");
+      expect(plot.closest('[role="img"]')).toBeNull();
+      expect(plot.querySelectorAll(".recharts-line-dot")).toHaveLength(1);
+      const ticks = plot.querySelectorAll(".recharts-xAxis-tick-labels .recharts-cartesian-axis-tick-value");
+      expect(ticks[ticks.length - 1]?.textContent).toBe("0.25");
     } finally {
       await view.unmount();
     }
-  }, 15000);
+  });
+
+  it.each([
+    { interval: "zero", times: [0], labels: ["0"] },
+    { interval: "the smallest positive duration", times: [0, Number.MIN_VALUE], labels: ["0", "5e-324"] }
+  ])("labels only observable times when follow-up is $interval", async ({ times, labels }) => {
+    const view = await renderIntoDocument(
+      <SurvivalCurveChart
+        series={times.map(time => ({ time, survival: [0.5, 0] }))}
+        armLabels={["Control", "Treatment"]}
+        ariaLabel="Kaplan-Meier survival curves"
+        timeAxisLabel="Time"
+        survivalAxisLabel="Survival S(t)"
+      />
+    );
+    try {
+      await flushEffects();
+      const ticks = view.container.querySelectorAll(".recharts-xAxis-tick-labels .recharts-cartesian-axis-tick-value");
+      expect(Array.from(ticks, tick => tick.textContent)).toEqual(labels);
+    } finally {
+      await view.unmount();
+    }
+  });
 
   it("has no axe violations", async () => {
     const view = await renderIntoDocument(
       <SurvivalCurveChart
         series={series}
-        controlLabel="Control"
-        treatmentLabel="Treatment"
-        ariaLabel="Kaplan-Meier survival curves for the control and treatment arms"
+        armLabels={["Control", "Treatment"]}
+        ariaLabel="Kaplan-Meier survival curves"
         timeAxisLabel="Time"
         survivalAxisLabel="Survival S(t)"
       />
@@ -76,5 +102,5 @@ describe("SurvivalCurveChart", () => {
     } finally {
       await view.unmount();
     }
-  }, 15000);
+  });
 });

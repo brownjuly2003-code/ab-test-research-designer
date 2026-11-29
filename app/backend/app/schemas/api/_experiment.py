@@ -9,7 +9,7 @@ from app.backend.app.constants import (
     MetricType,
 )
 from app.backend.app.i18n import translate
-from app.backend.app.schemas.api._results import ResultsRequest, ResultsResponse
+from app.backend.app.schemas.api._results import ObservedResultsResponse, ResultsRequest
 
 
 class ProjectContext(BaseModel):
@@ -245,7 +245,7 @@ class SavedObservedResults(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     request: ResultsRequest
-    analysis: ResultsResponse
+    analysis: ObservedResultsResponse
     saved_at: str | None = None
 
 

@@ -11,7 +11,7 @@ from app.backend.app.schemas.api._calculation import (
 )
 from app.backend.app.schemas.api._experiment import ExperimentInput
 from app.backend.app.schemas.api._llm import LlmAdviceResponse
-from app.backend.app.schemas.api._results import ResultsResponse
+from app.backend.app.schemas.api._results import ObservedResultsResponse
 from app.backend.app.schemas.report import ExperimentReport
 
 
@@ -95,7 +95,7 @@ class ProjectComparisonItem(BaseModel):
     warning_severity: str
     recommendation_highlights: list[str]
     sensitivity: SensitivityResponse | None = None
-    observed_results: ResultsResponse | None = None
+    observed_results: ObservedResultsResponse | None = None
 
 
 class ProjectComparisonDelta(BaseModel):

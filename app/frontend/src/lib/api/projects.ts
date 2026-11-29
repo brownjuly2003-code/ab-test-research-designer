@@ -58,7 +58,8 @@ export type CompareMultipleProjectsRequestOptions = {
 
 export async function saveProjectRequest(
   form: FullPayload,
-  activeProjectId: string | null
+  activeProjectId: string | null,
+  errorFallback = "Project save failed"
 ): Promise<SaveProjectResponse> {
   const isUpdate = activeProjectId !== null;
   return apiJsonRequest<SaveProjectResponse>(
@@ -66,7 +67,7 @@ export async function saveProjectRequest(
     {
       method: isUpdate ? "PUT" : "POST",
       body: buildApiPayload(form),
-      errorFallback: "Project save failed"
+      errorFallback
     }
   );
 }

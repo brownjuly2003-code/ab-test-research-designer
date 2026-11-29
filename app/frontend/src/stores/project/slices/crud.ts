@@ -9,7 +9,8 @@ import {
   restoreProjectRequest,
   saveProjectRequest
 } from "../../../lib/api";
-import { buildApiPayload } from "../../../lib/experiment";
+import { buildApiPayload, type FullPayload } from "../../../lib/experiment";
+import { useDraftStore } from "../../draftStore";
 import {
   resolveErrorMessage,
   toSavedProject,
@@ -33,6 +34,7 @@ export function createCrudActions(
   | "refreshProjects"
   | "loadProjects"
   | "loadProject"
+  | "saveObservedResults"
   | "saveProject"
   | "persistAnalysisSnapshot"
   | "archiveProject"
@@ -105,7 +107,33 @@ export function createCrudActions(
         return null;
       }
     },
+    saveObservedResults: async (projectId, results) => {
+      if (get().isSavingProject || get().activeProjectId !== projectId) return null;
+      applyStoreUpdate({ isSavingProject: true });
+      const { draft, draftGeneration } = useDraftStore.getState();
+      const withResults = (form: FullPayload): FullPayload => ({
+        ...form, additional_context: { ...form.additional_context, observed_results: results }
+      });
+      try {
+        const submitted = withResults(draft);
+        const record = await saveProjectRequest(submitted, projectId, t("results.observedResults.validation.saveUnavailable"));
+        if (get().activeProjectId !== projectId) return null;
+
+        const current = useDraftStore.getState();
+        let updated = current.draft;
+        const sameDraft = current.draftGeneration === draftGeneration;
+        if (sameDraft) updated = current.draft === draft ? submitted : withResults(current.draft);
+        const savedSerializedForm = JSON.stringify(buildApiPayload(submitted));
+        const currentSerializedForm = updated === submitted ? savedSerializedForm : JSON.stringify(buildApiPayload(updated));
+        if (sameDraft) current.replaceDraft(updated, { markDirty: currentSerializedForm !== savedSerializedForm });
+        syncPersistedProject(record, savedSerializedForm, { currentSerializedForm, savedSerializedForm });
+        return sameDraft ? record : null;
+      } finally {
+        applyStoreUpdate({ isSavingProject: false });
+      }
+    },
     saveProject: async (draft, persistedAnalysis, currentAnalysisRunId) => {
+      if (get().isSavingProject) return null;
       get().clearProjectError();
       applyStoreUpdate({ isSavingProject: true });
       const isUpdate = get().activeProjectId !== null;

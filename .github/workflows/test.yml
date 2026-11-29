@@ -26,14 +26,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            verify_args: "--with-e2e --with-coverage --artifacts-dir .ci-artifacts"
-          - os: windows-latest
-            verify_args: "--skip-smoke"
+        # Keep weekly/manual Windows coverage while reducing push/PR minutes.
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]') }}
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -41,7 +38,7 @@ jobs:
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "26"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: |
             app/frontend/package-lock.json
@@ -65,7 +62,7 @@ jobs:
         run: python -m playwright install chromium
 
       - name: Run verify pipeline
-        run: python scripts/verify_all.py ${{ matrix.verify_args }}
+        run: python scripts/verify_all.py ${{ matrix.os == 'ubuntu-latest' && '--with-e2e --with-coverage --artifacts-dir .ci-artifacts' || '--skip-smoke' }}
 
       - name: Upload verify metrics artifacts
         if: matrix.os == 'ubuntu-latest'
@@ -93,14 +90,11 @@ jobs:
     timeout-minutes: 15
     env:
       AB_DATABASE_URL: postgresql://ci-must-ignore.invalid/abtest
-      AB_HF_TOKEN: ci-must-ignore
-      AB_HF_SNAPSHOT_REPO: owner/ci-must-ignore
-      HF_TOKEN: ci-must-ignore
       AB_API_TOKEN: ci-must-ignore
       AB_SLACK_BOT_TOKEN: ci-must-ignore
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -108,7 +102,7 @@ jobs:
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "26"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: app/frontend/package-lock.json
 
@@ -174,7 +168,7 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -194,10 +188,10 @@ jobs:
 
   repo-hygiene:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -209,10 +203,16 @@ jobs:
       - name: Check no internal archive/ or root audit_*.md is tracked
         run: python scripts/check_repo_hygiene.py
 
-      # check_repo_hygiene guards the git index; this guards the public HF Space, which is
-      # uploaded from the working tree and so leaks a different set of files.
-      - name: Verify the HF Space publish filter excludes internal notes
-        run: python scripts/deploy_hf.py --self-test
+      # The wheel gate builds with --no-build-isolation, so the backend must be
+      # present in this job's interpreter; setup-python ships pip but not setuptools.
+      - name: Install packaging toolchain for the wheel gate
+        run: python -m pip install "setuptools>=77" wheel
+
+      - name: Verify wheel-payload detector
+        run: python scripts/check_wheel_payload.py --self-test
+
+      - name: Check built wheel ships runtime resources and no tests
+        run: python scripts/check_wheel_payload.py
 
       # The seven help*.html theory pages are build artifacts of one template + string
       # tables; fail if a committed page was hand-edited past its generator.
@@ -224,7 +224,7 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -232,7 +232,7 @@ jobs:
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "26"
+          node-version: "24"
 
       - name: Install pip-audit
         run: python -m pip install pip-audit==2.10.0
@@ -242,44 +242,37 @@ jobs:
       - name: Audit backend dependencies for known CVEs
         run: python -m pip_audit -r app/backend/requirements-dev.txt --progress-spinner off
 
-      # All three npm package roots are gated, not just Python. `npm audit` resolves the tree from
-      # the committed lockfile, so no `npm ci` is needed here. --audit-level=high fails the job
-      # on any high/critical advisory; lower severities are reported but do not block.
-      # Use working-directory, not `npm --prefix`: with no node_modules present, --prefix drops
-      # npm into a full registry tree resolution that takes minutes, while running inside the
-      # package root reads the lockfile directly and finishes in seconds.
+      # Both npm roots use the shared dependency-free Node gate against their lockfiles.
+      # High and critical advisories block unless listed in scripts/npm_audit_exceptions.json.
+      # The gate reports lower severities.
+      # Expired/stale exceptions, a published version outside the vulnerable range,
+      # and unreadable audit/registry data fail closed. No npm ci is needed here.
+      # Keep working-directory: npm reads the lockfile directly inside each package root.
       - name: Audit frontend npm dependencies for known CVEs
         working-directory: app/frontend
-        run: npm audit --audit-level=high
+        run: node ../../scripts/npm_audit_gate.mjs .
 
       - name: Audit docs-site npm dependencies for known CVEs
         working-directory: docs-site
-        run: npm audit --audit-level=high
-
-      # The eslint toolchain is a fourth separately locked tree (its own package.json,
-      # package-lock.json and `overrides`), so app/frontend's audit says nothing about it.
-      # Appended last on purpose: steps run sequentially and the first failure ends the job,
-      # so a new step placed earlier would mask the three trees already gated above.
-      - name: Audit eslint-toolchain npm dependencies for known CVEs
-        working-directory: app/frontend/eslint-toolchain
-        run: npm audit --audit-level=high
+        run: node ../scripts/npm_audit_gate.mjs .
 
   statistical-oracle:
     # Runs on every PR/main push, so changes to stats/services/results/decision code cannot merge
     # without fresh differential evidence. The workflow schedule/manual triggers keep the oracle
     # reproducible against pinned optional references.
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
 
-      - name: Install backend runtime dependencies
-        run: python -m pip install -r app/backend/requirements.txt
+      # requirements-dev.txt includes the runtime set and pytest for the mutation step.
+      - name: Install backend dependencies
+        run: python -m pip install -r app/backend/requirements-dev.txt
 
       - name: Install optional statistical oracle dependencies
         run: python -m pip install -r app/backend/requirements-oracle.txt
@@ -289,6 +282,12 @@ jobs:
 
       - name: Run differential statistical oracle
         run: python scripts/run_statistical_oracle.py --artifact .ci-artifacts/statistical-oracle.json
+
+      # The CLI run shows the references agree; these tests show the checks can fail: each
+      # mutation must fail its named check with exit code 1 (reference-oracle spec section 2).
+      # The backend job skips them because it lacks the oracle packages.
+      - name: Run statistical oracle mutation tests
+        run: python -m pytest -q app/backend/tests/test_statistical_oracle_script.py
 
       - name: Upload statistical oracle artifact
         if: always()
@@ -319,7 +318,7 @@ jobs:
       AB_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/abtest
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -339,7 +338,7 @@ jobs:
       AB_WORKSPACE_SIGNING_KEY: verify-workspace-signing-key
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -353,7 +352,7 @@ jobs:
     needs: verify
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -361,7 +360,7 @@ jobs:
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "26"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: app/frontend/package-lock.json
 
@@ -399,11 +398,11 @@ jobs:
     timeout-minutes: 25
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "26"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: app/frontend/package-lock.json
 
@@ -433,7 +432,7 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -443,13 +442,13 @@ jobs:
           python-version: "3.14"
 
       - name: Download verify metrics artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: verify-metrics
           path: .badge-inputs
 
       - name: Download Lighthouse artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: lighthouseci
           path: .badge-inputs/lighthouseci

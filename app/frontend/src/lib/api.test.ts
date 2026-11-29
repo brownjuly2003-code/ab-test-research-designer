@@ -27,6 +27,7 @@ import {
   setLlmSessionProvider,
   setLlmSessionToken
 } from "./api";
+import { ApiConnectionError } from "./api/client";
 import { buildApiPayload, buildCalculationPayload, cloneInitialState } from "./experiment";
 
 function jsonResponse(payload: unknown, init?: ResponseInit): Response {
@@ -582,6 +583,15 @@ describe("frontend api wrapper", () => {
     );
 
     await expect(saveProjectRequest(cloneInitialState(), null)).rejects.toThrow("Project save failed hard");
+  });
+
+  it("reports a connection failure when the JSON response stream breaks after the headers", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) { controller.error(new TypeError("Connection reset")); }
+    });
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(stream, { status: 200 }));
+
+    await expect(requestDiagnostics()).rejects.toBeInstanceOf(ApiConnectionError);
   });
 
   it("falls back to backend error_code when string detail is absent", async () => {

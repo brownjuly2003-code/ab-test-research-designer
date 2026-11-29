@@ -314,7 +314,7 @@
   "a.km.wT": "verschiedene Ereigniszeitpunkte",
   "a.km.wD": "Ereignisse zum Zeitpunkt t<sub>i</sub>",
   "a.km.wN": "unter Risiko unmittelbar vor t<sub>i</sub>",
-  "a.km.ex": "Churn-Kurve der Kontrolle aus dem Datensatz unten: Ŝ(25) = <span class='num'>0,25</span> [0,005; 0,495] — am Tag 25 ist nur ein Viertel gehalten, und bei dieser Stichprobengröße zeigt das Intervall ehrlich, wie wenig das festlegt.",
+  "a.km.ex": "Im folgenden Beispiel sind am Tag 25 geschätzt noch <span class='num'>25 %</span> der Kontrollgruppe dabei (95%-Konfidenzintervall von 0,5 bis 49,5 %). Die mediane Zeit bis zur Abwanderung ist der erste Tag, an dem die Kurve auf 50 % oder darunter fällt. In der Kontrollgruppe ist das Tag 14. In der Testgruppe sind an Tag 30 noch 58,3 % dabei. Der Median ist bis dahin nicht erreicht.",
   "a.lr.tag": "Analyse · Überleben",
   "a.lr.h4": "Log-Rank und Fleming–Harrington",
   "a.lr.p": "Der Log-Rank-Test vergleicht ganze Kurven, nicht einen Punkt: zu jedem Ereigniszeitpunkt zählt er beobachtete gegen erwartete Ereignisse in Gruppe 1 (Mantel–Cox, O − E über die Varianz V). <strong>Fleming–Harrington G(ρ,γ)</strong> ist die gewichtete Familie: ρ &gt; 0 betont frühe Unterschiede, γ &gt; 0 späte; G(0,0) ist exakt Log-Rank. Für k Gruppen ist die Statistik die quadratische Form zᵀV⁻¹z ~ χ²(k−1).",

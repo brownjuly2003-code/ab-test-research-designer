@@ -1,0 +1,45 @@
+{
+  "audit": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "picomatch": {
+        "name": "picomatch",
+        "severity": "high",
+        "via": [{
+          "source": 1111111,
+          "name": "picomatch",
+          "dependency": "picomatch",
+          "title": "Fixture: picomatch ReDoS",
+          "url": "https://github.com/advisories/GHSA-fc5q-39xc-vjpf",
+          "severity": "high",
+          "range": "<=4.0.7"
+        }],
+        "range": "<=4.0.7",
+        "nodes": ["node_modules/picomatch"],
+        "fixAvailable": false
+      },
+      "vite": {
+        "name": "vite",
+        "severity": "high",
+        "via": ["picomatch"],
+        "range": "*",
+        "nodes": ["node_modules/vite"],
+        "fixAvailable": false
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {"info": 0, "low": 0, "moderate": 0, "high": 2, "critical": 0, "total": 2}
+    }
+  },
+  "exceptions": [{
+    "advisory": "GHSA-fc5q-39xc-vjpf",
+    "package": "picomatch",
+    "roots": ["app/frontend", "docs-site"],
+    "justification": "Test fixture only: repository-authored build globs.",
+    "decisionDate": "2026-11-17",
+    "expires": "2026-12-17"
+  }],
+  "publishedVersions": {"picomatch": ["2.3.2", "4.0.5", "4.0.7"]},
+  "root": "app/frontend",
+  "today": "2026-11-17"
+}

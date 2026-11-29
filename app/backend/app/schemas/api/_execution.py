@@ -195,6 +195,38 @@ class LiveAlwaysValidBlock(BaseModel):
     note: str | None = None
 
 
+class PerLookEvents(BaseModel):
+    successes: float
+    failures: float
+
+
+class PerLookApplicability(BaseModel):
+    subject: Literal["fixed_horizon", "obf"]
+    status: Literal["within_range", "below_floor", "unverified", "unsupported"]
+    action: Literal["allow", "warn", "block"]
+    reason_codes: list[Literal[
+        "PER_LOOK_N_BELOW_FLOOR", "PER_LOOK_EXPECTED_EVENTS_BELOW_FLOOR",
+        "OUTCOME_CLASS_UNVERIFIED", "PER_LOOK_DOMAIN_UNSUPPORTED", "PER_LOOK_FLOOR_UNCONFIRMED",
+    ]]
+    domain: str
+    report_sha256: str
+    domain_issues: list[str]
+    outcome_class: str | None
+    class_provenance: str
+    baseline: float | None
+    baseline_source: Literal["design", "unavailable"]
+    band: Literal["balanced", "unequal"] | None
+    allocation_band_assumption: bool
+    # Pair fields are ordered control, treatment. Planned counts use the design split.
+    planned_shares: list[float] | None
+    planned_counts: list[float] | None
+    achieved_counts: list[int] | None
+    required_floor: int | None
+    required_events_per_arm: PerLookEvents | None
+    expected_events: list[PerLookEvents] | None
+    actual_events: list[PerLookEvents] | None
+
+
 class LiveComparison(BaseModel):
     # status: "ok" | "insufficient_data" (an arm has <2 exposed users or a degenerate stat)
     treatment_index: int
@@ -203,7 +235,9 @@ class LiveComparison(BaseModel):
     treatment: LiveArmStat
     analysis: ResultsResponse | None = None  # reuses the frequentist /results response shape
     probability_treatment_beats_control: float | None = None  # Bayesian P(B>A), binary only
-    sequential_significant: bool | None = None  # |z| crosses the current O'Brien-Fleming boundary
+    # |z| crosses the planned O'Brien-Fleming boundary; None between planned looks.
+    sequential_significant: bool | None = None
+    per_look_applicability: PerLookApplicability | None = None
     always_valid: LiveAlwaysValidBlock | None = None  # anytime-valid mSPRT view, null until "ok"
     note: str | None = None
 
@@ -218,7 +252,11 @@ class LiveSequentialBlock(BaseModel):
     planned_sample_size_per_variant: int | None = None
     total_exposed: int = 0
     information_fraction: float | None = None
-    current_boundary_z: float | None = None
+    current_boundary_z: float | None = None  # Populated only at an exact planned look.
+    # True when the read used the plan stored for this experiment (bound at exposure ingestion,
+    # kept while the sizing inputs are unchanged). False when the plan was computed for this
+    # read only: nothing is stored yet, or the design was edited after the last ingestion.
+    plan_stored: bool | None = None
     note: str
 
 
@@ -507,6 +545,7 @@ class DecisionReadoutResponse(BaseModel):
     # ``policy`` / ``evidence`` document the practical-significance rule (ADR 0001).
     experiment_id: str
     verdict: Literal["ship", "no_ship", "keep_running"]
+    decision_status: Literal["evaluable", "not_evaluable"]
     confidence: Literal["high", "medium", "low"]
     reasons: list[DecisionReason] = Field(default_factory=list)
     blockers: list[DecisionReason] = Field(default_factory=list)

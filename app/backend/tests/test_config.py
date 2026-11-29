@@ -1,5 +1,6 @@
-from pathlib import Path
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -148,8 +149,11 @@ def test_settings_production_alias_is_case_insensitive(monkeypatch) -> None:
 
 
 def test_settings_production_with_postgres_is_allowed(monkeypatch) -> None:
+    # I-02 (docs/specs/production-auth.md): production also demands auth material,
+    # so the allowed case carries a write token.
     monkeypatch.setenv("AB_ENV", "production")
     monkeypatch.setenv("AB_DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/abtest")
+    monkeypatch.setenv("AB_API_TOKEN", "w" * 24)
     get_settings.cache_clear()
 
     settings = get_settings()
@@ -195,6 +199,143 @@ def test_settings_production_accepts_long_shared_tokens(monkeypatch) -> None:
     settings = get_settings()
 
     assert settings.api_token == "w" * 24
+    assert settings.admin_token == "a" * 24
+
+
+def _production_auth_env(monkeypatch, **env: str) -> None:
+    """Production configuration with PostgreSQL and no ambient auth material (I-02 R1 baseline)."""
+    monkeypatch.setenv("AB_ENV", "production")
+    monkeypatch.setenv("AB_DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/abtest")
+    for name in (
+        "AB_API_TOKEN",
+        "AB_READONLY_API_TOKEN",
+        "AB_ADMIN_TOKEN",
+        "AB_PUBLIC_DEMO",
+        "AB_API_KEYS_ONLY",
+        "AB_ALLOW_INSECURE_PRODUCTION",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+
+PRODUCTION_AUTH_MATERIAL_MESSAGE = (
+    "AB_ENV=production requires auth material: set AB_API_TOKEN, or AB_ADMIN_TOKEN, or "
+    "AB_API_KEYS_ONLY=true (database API keys only), or AB_ALLOW_INSECURE_PRODUCTION=true "
+    "(which leaves mutations open). AB_READONLY_API_TOKEN and AB_PUBLIC_DEMO do not count. "
+    "See docs/PRODUCTION.md."
+)
+
+
+def test_production_requires_token_without_auth_material(monkeypatch) -> None:
+    """I-02 R1: tokenless production is a configuration error, not just a startup one."""
+    _production_auth_env(monkeypatch)
+    get_settings.cache_clear()
+
+    with pytest.raises(ValueError) as exc_info:
+        get_settings()
+
+    # Names the variables it would accept; never echoes a configured value.
+    assert str(exc_info.value) == PRODUCTION_AUTH_MATERIAL_MESSAGE
+
+    get_settings.cache_clear()
+
+
+def test_production_requires_token_get_settings_command_raises(monkeypatch) -> None:
+    """The plan's acceptance command: a fresh interpreter fails inside get_settings() itself.
+
+    The subprocess inherits this process's (monkeypatched) environment, so no value is
+    ever echoed into the assertion.
+    """
+    _production_auth_env(monkeypatch)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from app.backend.app.config import get_settings; get_settings()",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(Path(__file__).resolve().parents[3]),
+        timeout=120,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "ValueError" in result.stderr
+    assert PRODUCTION_AUTH_MATERIAL_MESSAGE in result.stderr
+
+
+@pytest.mark.parametrize(
+    "bootstrap",
+    [
+        {"AB_API_TOKEN": "w" * 24},
+        {"AB_ADMIN_TOKEN": "a" * 24},
+        {"AB_API_KEYS_ONLY": "true"},
+        {"AB_ALLOW_INSECURE_PRODUCTION": "true"},
+    ],
+)
+def test_production_requires_token_accepts_each_declared_bootstrap(
+    monkeypatch, bootstrap: dict[str, str]
+) -> None:
+    """I-02 R1: each of the four declarations is auth material enough to configure."""
+    _production_auth_env(monkeypatch, **bootstrap)
+    get_settings.cache_clear()
+
+    settings = get_settings()
+
+    assert settings.is_production is True
+    assert settings.api_keys_only is (bootstrap.get("AB_API_KEYS_ONLY") == "true")
+
+    get_settings.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "insufficient",
+    [
+        {"AB_READONLY_API_TOKEN": "r" * 24},
+        {"AB_PUBLIC_DEMO": "true"},
+    ],
+)
+def test_production_requires_token_rejects_readonly_token_or_public_demo_alone(
+    monkeypatch, insufficient: dict[str, str]
+) -> None:
+    """Neither gates writes: nothing would be open, but nothing could be written either."""
+    _production_auth_env(monkeypatch, **insufficient)
+    get_settings.cache_clear()
+
+    with pytest.raises(ValueError, match="AB_ENV=production requires auth material"):
+        get_settings()
+
+    get_settings.cache_clear()
+
+
+def test_production_requires_token_keys_only_rejects_the_shared_write_token(monkeypatch) -> None:
+    """I-02 R3: keys-only and AB_API_TOKEN contradict each other, in any environment."""
+    for environment in ("production", "local"):
+        _production_auth_env(
+            monkeypatch,
+            AB_ENV=environment,
+            AB_API_KEYS_ONLY="true",
+            AB_API_TOKEN="w" * 24,
+        )
+        get_settings.cache_clear()
+
+        with pytest.raises(ValueError, match="AB_API_KEYS_ONLY=true and AB_API_TOKEN"):
+            get_settings()
+
+    get_settings.cache_clear()
+
+
+def test_production_requires_token_keys_only_allows_the_admin_token(monkeypatch) -> None:
+    """I-02 R3: the admin token stays valid next to keys-only, for operator recovery."""
+    _production_auth_env(monkeypatch, AB_API_KEYS_ONLY="true", AB_ADMIN_TOKEN="a" * 24)
+    get_settings.cache_clear()
+
+    settings = get_settings()
+
+    assert settings.api_keys_only is True
     assert settings.admin_token == "a" * 24
 
     get_settings.cache_clear()

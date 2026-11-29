@@ -361,6 +361,7 @@
     }
   },
   "results": {
+    "connectionError": "تعذّر الاتصال بالخادم. تحقّق من اتصالك ثم حاول مجددًا.",
     "sample_size_per_variant": "المستخدمون/البديل",
     "duration_days": "الأيام المقدرة",
     "total_sample_size": "العينة الإجمالية",
@@ -423,7 +424,7 @@
         "powerCurvesTitle": "منحنيات القوة",
         "powerCurvesSubtitle": "يعرض كل سطر حجم العينة لكل متغير عبر نقاط MDE عند الطاقة التي تم تكوينها للمشروع.",
         "sensitivityTitle": "شبكة الحساسية",
-        "sensitivitySubtitle": "مصفوفات المدة لكل مشروع عبر MDE ومجموعات الطاقة.",
+        "sensitivitySubtitle": "مصفوفات المدة لكل مشروع عبر MDE ومجموعات الطاقة، محسوبة دون تحليلات مرحلية (أفق ثابت).",
         "sensitivityUnavailable": "بيانات الحساسية غير متوفرة.",
         "observedEffectsTitle": "التأثيرات الملحوظة",
         "observedEffectsSubtitle": "تظهر النتائج المحفوظة كصف واحد من قطع الغابات لكل مشروع.",
@@ -522,6 +523,8 @@
       "title": "التصميم التسلسلي للمجموعة (O'Brien-Fleming)",
       "adjustedSampleSize": "حجم العينة المعدل:",
       "perVariant": "لكل متغير",
+      "maximumLabel": "الحد الأقصى التتابعي",
+      "fixedHorizonCompanion": "محسوب دون تحليلات مرحلية (أفق ثابت)؛ الخطة أعلاه هي الحد الأقصى للتصميم التتابعي.",
       "moreThanFixedHorizon": "أكثر من الأفق الثابت",
       "columns": {
         "look": "ينظر",
@@ -541,7 +544,7 @@
       "detected": "تم اكتشاف SRM",
       "notDetected": "لم يتم اكتشاف SRM",
       "serviceUnavailable": "الشيك SRM غير متاح.",
-      "chiSquare": "مربع كاي = {{chiSquare}}، p = {{pValue}}",
+      "chiSquare": "مربع كاي = {{chiSquare}}، p {{pValue}}",
       "expectedObserved": "المتوقع: [{{expected}}] | تمت الملاحظة: [{{observed}}]"
     },
     "multipleTesting": {
@@ -551,6 +554,7 @@
       "pValuePlaceholder": "مثال 0.012",
       "addMetric": "إضافة مقياس",
       "removeMetric": "إزالة المقياس",
+      "controlInRow": "{{control}}، الصف {{row}}",
       "methodLabel": "طريقة التصحيح",
       "method": {
         "bh": "Benjamini-Hochberg (FDR)",
@@ -560,7 +564,12 @@
       "levelLabelFwer": "مستوى الدلالة (alpha)",
       "runButton": "تطبيق التصحيح",
       "running": "جارٍ التصحيح...",
-      "needMetrics": "أضف مقياسًا واحدًا على الأقل بقيمة p-value بين 0 و1.",
+      "needMetrics": "أضف مقياسًا واحدًا على الأقل. أدخل في كل صف تستخدمه اسم المقياس وقيمة p بين 0 و1 شاملًا الحدّين.",
+      "missingName": "أدخل اسم المقياس في الصف {{row}}.",
+      "invalidPValue": "أدخل قيمة p بين 0 و1 شاملًا الحدّين في الصف {{row}}.",
+      "invalidLevel": "أدخل مستوى دلالة أكبر من 0 وأقل من 1.",
+      "nameTooLong": "اختصر اسم المقياس في الصف {{row}} إلى {{limit}} حرفًا على الأكثر.",
+      "metricLimit": "يمكنك إضافة {{limit}} مقياس كحدّ أقصى.",
       "serviceUnavailable": "تصحيح الاختبارات المتعددة غير متاح.",
       "summary": "{{rejected}} من {{total}} مقاييس تبقى ذات دلالة عند المستوى {{level}}.",
       "criticalValue": "يرفض كل مقياس قيمته p-value أقل من أو تساوي {{value}}.",
@@ -586,6 +595,19 @@
       "yes": "نعم",
       "no": "لا",
       "ratioDisclaimer": "مقياس هذه الخطة هو نسبة. حلّلها بعديًا في القسم المخصّص «مقياس النسبة (طريقة دلتا)» أدناه — الصق هناك قيم البسط والمقام الخام لكل مستخدم؛ وهو نفس اختبار z بطريقة دلتا المستخدم في المسار الحي. في هذا النموذج لا يمكنك سوى اختيار تقريب واعٍ: اختبار مستمر على قيمة نسبة محسوبة مسبقًا لكل مستخدم، أو اختبار معدل بواسون على أحداث البسط الخام نسبةً إلى تعرّض المقام.",
+      "lineage": {
+        "title": "تتبّع جزئي للأدلة",
+        "summary": "يتوفر {{available}} من أصل {{total}} مراجع مطلوبة.",
+        "missing": "المراجع المفقودة",
+        "notEvidence": "هذه القراءة الإحصائية القديمة ليست دليلاً قابلاً للتحقق في Trialmark.",
+        "references": {
+          "protocol": "البروتوكول",
+          "metric": "المقياس",
+          "query": "الاستعلام",
+          "source": "المصدر",
+          "runner": "المشغّل"
+        }
+      },
       "fields": {
         "controlConversions": "تحويلات المجموعة الضابطة",
         "controlUsers": "مستخدمو المجموعة الضابطة",
@@ -892,15 +914,15 @@
     },
     "bandit": {
       "title": "الباندِت مقابل التقسيم الثابت",
-      "description": "محاكاة لكيفية قيام باندِت عيّنات تومسون بتحويل حركة المرور نحو أفضل تباين مع الوقت، ومقدار الندم الذي يوفّره مقارنةً بالتقسيم المتساوي. للتخطيط فقط دون توزيع حي.",
+      "description": "قارن توزيع الزيارات والتحويلات المتوقع فقدانها عند استخدام أخذ عينات تومسون أو التوزيع المتساوي. تستخدم محاكاة التخطيط معدلات التحويل التي تدخلها.",
       "binaryOnly": "محاكاة الباندِت متاحة فقط للمقاييس الثنائية (التحويل).",
       "rateLabel": "معدل تحويل {{variant}} (%)",
       "ratePlaceholder": "المعدل المفترض",
       "horizonLabel": "أفق التخطيط (الزوار)",
       "simulateButton": "محاكاة الباندِت",
       "simulating": "جارٍ المحاكاة...",
-      "convergesOn": "يركّز الباندِت حركة المرور على {{variant}}",
-      "probabilityBest": "يختار أفضل تباين في {{percent}} من الحالات",
+      "highestAssumedRate": "أعلى معدل تحويل مفترض: {{variants}}",
+      "probabilityBest": "احتمال التوصية بنسخة لها أعلى معدل تحويل مفترض هو {{percent}}. توصي المحاكاة بالنسخة الأكثر زيارة، وإذا تعادلت عدة نسخ في الصدارة فلها فرص متساوية.",
       "regretReduction": "انخفض الندم بنسبة {{percent}} مقارنةً بالتقسيم المتساوي",
       "allocationTitle": "توزيع حركة المرور المتوقع",
       "regretTitle": "الندم التراكمي: الباندِت مقابل التقسيم المتساوي",
@@ -922,6 +944,7 @@
       "bucketLine": "{{user}} · المجموعة {{bucket}}",
       "growthbookNote": "متوافق مع حزم GrowthBook SDK — أعد استخدام نفس key وseed وإصدار التجزئة على العميل.",
       "serviceUnavailable": "التعيين غير متاح.",
+      "recordedHoldout": "هذا المستخدم مسجّل في المجموعة المحجوزة ويظل خارج التجربة.",
       "stickyNote": "ثابت: لدى هذا المستخدم تعرض مُسجَّل بالفعل، لذا يحتفظ بهذه النسخة حتى إذا تغيّر توزيع حركة المرور.",
       "namespaceExcluded": "مُستبعَد بشكل متبادل — هذا المستخدم خارج فتحة مساحة الأسماء لهذه التجربة (ليس مثل الاحتجاز).",
       "attributesLabel": "السمات (JSON، اختياري)",
@@ -950,17 +973,19 @@
       "significant": "ذو دلالة",
       "notSignificant": "بلا دلالة",
       "effectLine": "التأثير {{effect}} · فترة الثقة [{{lower}}, {{upper}}] · p {{p}}",
-      "bayesianLine": "P(المعالجة تتفوق على الضابطة) = {{prob}}",
+      "percentagePoints": "{{value}} نقطة مئوية",
+      "bayesianLine": "P(المعالجة تتفوق على الضابطة) {{prob}}",
       "sequentialCrossed": "يتجاوز الحد التتابعي — يمكن التوقف مبكرًا بأمان.",
       "sequentialNotCrossed": "أقل من الحد التتابعي — واصل جمع البيانات.",
       "alwaysValidLabel": "Anytime-valid",
       "alwaysValidSignificant": "دالّ في أي وقت",
       "alwaysValidNotSignificant": "غير دالّ بعد",
-      "alwaysValidLine": "قيمة p الصالحة دائمًا = {{p}} · تسلسل ثقة {{level}} [{{lower}}, {{upper}}]",
+      "alwaysValidLine": "قيمة p الصالحة دائمًا {{p}} · تسلسل ثقة {{level}} [{{lower}}, {{upper}}]",
       "alwaysValidHint": "يبقى صالحًا أثناء المراقبة المستمرة (mSPRT) — يمكن التحقق في أي وقت والتوقف فور استبعاد التسلسل للصفر.",
       "sequentialTitle": "المراقبة التتابعية",
       "sequentialActive": "المعلومات {{fraction}} من الخطة · الحد z {{boundary}} · المخطط {{planned}}/متغير",
       "fixedHorizonProgress": "خطة الأفق الثابت: جُمع {{fraction}} من العينة المخططة ({{planned}}/متغير).",
+      "planNotStored": "خطة المراقبة لم تُثبَّت بعد: يُعاد حسابها من التصميم الحالي عند كل قراءة، وستُحفظ مع رفع بيانات التعرّض التالي.",
       "cupedTitle": "CUPED",
       "cupedReduction": "θ {{theta}} · تقليل التباين {{reduction}}%",
       "cupedReductionMulti": "{{n}} متغيرات مرافقة · تقليل التباين {{reduction}}%",
@@ -988,7 +1013,7 @@
       "holdoutTreated": "المُعالَجون (تم الإطلاق)",
       "holdoutHeldBack": "Holdout (محتجزون)",
       "holdoutEffectLine": "التأثير التراكمي {{effect}} · فترة الثقة [{{lower}}, {{upper}}] · p {{p}}",
-      "holdoutBayesianLine": "P(المُعالَجون يتفوقون على Holdout) = {{prob}}",
+      "holdoutBayesianLine": "P(المُعالَجون يتفوقون على Holdout) {{prob}}",
       "eventTimingTitle": "توقيت الأحداث",
       "eventTimingSummary": "{{late}} متأخرة · {{outOfOrder}} خارج الترتيب من أصل {{total}} تحويلات (نافذة الإسناد {{horizon}} يوم)",
       "eventTimingHint": "التحويلات الواردة بعد نافذة الإسناد (متأخرة) أو قبل العرض (خارج الترتيب)، حسب وقت الحدث — مؤشر على جودة البيانات؛ لا تغيّر النتيجة.",
@@ -1001,7 +1026,7 @@
     },
     "decision": {
       "title": "ملخص القرار",
-      "description": "One synthesized verdict — ship, don't ship, or keep running — assembled from the live SRM, frequentist, Bayesian, and sequential signals, then gated by the design minimum worthwhile effect (practical significance). No new statistics. Observed post-hoc power is not used for this verdict.",
+      "description": "يستند قرار الإطلاق أو عدم الإطلاق أو مواصلة التجربة إلى فحص نسب توزيع العينة ونتائج التحليل التكراري والبايزي والتتابعي، مع مراعاة الحد الأدنى للأثر المجدي المحدد في التصميم. يعتمد القرار على التحليلات القائمة ويستبعد القوة الإحصائية المحسوبة بعد رصد النتائج.",
       "refresh": "توليد القرار",
       "refreshing": "جارٍ التوليد...",
       "saveFirst": "احفظ هذه التجربة أولاً لتوليد قرار.",
@@ -1012,9 +1037,10 @@
         "no_ship": "عدم الإطلاق",
         "keep_running": "الاستمرار"
       },
+      "notEvaluable": "لا يمكن تقييم الأثر على المقياس الأساسي في هذه المرحلة من التحليل.",
       "verdictHint": {
         "ship": "تُظهر إحدى المعالجات تفوقًا إيجابيًا مؤكدًا على المجموعة الضابطة.",
-        "no_ship": "لا توجد معالجة تُعد تحسينًا موثوقًا على المجموعة الضابطة.",
+        "no_ship": "لم تستوفِ التجربة معايير الإطلاق.",
         "keep_running": "النتيجة ليست حاسمة بعد — اجمع المزيد من البيانات قبل اتخاذ القرار."
       },
       "confidence": {
@@ -1029,39 +1055,56 @@
       "export": {
         "copy": "نسخ بصيغة Markdown",
         "copied": "تم النسخ",
+        "copyFailed": "تعذّر النسخ. يمكنك تنزيل ملف ‎.md.",
         "download": "تنزيل .md"
       },
       "reason": {
+        "PER_LOOK_N_BELOW_FLOOR": "يتطلب اتخاذ هذا القرار وجود {{floor}} مستخدمًا على الأقل في كل مجموعة.",
+        "PER_LOOK_EXPECTED_EVENTS_BELOW_FLOOR": "عند المعدل المرجعي المحدد في التصميم، تقل أعداد الأحداث المتوقعة عن الحد الأدنى المطلوب لهذا التحليل.",
+        "OUTCOME_CLASS_UNVERIFIED": "يفتقر التصميم إلى فئة نتائج مُتحقق منها. يستخدم الفحص حدًا محافظًا عند توفره.",
+        "PER_LOOK_DOMAIN_UNSUPPORTED": "يقع هذا التحليل خارج نطاق المعايرة. تُطبّق قاعدة القرار المعتادة.",
+        "PER_LOOK_FLOOR_UNCONFIRMED": "البيانات المتاحة لا تكفي للتحقق من الحد الأدنى لحجم كل مجموعة في هذا التحليل.",
         "no_exposures": "لم تُسجَّل أي مشاهدات بعد — ابدأ بإرسال الزيارات إلى التجربة.",
         "insufficient_per_arm": "لا يوجد عدد كافٍ من المستخدمين في كل مجموعة بعد لإجراء اختبار.",
         "blocked_untrustworthy": "لا يمكن الوثوق بالنتائج حتى يُحل العائق أعلاه.",
-        "significant_win": "{{arm}} فائز ذو دلالة إحصائية (تأثير نسبي {{effect}}، p={{p}}).",
+        "significant_win": "{{arm}} فائز ذو دلالة إحصائية (تأثير نسبي {{effect}}، p {{p}}).",
+        "significant_win_absolute": "يتفوق {{arm}} على المجموعة الضابطة بدلالة إحصائية (الفرق المطلق {{effect}}، p {{p}}).",
+        "significant_win_p_only": "يتفوق {{arm}} على المجموعة الضابطة بدلالة إحصائية (p {{p}}).",
         "bayesian_win": "{{arm}} يتفوق على المجموعة الضابطة باحتمال {{probability}}.",
+        "bayesian_probability_below_threshold": "احتمال تفوّق {{arm}} على المجموعة الضابطة أقل من الحد المطلوب البالغ {{threshold}}.",
         "sequential_crossed": "{{arm}} تجاوز حد المراقبة التسلسلية.",
         "anytime_valid_confirmed": "تم تأكيد {{arm}} بواسطة العرض الصالح في أي وقت، الذي يظل صحيحًا عند القراءات المبكرة.",
-        "sequential_not_crossed": "{{arm}} يبدو ذا دلالة لكنه لم يتجاوز الحد التسلسلي بعد — واصل جمع البيانات.",
+        "sequential_not_crossed": "لم يؤكد التحليل التسلسلي في هذه القراءة النتيجة الدالة إحصائيًا للمقياس الأساسي في {{arm}}.",
         "fixed_horizon_before_planned_read": "يبدو {{arm}} ذا دلالة إحصائية، لكن لم يُجمع سوى {{fraction}} من العينة المخططة لتصميم الأفق الثابت ولا يؤكده العرض الصالح في أي وقت — اتخاذ القرار الآن يُعد اختلاس نظر؛ واصل جمع البيانات.",
+        "sequential_boundary_unavailable": "{{arm}} يبدو ذا دلالة، لكن لا يمكن حساب الحد التسلسلي لهذا التصميم ولا يؤكده العرض الصالح في أي وقت — واصل جمع البيانات.",
         "significant_loss": "{{arm}} أسوأ بدلالة إحصائية من المجموعة الضابطة (تأثير نسبي {{effect}}).",
+        "significant_loss_absolute": "{{arm}} أسوأ بدلالة إحصائية من المجموعة الضابطة (الفرق المطلق {{effect}}).",
+        "significant_loss_without_effect": "{{arm}} أسوأ بدلالة إحصائية من المجموعة الضابطة.",
         "inconclusive_ci": "{{arm}}: لا يزال فاصل الثقة يشمل الصفر — لا يوجد تأثير واضح بعد.",
+        "primary_not_significant": "لم يُظهر الاختبار الأساسي أثرًا ذا دلالة إحصائية للمجموعة {{arm}} (p {{p}}).",
         "info_fraction_incomplete": "تم جمع {{fraction}} فقط من العينة المخطط لها.",
         "info_fraction_complete_no_effect": "بلغت التجربة حجمها المخطط له دون تأثير قابل للاكتشاف.",
+        "info_fraction_complete_no_winner": "اكتمل حجم العينة المخطط له. لم تستوفِ أي مجموعة تجريبية معايير التعميم.",
         "guardrail_vetoed": "أحد مقاييس الحماية مُنتهَك، لذا لا يمكن إطلاق النتيجة حتى لو فاز المقياس الأساسي.",
-        "practical_threshold_met": "{{arm}}: the effect CI lower bound ({{ci_lower}}) clears the minimum worthwhile effect ({{mwe}}).",
-        "practical_threshold_uncertain": "{{arm}}: significant, but the CI [{{ci_lower}}, {{ci_upper}}] still crosses the minimum worthwhile effect ({{mwe}}).",
-        "below_practical_threshold_proven": "{{arm}}: the entire effect CI is below the minimum worthwhile effect ({{mwe}}) — statistically positive but not practically meaningful.",
-        "statistically_positive_but_below_practical_threshold": "A statistically significant win did not clear the practical threshold at the planned sample size — do not ship on statistical significance alone.",
-        "practical_threshold_unavailable": "No design MDE / minimum worthwhile effect is available; practical gating is disabled for this readout."
+        "practical_threshold_met": "{{arm}}: يبلغ الحد الأدنى لفاصل الثقة ({{ci_lower}}) عتبة الأثر المجدي ({{mwe}}) أو يتجاوزها.",
+        "practical_threshold_uncertain": "{{arm}}: الأثر دالّ إحصائياً، لكن فاصل الثقة [{{ci_lower}}, {{ci_upper}}] يشمل عتبة الأثر المجدي ({{mwe}}).",
+        "below_practical_threshold_proven": "{{arm}}: يقع فاصل الثقة للأثر الإيجابي بأكمله دون عتبة الأثر المجدي ({{mwe}}).",
+        "statistically_positive_but_below_practical_threshold": "عند بلوغ حجم العينة المخطط له، لم يكفِ التحسن الدالّ إحصائياً لإثبات بلوغ عتبة الجدوى العملية. لا تدعم هذه النتيجة الإطلاق.",
+        "practical_threshold_unavailable": "لم يحدّد التصميم الحد الأدنى للأثر القابل للكشف أو عتبة صريحة للجدوى العملية. لذلك لا يقيّم القرار الجدوى العملية."
       },
       "blocker": {
-        "srm_mismatch": "عدم تطابق نسبة العينات (p={{p}}) — يبدو أن التوزيع معطّل؛ أصلح العشوائية أو التتبع قبل الوثوق بأي نتيجة.",
+        "guardrail_breach_arms": "بالنسبة إلى {{arms, list}}، تدهور مقياس الحماية «{{metric}}» بما يتجاوز الحد المسموح به. هذا التدهور ذو دلالة إحصائية ويمنع الإطلاق.",
+        "srm_mismatch": "عدم تطابق نسبة العينات (p {{p}}) — يبدو أن التوزيع معطّل؛ أصلح العشوائية أو التتبع قبل الوثوق بأي نتيجة.",
         "guardrail_breach": "مقياس الحماية «{{metric}}» تدهور بدرجة كبيرة تتجاوز حد التسامح — الإطلاق محظور حتى يُفهم هذا التراجع."
       },
-      "policyTitle": "Decision policy",
-      "policyVersion": "Policy {{version}}",
-      "policyMwe": "Minimum worthwhile effect: {{mwe}} (from {{source}})",
-      "policyPlannedPower": "Planned power: {{power}}",
-      "policyNoMwe": "No practical threshold configured — statistical evidence only (compatibility).",
-      "policyPowerNote": "Observed post-hoc power is not used for ship / no-ship."
+      "policyTitle": "قاعدة القرار",
+      "policyVersion": "إصدار القاعدة {{version}}",
+      "policyMwe": "الحد الأدنى للأثر المجدي {{mwe}} ({{source}})",
+      "sourceDesignMde": "من الحد الأدنى للأثر القابل للكشف في التصميم",
+      "sourceExplicit": "عتبة محددة صراحةً",
+      "policyPlannedPower": "القوة الإحصائية المخططة {{power}}",
+      "policyNoMwe": "لم تُحدَّد عتبة للجدوى العملية. يعتمد القرار على الأدلة الإحصائية.",
+      "policyPowerNote": "لا تدخل القوة الإحصائية المحسوبة من الأثر المرصود في قرار الإطلاق."
     },
     "categoricalResults": {
       "testTypeLabel": "الاختبار",
@@ -1092,7 +1135,7 @@
       "lowExpectedWarning": "بعض القيم المتوقعة في الخلايا أقل من 5، لذا قد يكون تقريب مربع كاي غير موثوق. ضع في اعتبارك اختبار فيشر الدقيق لجدول صغير أو متناثر.",
       "validation": {
         "empty": "أدخل جدول توافق (مجموعة واحدة لكل سطر).",
-        "parseError": "يجب أن يحتوي كل صف على العدد نفسه من الأعداد الصحيحة غير السالبة، مع صفين وعمودين على الأقل.",
+        "parseError": "يجب أن يحتوي كل صف على العدد نفسه من الأعداد الصحيحة غير السالبة، مع صفين وعمودين على الأقل. املأ كل خلية. إذا لم تُسجَّل أي ملاحظات في فئة ما، فأدخل 0.",
         "analysisUnavailable": "التحليل غير متاح. تحقق من الجدول وحاول مرة أخرى."
       },
       "magnitude": {
@@ -1120,7 +1163,7 @@
       "analyzeButton": "تشغيل الاختبار المزدوج",
       "analyzing": "جارٍ التحليل…",
       "validation": {
-        "parseError": "أدخل قيمتين عدديتين على الأقل لكل مجموعة (واحدة لكل سطر أو مفصولة بفاصلة/مسافة).",
+        "parseError": "أدخل قيمتين عدديتين على الأقل لكل مجموعة، من دون خلايا أو صفوف فارغة.",
         "lengthMismatch": "يجب أن تحتوي المجموعتان على العدد نفسه من القيم المزدوجة.",
         "analysisUnavailable": "التحليل غير متاح. تحقق من القيم وحاول مرة أخرى."
       },
@@ -1145,7 +1188,7 @@
       "analyzeButton": "تشغيل اختبار النسبة",
       "analyzing": "جارٍ التحليل…",
       "validation": {
-        "parseError": "أدخل قيمتين رقميتين على الأقل في كل حقل (واحدة في كل سطر أو مفصولة بفواصل/مسافات).",
+        "parseError": "أدخل قيمتين عدديتين على الأقل في كل حقل، من دون خلايا أو صفوف فارغة.",
         "lengthMismatch": "داخل كل مجموعة يجب أن يتساوى عدد قيم البسوط والمقامات.",
         "analysisUnavailable": "التحليل غير متاح. تحقق من القيم وحاول مرة أخرى."
       },
@@ -1202,18 +1245,24 @@
       "treatmentLabel": "المجموعة التجريبية",
       "controlPlaceholder": "1 1\n2 1\n3 1\n8 1\n11 1",
       "treatmentPlaceholder": "6 1\n6 0\n7 1\n10 0\n13 1",
-      "dataHelp": "مفردة واحدة في كل سطر: مدة المتابعة، ثم 1 لحدث ملاحَظ أو 0 لملاحظة خاضعة للرقابة (لم يقع فيها الحدث بعد). السطر الذي يحتوي على المدة فقط يُحتسب حدثًا ملاحَظًا.",
+      "dataHelp": "مفردة واحدة في كل سطر: مدة المتابعة، ثم حالة الحدث. أدخل 1 أو TRUE لحدث ملاحَظ، و0 أو FALSE لملاحظة خاضعة للرقابة (لم يقع فيها الحدث بعد). إذا بدأ الجدول برأس مثل duration,event، فاملأ العمودين باستخدام الفاصل نفسه (فاصلة إنجليزية أو فاصلة منقوطة إنجليزية أو علامة جدولة). من دون رأس، يُحتسب السطر الذي يحتوي على المدة فقط حدثًا ملاحَظًا. الحد الأقصى لعدد المشاهدات في كل مجموعة هو {{limit}}. عند استخدام الفاصلة العشرية (,) افصل الحالة عن المدة بمسافة (2,5 0) أو بعلامة جدولة أو بفاصلة منقوطة (2,5;0)، أو ضع المدة بين علامتي اقتباس مزدوجتين في CSV (\"2,5\",0). أدخل الأعداد من دون فواصل الآلاف.",
       "alphaLabel": "مستوى الدلالة (alpha)",
-      "analyzeButton": "تشغيل اختبار اللوغ-رانك",
+      "analyzeButton": "إجراء تحليل البقاء",
       "analyzing": "جارٍ التحليل…",
       "validation": {
-        "parseError": "أدخل مفردة واحدة على الأقل لكل مجموعة، واحدة في كل سطر: مدة غير سالبة، يتبعها اختياريًا 1 (حدث) أو 0 (رقابة).",
+        "emptyArm": "لا توجد بيانات في «{{arm}}». أدخل مشاهدة واحدة على الأقل.",
+        "invalidDuration": "«{{arm}}»، السطر {{line}}. أدخل المدة بصيغة عدد عشري أكبر من الصفر أو يساويه، مثل 2.5 أو 1e-3.",
+        "durationOutOfRange": "«{{arm}}»، السطر {{line}}. تقع المدة خارج النطاق العددي المدعوم. راجع القيمة أو حوّل مدد جميع المجموعات إلى وحدة زمنية أخرى.",
+        "invalidStatus": "«{{arm}}»، السطر {{line}}. أدخل 1 أو TRUE إذا رُصد الحدث، و0 أو FALSE إذا كانت المشاهدة خاضعة للرقابة.",
+        "extraColumns": "«{{arm}}»، السطر {{line}}. احذف الأعمدة الزائدة. يُسمح فقط بمدة المتابعة وحالة الحدث.",
         "analysisUnavailable": "التحليل غير متاح. تحقّق من القيم وحاول مرة أخرى.",
+        "armTooLarge": "عدد المشاهدات في «{{arm}}» هو {{total}}. الحد الأقصى لكل مجموعة هو {{limit}}.",
         "coxTwoArmsOnly": "ملاءمة كوكس تقارن مجموعتين بالضبط — أزل المجموعات الإضافية أو انتقل إلى اختبار اللوغ-رانك."
       },
       "statistic": {
         "chiSquare": "χ² لِلوغ-رانك",
-        "waldChiSquare": "كاي-تربيع والد"
+        "waldChiSquare": "كاي-تربيع والد",
+        "unrounded": "قيمة χ² دون تقريب"
       },
       "results": {
         "pValue": "قيمة p",
@@ -1221,19 +1270,21 @@
         "observedControl": "أحداث الضابطة (ملاحَظ / متوقَّع)",
         "observedTreatment": "أحداث التجريبية (ملاحَظ / متوقَّع)",
         "sampleSize": "n (الضابطة / التجريبية)",
-        "hazardRatio": "نسبة الخطر [فاصل الثقة]"
+        "hazardRatio": "نسبة الخطر [{{ci}}]"
       },
       "chart": {
-        "ariaLabel": "منحنيات البقاء لكابلان–ماير للمجموعة الضابطة والمجموعة التجريبية",
+        "ariaLabel": "منحنيات البقاء لكابلان–ماير",
         "timeAxis": "الزمن",
         "survivalAxis": "البقاء S(t)"
       },
       "curve": {
+        "noEvents": "لم تُرصد أي أحداث. ظلّ احتمال البقاء المقدّر يساوي 1 حتى نهاية المتابعة عند الزمن {{time}}.",
+        "followUpAfterLastEvent": "بعد آخر حدث، استمرت المتابعة حتى الزمن {{time}}.",
         "time": "الزمن",
         "atRisk": "معرّضون للخطر",
         "events": "الأحداث",
         "survival": "S(t)",
-        "ci": "فاصل ثقة 95%"
+        "ci": "فاصل ثقة {{percent}}%"
       },
       "testTypeLabel": "الاختبار",
       "testType": {

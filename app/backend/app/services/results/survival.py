@@ -1,6 +1,7 @@
 """Time-to-event analyzers (log-rank / Fleming–Harrington / Cox PH)."""
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 
 from app.backend.app.i18n import translate
@@ -16,7 +17,11 @@ from app.backend.app.stats.survival import (
     weighted_k_sample_log_rank_test,
 )
 
-from .common import _significance_text
+from .common import _format_alpha, _format_p_value_at_alpha, _significance_text
+
+
+class UndefinedSurvivalComparisonError(ValueError):
+    """The selected survival comparison is undefined for the supplied observations."""
 
 
 def analyze_survival_results(request: SurvivalResultsRequest) -> SurvivalResultsResponse:
@@ -28,8 +33,7 @@ def analyze_survival_results(request: SurvivalResultsRequest) -> SurvivalResults
     weighted k-sample statistic (``ρ = γ = 0`` for the plain log-rank branch — for two arms that is
     numerically identical to the classic Mantel–Cox formula, pinned by a test). A fully censored
     comparison (or an arm contributing no information, making the covariance singular) leaves the
-    statistic undefined; the stats layer returns ``None`` and this raises ``ValueError``, which the
-    global handler maps to HTTP 400 rather than inventing a chi-square.
+    statistic undefined. The stats layer returns ``None`` and the route reports the reason as HTTP 400.
     """
     if request.test_type == "cox":
         return _analyze_cox_survival(request)
@@ -45,7 +49,9 @@ def analyze_survival_results(request: SurvivalResultsRequest) -> SurvivalResults
         gamma=gamma,
     )
     if result is None:
-        raise ValueError(translate("errors.schemas.survival_no_events"))
+        if any(any(arm.events_observed) for arm in arms):
+            raise UndefinedSurvivalComparisonError(translate("errors.schemas.survival_insufficient_information"))
+        raise UndefinedSurvivalComparisonError(translate("errors.schemas.survival_no_events"))
 
     curves = [
         [
@@ -58,23 +64,25 @@ def analyze_survival_results(request: SurvivalResultsRequest) -> SurvivalResults
         SurvivalArmSummary(
             n=result["n_by_arm"][index],
             observed=result["observed_by_arm"][index],
-            expected=round(result["expected_by_arm"][index], 4),
+            expected=result["expected_by_arm"][index],
         )
         for index in range(len(arms))
     ]
 
     is_significant = result["is_significant"]
+    p_text = _format_p_value_at_alpha(result["p_value"], request.alpha)
+    chi_square_text = _format_test_statistic(result["chi_square"])
     if len(arms) == 2 and not is_weighted:
         # The classic two-arm log-rank keeps its established, more detailed interpretation.
         interpretation = translate(
             "results.interpretation.log_rank",
             {
-                "chiSquare": f"{result['chi_square']:.4f}",
-                "pValue": f"{result['p_value']:.6f}",
+                "chiSquare": chi_square_text,
+                "pValue": p_text,
                 "observedControl": str(result["observed_by_arm"][0]),
-                "expectedControl": f"{result['expected_by_arm'][0]:.4f}",
+                "expectedControl": _format_compared_value(arm_summaries[0].expected, arm_summaries[0].observed),
                 "observedTreatment": str(result["observed_by_arm"][1]),
-                "expectedTreatment": f"{result['expected_by_arm'][1]:.4f}",
+                "expectedTreatment": _format_compared_value(arm_summaries[1].expected, arm_summaries[1].observed),
                 "nControl": str(result["n_by_arm"][0]),
                 "nTreatment": str(result["n_by_arm"][1]),
                 "significance": _significance_text(is_significant),
@@ -84,7 +92,7 @@ def analyze_survival_results(request: SurvivalResultsRequest) -> SurvivalResults
         test_name = (
             translate(
                 "results.survival.test_name.fleming_harrington",
-                {"rho": f"{rho:g}", "gamma": f"{gamma:g}"},
+                {"rho": str(rho).removesuffix(".0"), "gamma": str(gamma).removesuffix(".0")},
             )
             if is_weighted
             else translate("results.survival.test_name.log_rank")
@@ -94,17 +102,18 @@ def analyze_survival_results(request: SurvivalResultsRequest) -> SurvivalResults
             {
                 "testName": test_name,
                 "numArms": str(len(arms)),
-                "chiSquare": f"{result['chi_square']:.4f}",
+                "chiSquare": chi_square_text,
                 "df": str(result["df"]),
-                "pValue": f"{result['p_value']:.6f}",
+                "pValue": p_text,
                 "significance": _significance_text(is_significant),
             },
         )
 
     return SurvivalResultsResponse(
-        chi_square=round(result["chi_square"], 4),
+        chi_square=_reported_chi_square(result["chi_square"]),
+        chi_square_unrounded=result["chi_square"],
         degrees_of_freedom=result["df"],
-        p_value=round(result["p_value"], 6),
+        p_value=result["p_value"],
         is_significant=is_significant,
         test_type=request.test_type,
         fh_rho=rho if is_weighted else None,
@@ -122,6 +131,27 @@ def analyze_survival_results(request: SurvivalResultsRequest) -> SurvivalResults
         verdict=_survival_verdict(is_significant, request.alpha),
         interpretation=interpretation,
     )
+
+
+def _reported_chi_square(value: float) -> float:
+    """Keep the four-decimal convention where it retains at least four significant digits."""
+    return value if value < 0.1 else round(value, 4)
+
+
+def _format_test_statistic(value: float) -> str:
+    return f"{value:.4g}" if 0 < abs(value) < 0.1 else f"{value:.4f}"
+
+
+def _format_compared_value(value: float, reference: int) -> str:
+    """Keep nonzero values visible and distinguish either side of the reference."""
+    decimals = 4
+    compact = f"{value:.{decimals}f}"
+    if value != 0 and float(compact) == 0:
+        return f"{value:.4g}"
+    while value != reference and float(compact) == reference:
+        decimals += 1
+        compact = f"{value:.{decimals}f}"
+    return compact
 
 
 def _analyze_cox_survival(request: SurvivalResultsRequest) -> SurvivalResultsResponse:
@@ -143,7 +173,13 @@ def _analyze_cox_survival(request: SurvivalResultsRequest) -> SurvivalResultsRes
         request.alpha,
     )
     if result is None:
-        raise ValueError(translate("errors.schemas.survival_cox_undefined"))
+        control_has_events = any(control.events_observed)
+        treatment_has_events = any(treatment.events_observed)
+        if not (control_has_events or treatment_has_events):
+            raise UndefinedSurvivalComparisonError(translate("errors.schemas.survival_cox_no_events"))
+        if control_has_events != treatment_has_events:
+            raise UndefinedSurvivalComparisonError(translate("errors.schemas.survival_cox_events_one_arm"))
+        raise UndefinedSurvivalComparisonError(translate("errors.schemas.survival_cox_undefined"))
 
     log_rank = weighted_k_sample_log_rank_test(
         [
@@ -161,12 +197,12 @@ def _analyze_cox_survival(request: SurvivalResultsRequest) -> SurvivalResultsRes
         SurvivalArmSummary(
             n=int(result["n_control"]),
             observed=int(result["events_control"]),
-            expected=round(expected[0], 4),
+            expected=expected[0],
         ),
         SurvivalArmSummary(
             n=int(result["n_treatment"]),
             observed=int(result["events_treatment"]),
-            expected=round(expected[1], 4),
+            expected=expected[1],
         ),
     ]
     curves = [
@@ -178,29 +214,31 @@ def _analyze_cox_survival(request: SurvivalResultsRequest) -> SurvivalResultsRes
     ]
 
     is_significant = bool(result["is_significant"])
+    confidence_percent = (1 - Decimal(str(request.alpha))) * 100
     interpretation = translate(
         "results.interpretation.cox_ph",
         {
-            "hazardRatio": f"{result['hazard_ratio']:.4f}",
-            "ciLevel": f"{(1 - request.alpha) * 100:.1f}",
-            "ciLower": f"{result['hr_ci_lower']:.4f}",
-            "ciUpper": f"{result['hr_ci_upper']:.4f}",
-            "z": f"{result['z_statistic']:.4f}",
-            "pValue": f"{result['p_value']:.6f}",
+            "hazardRatio": _format_compared_value(result["hazard_ratio"], 1),
+            "ciLevel": format(confidence_percent.normalize(), "f"),
+            "ciLower": _format_compared_value(result["hr_ci_lower"], 1),
+            "ciUpper": _format_compared_value(result["hr_ci_upper"], 1),
+            "z": _format_test_statistic(result["z_statistic"]),
+            "pValue": _format_p_value_at_alpha(result["p_value"], request.alpha),
             "significance": _significance_text(is_significant),
         },
     )
     return SurvivalResultsResponse(
-        chi_square=round(float(result["wald_chi_square"]), 4),
+        chi_square=_reported_chi_square(float(result["wald_chi_square"])),
+        chi_square_unrounded=float(result["wald_chi_square"]),
         degrees_of_freedom=1,
-        p_value=round(float(result["p_value"]), 6),
+        p_value=result["p_value"],
         is_significant=is_significant,
         test_type="cox",
-        hazard_ratio=round(float(result["hazard_ratio"]), 4),
-        hazard_ratio_ci_lower=round(float(result["hr_ci_lower"]), 4),
-        hazard_ratio_ci_upper=round(float(result["hr_ci_upper"]), 4),
-        log_hazard_ratio=round(float(result["log_hazard_ratio"]), 6),
-        log_hazard_ratio_se=round(float(result["standard_error"]), 6),
+        hazard_ratio=result["hazard_ratio"],
+        hazard_ratio_ci_lower=result["hr_ci_lower"],
+        hazard_ratio_ci_upper=result["hr_ci_upper"],
+        log_hazard_ratio=result["log_hazard_ratio"],
+        log_hazard_ratio_se=result["standard_error"],
         observed_control=arm_summaries[0].observed,
         expected_control=arm_summaries[0].expected,
         observed_treatment=arm_summaries[1].observed,
@@ -218,12 +256,12 @@ def _analyze_cox_survival(request: SurvivalResultsRequest) -> SurvivalResultsRes
 def _survival_curve_point(point: dict[str, Any]) -> SurvivalCurvePoint:
     return SurvivalCurvePoint(
         time=point["time"],
-        survival=round(point["survival"], 6),
+        survival=point["survival"],
         at_risk=point["at_risk"],
         n_events=point["n_events"],
-        std_error=round(point["std_error"], 6),
-        ci_lower=round(point["ci_lower"], 6),
-        ci_upper=round(point["ci_upper"], 6),
+        std_error=point["std_error"],
+        ci_lower=point["ci_lower"],
+        ci_upper=point["ci_upper"],
     )
 
 
@@ -234,6 +272,6 @@ def _survival_verdict(is_significant: bool, alpha: float) -> str:
         "results.survival.verdict_difference"
         if is_significant
         else "results.survival.verdict_no_difference",
-        {"alpha": f"{alpha:.3f}"},
+        {"alpha": _format_alpha(alpha)},
     )
 

@@ -9,7 +9,7 @@ from app.backend.app.schemas.api import (
 )
 from app.backend.app.stats.omnibus import kruskal_wallis_test, welch_anova_test
 
-from .common import _significance_text
+from .common import _format_alpha, _format_p_value_at_alpha, _significance_text
 
 
 def analyze_omnibus_results(request: OmnibusResultsRequest) -> OmnibusResultsResponse:
@@ -39,7 +39,7 @@ def _analyze_welch_anova(request: OmnibusResultsRequest) -> OmnibusResultsRespon
             "dfDen": f"{result['df_denominator']:.4f}",
             "groups": str(result["num_groups"]),
             "n": str(result["n_total"]),
-            "pValue": f"{result['p_value']:.6f}",
+            "pValue": _format_p_value_at_alpha(result["p_value"], request.alpha),
             "etaSquared": f"{result['effect_size']:.4f}",
             "significance": _significance_text(is_significant),
         },
@@ -49,7 +49,7 @@ def _analyze_welch_anova(request: OmnibusResultsRequest) -> OmnibusResultsRespon
         test_statistic=round(result["test_statistic"], 4),
         df_numerator=result["df_numerator"],
         df_denominator=round(result["df_denominator"], 4),
-        p_value=round(result["p_value"], 6),
+        p_value=result["p_value"],
         is_significant=is_significant,
         effect_size=round(result["effect_size"], 4),
         effect_size_label=translate("results.effect_size.eta_squared"),
@@ -80,7 +80,7 @@ def _analyze_kruskal_wallis(request: OmnibusResultsRequest) -> OmnibusResultsRes
             "df": f"{result['df_numerator']:.0f}",
             "groups": str(result["num_groups"]),
             "n": str(result["n_total"]),
-            "pValue": f"{result['p_value']:.6f}",
+            "pValue": _format_p_value_at_alpha(result["p_value"], request.alpha),
             "epsilonSquared": f"{result['effect_size']:.4f}",
             "significance": _significance_text(is_significant),
         },
@@ -90,7 +90,7 @@ def _analyze_kruskal_wallis(request: OmnibusResultsRequest) -> OmnibusResultsRes
         test_statistic=round(result["test_statistic"], 4),
         df_numerator=result["df_numerator"],
         df_denominator=None,
-        p_value=round(result["p_value"], 6),
+        p_value=result["p_value"],
         is_significant=is_significant,
         effect_size=round(result["effect_size"], 4),
         effect_size_label=translate("results.effect_size.epsilon_squared"),
@@ -116,6 +116,6 @@ def _omnibus_verdict(is_significant: bool, alpha: float) -> str:
         "results.omnibus.verdict_difference"
         if is_significant
         else "results.omnibus.verdict_no_difference",
-        {"alpha": f"{alpha:.3f}"},
+        {"alpha": _format_alpha(alpha)},
     )
 

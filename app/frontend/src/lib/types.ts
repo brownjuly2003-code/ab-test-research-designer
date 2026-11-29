@@ -3,6 +3,7 @@ import type {
   AnalysisRunRecord as ApiAnalysisRunRecord,
   CalculationRequest as ApiCalculationRequest,
   CalculationResponse as ApiCalculationResponse,
+  DescriptiveTrimmedResult as ApiDescriptiveTrimmedResult,
   DiagnosticsResponse as ApiDiagnosticsResponseContract,
   ExperimentInput as ApiExperimentInputInput,
   ExperimentInput as ApiExperimentInputOutput,
@@ -16,6 +17,7 @@ import type {
   ProjectRecord as ApiProjectRecord,
   ProjectRevisionHistoryResponse as ApiProjectRevisionHistoryResponse,
   ProjectRevisionRecord as ApiProjectRevisionRecord,
+  ResultsResponse as ApiResultsResponse,
   SensitivityResponse as ApiSensitivityResponse,
   WorkspaceBundle as ApiWorkspaceBundleInput,
   WorkspaceBundle as ApiWorkspaceBundleOutput,
@@ -70,25 +72,24 @@ export type ResultsRequestPayload = {
   ranked?: ObservedResultsRankedPayload | null;
   count?: ObservedResultsCountPayload | null;
 };
-export type ResultsAnalysisResponse = {
-  metric_type: "binary" | "continuous" | "equivalence" | "mann_whitney" | "bootstrap" | "quantile" | "trimmed_t" | "fisher_exact" | "boschloo_exact" | "barnard_exact" | "count" | "ratio";
-  observed_effect: number;
-  observed_effect_relative: number;
-  control_rate?: number | null;
-  treatment_rate?: number | null;
-  ci_lower: number;
-  ci_upper: number;
-  ci_level: number;
-  p_value: number;
-  test_statistic: number;
-  is_significant: boolean;
-  power_achieved: number;
-  verdict: string;
-  interpretation: string;
-  effect_size?: number | null;
-  effect_size_label?: string | null;
-  effect_size_ci_lower?: number | null;
-  effect_size_ci_upper?: number | null;
+export const LEGACY_RESULTS_LINEAGE_REFERENCES = ["protocol", "metric", "query", "source", "runner"] as const;
+export type ResultsLineageDisclosure = {
+  readonly status: "partial";
+  readonly origin: "legacy_results";
+  readonly is_verifiable_evidence: false;
+  readonly available_references: readonly [];
+  readonly missing_references: typeof LEGACY_RESULTS_LINEAGE_REFERENCES;
+};
+export const LEGACY_RESULTS_LINEAGE_DISCLOSURE = {
+  status: "partial",
+  origin: "legacy_results",
+  is_verifiable_evidence: false,
+  available_references: [],
+  missing_references: LEGACY_RESULTS_LINEAGE_REFERENCES
+} as const satisfies ResultsLineageDisclosure;
+export type ResultsAnalysisResponse = Omit<ApiResultsResponse | ApiDescriptiveTrimmedResult, "metric_type" | "lineage"> & {
+  metric_type: ResultsRequestPayload["metric_type"] | "ratio";
+  lineage?: ResultsLineageDisclosure;
 };
 export type ObservedResultsAnalysisResponse = Omit<ResultsAnalysisResponse, "metric_type"> & {
   metric_type: ResultsRequestPayload["metric_type"];
@@ -98,7 +99,10 @@ export type SavedObservedResults = {
   analysis: ObservedResultsAnalysisResponse;
   saved_at?: string | null;
 };
-export type AdditionalContextSection = NonNullable<ApiExperimentInputInput["additional_context"]> & {
+export type AdditionalContextSection = Omit<
+  NonNullable<ApiExperimentInputInput["additional_context"]>,
+  "observed_results"
+> & {
   observed_results?: SavedObservedResults | null;
 };
 export type AnalysisMode = "frequentist" | "bayesian";

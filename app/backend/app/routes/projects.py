@@ -28,6 +28,7 @@ from app.backend.app.services.export_service import (
     export_project_report_to_csv,
     export_project_report_to_xlsx,
 )
+from app.backend.app.services.monitoring_plan_service import bind_monitoring_plan
 from app.backend.app.services.monte_carlo_service import simulate_comparison
 from app.backend.app.services.pdf_service import generate_report_pdf
 
@@ -138,20 +139,12 @@ def create_projects_router(
         candidate_project = repository.get_project(candidate_id)
         if candidate_project is None:
             raise HTTPException(status_code=404, detail="Candidate project not found")
-        base_analysis_run = (
-            repository.get_analysis_run(base_id, base_run_id)
-            if base_run_id is not None
-            else repository.get_latest_analysis_run(base_id)
-        )
+        base_analysis_run = repository.get_comparison_run(base_id, base_run_id)
         if base_analysis_run is None:
             if base_run_id is not None:
                 raise HTTPException(status_code=404, detail="Base analysis run not found")
             raise ValueError("Base project has no saved analysis snapshot")
-        candidate_analysis_run = (
-            repository.get_analysis_run(candidate_id, candidate_run_id)
-            if candidate_run_id is not None
-            else repository.get_latest_analysis_run(candidate_id)
-        )
+        candidate_analysis_run = repository.get_comparison_run(candidate_id, candidate_run_id)
         if candidate_analysis_run is None:
             if candidate_run_id is not None:
                 raise HTTPException(status_code=404, detail="Candidate analysis run not found")
@@ -181,7 +174,7 @@ def create_projects_router(
             project = repository.get_project(project_id)
             if project is None:
                 raise HTTPException(status_code=404, detail="Project not found")
-            analysis_run = repository.get_latest_analysis_run(project_id)
+            analysis_run = repository.get_comparison_run(project_id)
             if analysis_run is None:
                 raise HTTPException(status_code=404, detail="Project analysis snapshot not found")
             project_records.append(project)
@@ -279,6 +272,9 @@ def create_projects_router(
         project = repository.update_project(project_id, payload.model_dump())
         if project is None:
             raise HTTPException(status_code=404, detail="Project not found")
+        # An experiment that is already running is planned again when its sizing inputs were
+        # edited (and keeps its plan when they were not).
+        bind_monitoring_plan(repository, project_id, only_if_bound=True)
         repository.log_audit_entry(
             action="project.update",
             project_id=project["id"],

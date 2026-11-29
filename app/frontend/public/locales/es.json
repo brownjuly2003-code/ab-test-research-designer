@@ -362,6 +362,7 @@
     }
   },
   "results": {
+    "connectionError": "No se pudo conectar con el servidor. Comprueba la conexión y vuelve a intentarlo.",
     "sample_size_per_variant": "Usuarios / variante",
     "duration_days": "Días estimados",
     "total_sample_size": "Muestra total",
@@ -424,7 +425,7 @@
         "powerCurvesTitle": "Curvas de potencia",
         "powerCurvesSubtitle": "Cada línea muestra tamaño de muestra por variante en MDE puntos en la potencia configurada del proyecto.",
         "sensitivityTitle": "Cuadrícula de sensibilidad",
-        "sensitivitySubtitle": "Matrices de duración por proyecto en MDE y combinaciones de potencia.",
+        "sensitivitySubtitle": "Matrices de duración por proyecto en MDE y combinaciones de potencia, calculadas sin análisis intermedios (horizonte fijo).",
         "sensitivityUnavailable": "Datos de sensibilidad no disponibles.",
         "observedEffectsTitle": "Efectos observados",
         "observedEffectsSubtitle": "Los resultados observados guardados se muestran como una fila de forest plots por proyecto.",
@@ -523,6 +524,8 @@
       "title": "Diseño secuencial grupal (O'Brien-Fleming)",
       "adjustedSampleSize": "Tamaño de muestra ajustado:",
       "perVariant": "por variante",
+      "maximumLabel": "máximo secuencial",
+      "fixedHorizonCompanion": "Calculado sin análisis intermedios (horizonte fijo); el plan de arriba es el máximo del diseño secuencial.",
       "moreThanFixedHorizon": "más que con horizonte fijo",
       "columns": {
         "look": "Corte",
@@ -542,7 +545,7 @@
       "detected": "SRM detectado",
       "notDetected": "No se detectó SRM",
       "serviceUnavailable": "La verificación de SRM no está disponible.",
-      "chiSquare": "Chi-cuadrado = {{chiSquare}}, p = {{pValue}}",
+      "chiSquare": "Chi-cuadrado = {{chiSquare}}, p {{pValue}}",
       "expectedObserved": "Esperado: [{{expected}}] | Observado: [{{observed}}]"
     },
     "multipleTesting": {
@@ -552,6 +555,7 @@
       "pValuePlaceholder": "p. ej. 0,012",
       "addMetric": "Añadir métrica",
       "removeMetric": "Eliminar métrica",
+      "controlInRow": "{{control}}, fila {{row}}",
       "methodLabel": "Método de corrección",
       "method": {
         "bh": "Benjamini-Hochberg (FDR)",
@@ -561,7 +565,12 @@
       "levelLabelFwer": "Nivel de significación (alpha)",
       "runButton": "Aplicar corrección",
       "running": "Corrigiendo...",
-      "needMetrics": "Añade al menos una métrica con un p-value entre 0 y 1.",
+      "needMetrics": "Añade al menos una métrica. En cada fila que utilices, introduce el nombre de la métrica y un valor p entre 0 y 1, ambos incluidos.",
+      "missingName": "Introduce el nombre de la métrica en la fila {{row}}.",
+      "invalidPValue": "Introduce un valor p entre 0 y 1, ambos incluidos, en la fila {{row}}.",
+      "invalidLevel": "Introduce un nivel de significación mayor que 0 y menor que 1.",
+      "nameTooLong": "Acorta el nombre de la métrica de la fila {{row}} a un máximo de {{limit}} caracteres.",
+      "metricLimit": "Puedes añadir hasta {{limit}} métricas.",
       "serviceUnavailable": "Corrección por pruebas múltiples no disponible.",
       "summary": "{{rejected}} de {{total}} métricas siguen siendo significativas al nivel {{level}}.",
       "criticalValue": "Rechaza toda métrica con un p-value igual o inferior a {{value}}.",
@@ -587,6 +596,19 @@
       "yes": "Sí",
       "no": "No",
       "ratioDisclaimer": "La métrica de este plan es un ratio. Analícela post-hoc en la sección dedicada «Métrica ratio (método delta)» más abajo: pegue allí los valores brutos del numerador y del denominador por usuario; es la misma prueba z por método delta que usa la ruta en vivo. En este formulario solo puede elegir una aproximación consciente: una prueba continua sobre un valor de ratio precalculado por usuario, o una prueba de tasa de Poisson sobre los eventos brutos del numerador respecto a la exposición del denominador.",
+      "lineage": {
+        "title": "Linaje de evidencia parcial",
+        "summary": "Hay {{available}} de {{total}} referencias obligatorias disponibles.",
+        "missing": "Referencias faltantes",
+        "notEvidence": "Esta lectura estadística heredada no es evidencia verificable de Trialmark.",
+        "references": {
+          "protocol": "Protocolo",
+          "metric": "Métrica",
+          "query": "Consulta",
+          "source": "Fuente",
+          "runner": "Entorno de ejecución"
+        }
+      },
       "fields": {
         "controlConversions": "Conversiones del control",
         "controlUsers": "Usuarios del control",
@@ -893,15 +915,15 @@
     },
     "bandit": {
       "title": "Bandit vs. reparto fijo",
-      "description": "Simula cómo un bandit de muestreo de Thompson desplazaría el tráfico hacia la mejor variante con el tiempo y cuánto regret ahorra frente a un reparto uniforme. Solo planificación, sin asignación en vivo.",
+      "description": "Compara el reparto de tráfico y las conversiones que se espera perder con el muestreo de Thompson y el reparto uniforme. La simulación utiliza las tasas de conversión que indiques para planificar.",
       "binaryOnly": "La simulación de bandit solo está disponible para métricas binarias (de conversión).",
       "rateLabel": "{{variant}} — conversión (%)",
       "ratePlaceholder": "Tasa estimada",
       "horizonLabel": "Horizonte de planificación (visitantes)",
       "simulateButton": "Simular bandit",
       "simulating": "Simulando...",
-      "convergesOn": "El bandit concentra el tráfico en {{variant}}",
-      "probabilityBest": "Elige la mejor variante el {{percent}} de las veces",
+      "highestAssumedRate": "Mayor tasa de conversión supuesta: {{variants}}",
+      "probabilityBest": "Probabilidad de recomendar una variante con la mayor tasa supuesta: {{percent}}. Se recomienda la variante con más visitas. En caso de empate, las variantes empatadas tienen la misma probabilidad.",
       "regretReduction": "Regret reducido un {{percent}} frente a un reparto uniforme",
       "allocationTitle": "Asignación de tráfico esperada",
       "regretTitle": "Regret acumulado: bandit vs. reparto uniforme",
@@ -923,6 +945,7 @@
       "bucketLine": "{{user}} · bucket {{bucket}}",
       "growthbookNote": "Compatible con los SDK de GrowthBook: reutiliza el mismo key, seed y versión de hash en el cliente.",
       "serviceUnavailable": "Asignación no disponible.",
+      "recordedHoldout": "Este usuario está registrado en el grupo de reserva y permanece fuera del experimento.",
       "stickyNote": "Sticky: este usuario ya tiene una exposición registrada, por lo que conserva esta variación aunque cambie la división del tráfico.",
       "namespaceExcluded": "Mutuamente excluido: este usuario queda fuera del slot de namespace de este experimento (no es un holdout).",
       "attributesLabel": "Atributos (JSON, opcional)",
@@ -951,17 +974,19 @@
       "significant": "Significativo",
       "notSignificant": "No significativo",
       "effectLine": "Efecto {{effect}} · IC [{{lower}}, {{upper}}] · p {{p}}",
-      "bayesianLine": "P(tratamiento supera al control) = {{prob}}",
+      "percentagePoints": "{{value}} p. p.",
+      "bayesianLine": "P(tratamiento supera al control) {{prob}}",
       "sequentialCrossed": "Cruza el límite secuencial — es seguro detenerse antes.",
       "sequentialNotCrossed": "Por debajo del límite secuencial — sigue recopilando datos.",
       "alwaysValidLabel": "Anytime-valid",
       "alwaysValidSignificant": "Significativo en cualquier vistazo",
       "alwaysValidNotSignificant": "Aún no significativo",
-      "alwaysValidLine": "p always-valid = {{p}} · secuencia de confianza {{level}} [{{lower}}, {{upper}}]",
+      "alwaysValidLine": "p always-valid {{p}} · secuencia de confianza {{level}} [{{lower}}, {{upper}}]",
       "alwaysValidHint": "Sigue siendo válido bajo monitoreo continuo (mSPRT): revísalo cuando quieras y detente en cuanto la secuencia excluya el 0.",
       "sequentialTitle": "Monitoreo secuencial",
       "sequentialActive": "Información {{fraction}} del plan · límite z {{boundary}} · planificado {{planned}}/variante",
       "fixedHorizonProgress": "Plan de horizonte fijo: recogido {{fraction}} de la muestra planificada ({{planned}}/variante).",
+      "planNotStored": "El plan de monitorización aún no está fijado: se recalcula a partir del diseño actual en cada lectura y se guardará con la próxima carga de exposiciones.",
       "cupedTitle": "CUPED",
       "cupedReduction": "θ {{theta}} · reducción de varianza {{reduction}}%",
       "cupedReductionMulti": "{{n}} covariables · reducción de varianza {{reduction}}%",
@@ -989,7 +1014,7 @@
       "holdoutTreated": "Tratados (desplegado)",
       "holdoutHeldBack": "Holdout (retenidos)",
       "holdoutEffectLine": "Efecto acumulado {{effect}} · IC [{{lower}}, {{upper}}] · p {{p}}",
-      "holdoutBayesianLine": "P(tratados supera a holdout) = {{prob}}",
+      "holdoutBayesianLine": "P(tratados supera a holdout) {{prob}}",
       "eventTimingTitle": "Tiempo de eventos",
       "eventTimingSummary": "{{late}} tardías · {{outOfOrder}} fuera de orden de {{total}} conversiones (ventana de atribución {{horizon}} d)",
       "eventTimingHint": "Conversiones posteriores a la ventana de atribución (tardías) o previas a la exposición (fuera de orden), según la hora del evento: una señal de calidad de datos; no cambian el resultado.",
@@ -1002,7 +1027,7 @@
     },
     "decision": {
       "title": "Lectura de decisión",
-      "description": "One synthesized verdict — ship, don't ship, or keep running — assembled from the live SRM, frequentist, Bayesian, and sequential signals, then gated by the design minimum worthwhile effect (practical significance). No new statistics. Observed post-hoc power is not used for this verdict.",
+      "description": "La decisión de lanzar, descartar o continuar el experimento utiliza la comprobación del reparto entre grupos (SRM), los resultados frecuentistas, bayesianos y secuenciales, y el umbral de relevancia práctica del diseño. Se basa en los análisis existentes. La potencia calculada a posteriori no interviene en la decisión.",
       "refresh": "Sintetizar decisión",
       "refreshing": "Sintetizando...",
       "saveFirst": "Guarda este experimento primero para sintetizar una decisión.",
@@ -1013,9 +1038,10 @@
         "no_ship": "No lanzar",
         "keep_running": "Seguir ejecutando"
       },
+      "notEvaluable": "En este análisis aún no se puede evaluar el efecto sobre la métrica principal.",
       "verdictHint": {
         "ship": "Una variante muestra una mejora positiva y confirmada sobre el control.",
-        "no_ship": "Ninguna variante es una mejora fiable sobre el control.",
+        "no_ship": "El experimento no cumple los criterios de despliegue.",
         "keep_running": "El resultado aún no es concluyente: recopila más datos antes de decidir."
       },
       "confidence": {
@@ -1030,39 +1056,56 @@
       "export": {
         "copy": "Copiar como Markdown",
         "copied": "Copiado",
+        "copyFailed": "No se pudo copiar. Puedes descargar el archivo .md.",
         "download": "Descargar .md"
       },
       "reason": {
+        "PER_LOOK_N_BELOW_FLOOR": "Para tomar esta decisión se necesitan al menos {{floor}} usuarios en cada grupo.",
+        "PER_LOOK_EXPECTED_EVENTS_BELOW_FLOOR": "Con la tasa de referencia del diseño, los recuentos esperados están por debajo del mínimo para este análisis.",
+        "OUTCOME_CLASS_UNVERIFIED": "El diseño carece de una clase de resultado verificada. Se usa un umbral conservador cuando está disponible.",
+        "PER_LOOK_DOMAIN_UNSUPPORTED": "Este análisis queda fuera del rango calibrado. Se aplica la regla de decisión habitual.",
+        "PER_LOOK_FLOOR_UNCONFIRMED": "Los datos disponibles son insuficientes para verificar el tamaño mínimo de cada grupo en este análisis.",
         "no_exposures": "Aún no se han registrado exposiciones: empieza a enviar tráfico al experimento.",
         "insufficient_per_arm": "Aún no hay suficientes usuarios por grupo para ejecutar una prueba.",
         "blocked_untrustworthy": "No se puede confiar en los resultados hasta resolver el bloqueo anterior.",
-        "significant_win": "{{arm}} es un ganador significativo ({{effect}} de efecto relativo, p={{p}}).",
+        "significant_win": "{{arm}} es un ganador significativo ({{effect}} de efecto relativo, p {{p}}).",
+        "significant_win_absolute": "{{arm}} supera significativamente al control (diferencia absoluta de {{effect}}, p {{p}}).",
+        "significant_win_p_only": "{{arm}} supera significativamente al control (p {{p}}).",
         "bayesian_win": "{{arm}} supera al control con una probabilidad de {{probability}}.",
+        "bayesian_probability_below_threshold": "La probabilidad de que {{arm}} supere al control está por debajo del umbral requerido de {{threshold}}.",
         "sequential_crossed": "{{arm}} ha cruzado el límite de monitoreo secuencial.",
         "anytime_valid_confirmed": "{{arm}} está confirmado por la vista anytime-valid, que sigue siendo correcta en lecturas tempranas.",
-        "sequential_not_crossed": "{{arm}} parece significativo, pero aún no ha cruzado el límite secuencial: sigue recopilando.",
+        "sequential_not_crossed": "En esta evaluación, el análisis secuencial aún no confirma el resultado significativo de {{arm}} en la métrica principal.",
         "fixed_horizon_before_planned_read": "{{arm}} parece significativo, pero solo se ha recogido {{fraction}} de la muestra planificada del diseño de horizonte fijo y la vista anytime-valid no lo confirma — decidir ahora sería hacer peeking; siga recogiendo datos.",
+        "sequential_boundary_unavailable": "{{arm}} parece significativo, pero el límite secuencial no se puede calcular para este diseño y la vista anytime-valid no lo confirma: sigue recopilando.",
         "significant_loss": "{{arm}} es significativamente peor que el control ({{effect}} de efecto relativo).",
+        "significant_loss_absolute": "{{arm}} es significativamente peor que el control (diferencia absoluta de {{effect}}).",
+        "significant_loss_without_effect": "{{arm}} es significativamente peor que el control.",
         "inconclusive_ci": "{{arm}}: el intervalo de confianza todavía incluye el cero, aún no hay un efecto claro.",
+        "primary_not_significant": "La prueba principal no detectó un efecto estadísticamente significativo para {{arm}} (p {{p}}).",
         "info_fraction_incomplete": "Solo se ha recopilado {{fraction}} de la muestra planificada.",
         "info_fraction_complete_no_effect": "El experimento alcanzó su tamaño planificado sin un efecto detectable.",
+        "info_fraction_complete_no_winner": "Se alcanzó el tamaño de muestra previsto. Ninguna variante cumplió los criterios para el despliegue.",
         "guardrail_vetoed": "Una métrica de protección está vulnerada, por lo que el resultado no es desplegable aunque la métrica principal gane.",
-        "practical_threshold_met": "{{arm}}: the effect CI lower bound ({{ci_lower}}) clears the minimum worthwhile effect ({{mwe}}).",
-        "practical_threshold_uncertain": "{{arm}}: significant, but the CI [{{ci_lower}}, {{ci_upper}}] still crosses the minimum worthwhile effect ({{mwe}}).",
-        "below_practical_threshold_proven": "{{arm}}: the entire effect CI is below the minimum worthwhile effect ({{mwe}}) — statistically positive but not practically meaningful.",
-        "statistically_positive_but_below_practical_threshold": "A statistically significant win did not clear the practical threshold at the planned sample size — do not ship on statistical significance alone.",
-        "practical_threshold_unavailable": "No design MDE / minimum worthwhile effect is available; practical gating is disabled for this readout."
+        "practical_threshold_met": "{{arm}}: el límite inferior del intervalo de confianza ({{ci_lower}}) alcanza o supera el efecto mínimo relevante ({{mwe}}).",
+        "practical_threshold_uncertain": "{{arm}}: el efecto es estadísticamente significativo, pero el intervalo de confianza [{{ci_lower}}, {{ci_upper}}] incluye el umbral de relevancia práctica ({{mwe}}).",
+        "below_practical_threshold_proven": "{{arm}}: todo el intervalo de confianza del efecto positivo queda por debajo del efecto mínimo relevante ({{mwe}}).",
+        "statistically_positive_but_below_practical_threshold": "Con el tamaño de muestra planificado, la mejora estadísticamente significativa no basta para confirmar que se alcance el umbral práctico. Los resultados no justifican el lanzamiento.",
+        "practical_threshold_unavailable": "El diseño no especifica un efecto mínimo detectable ni un umbral explícito. La decisión no evalúa la relevancia práctica."
       },
       "blocker": {
-        "srm_mismatch": "Desajuste en la proporción de muestras (p={{p}}): la asignación parece rota; corrige la aleatorización o el seguimiento antes de confiar en cualquier resultado.",
+        "guardrail_breach_arms": "En {{arms, list}}, la métrica de protección «{{metric}}» empeoró más allá del límite tolerado. El deterioro es estadísticamente significativo e impide el despliegue.",
+        "srm_mismatch": "Desajuste en la proporción de muestras (p {{p}}): la asignación parece rota; corrige la aleatorización o el seguimiento antes de confiar en cualquier resultado.",
         "guardrail_breach": "La métrica de protección «{{metric}}» se ha deteriorado significativamente más allá de su tolerancia: el despliegue está bloqueado hasta entender la regresión."
       },
-      "policyTitle": "Decision policy",
-      "policyVersion": "Policy {{version}}",
-      "policyMwe": "Minimum worthwhile effect: {{mwe}} (from {{source}})",
-      "policyPlannedPower": "Planned power: {{power}}",
-      "policyNoMwe": "No practical threshold configured — statistical evidence only (compatibility).",
-      "policyPowerNote": "Observed post-hoc power is not used for ship / no-ship."
+      "policyTitle": "Regla de decisión",
+      "policyVersion": "Versión de la regla {{version}}",
+      "policyMwe": "Efecto mínimo relevante de {{mwe}} ({{source}})",
+      "sourceDesignMde": "según el efecto mínimo detectable del diseño",
+      "sourceExplicit": "umbral fijado explícitamente",
+      "policyPlannedPower": "Potencia planificada {{power}}",
+      "policyNoMwe": "No se ha definido un umbral práctico. La decisión se basa en la evidencia estadística.",
+      "policyPowerNote": "La potencia calculada a partir del efecto observado no interviene en la decisión de lanzamiento."
     },
     "categoricalResults": {
       "testTypeLabel": "Prueba",
@@ -1093,7 +1136,7 @@
       "lowExpectedWarning": "Algunos recuentos esperados son inferiores a 5, por lo que la aproximación chi-cuadrado puede no ser fiable. Considera la prueba exacta de Fisher para una tabla pequeña o dispersa.",
       "validation": {
         "empty": "Introduce una tabla de contingencia (un grupo por línea).",
-        "parseError": "Cada fila debe contener el mismo número de enteros no negativos, con al menos dos filas y dos columnas.",
+        "parseError": "Cada fila debe contener el mismo número de enteros no negativos, con al menos dos filas y dos columnas. Complete todas las celdas. Introduzca 0 si una categoría no tiene observaciones.",
         "analysisUnavailable": "El análisis no está disponible. Revisa la tabla e inténtalo de nuevo."
       },
       "magnitude": {
@@ -1121,7 +1164,7 @@
       "analyzeButton": "Ejecutar prueba pareada",
       "analyzing": "Analizando…",
       "validation": {
-        "parseError": "Introduzca al menos dos valores numéricos por grupo (uno por línea o separados por coma/espacio).",
+        "parseError": "Introduzca al menos dos valores numéricos por grupo, sin dejar celdas ni filas vacías.",
         "lengthMismatch": "Ambos grupos deben tener el mismo número de valores pareados.",
         "analysisUnavailable": "El análisis no está disponible. Revise los valores e inténtelo de nuevo."
       },
@@ -1146,7 +1189,7 @@
       "analyzeButton": "Ejecutar prueba de ratio",
       "analyzing": "Analizando…",
       "validation": {
-        "parseError": "Introduzca al menos dos valores numéricos por campo (uno por línea o separados por coma/espacio).",
+        "parseError": "Introduzca al menos dos valores numéricos por campo, sin dejar celdas ni filas vacías.",
         "lengthMismatch": "Dentro de cada brazo, numeradores y denominadores deben tener el mismo número de valores.",
         "analysisUnavailable": "El análisis no está disponible. Compruebe los valores e inténtelo de nuevo."
       },
@@ -1203,18 +1246,24 @@
       "treatmentLabel": "Grupo de tratamiento",
       "controlPlaceholder": "1 1\n2 1\n3 1\n8 1\n11 1",
       "treatmentPlaceholder": "6 1\n6 0\n7 1\n10 0\n13 1",
-      "dataHelp": "Un sujeto por línea: la duración de seguimiento, luego 1 para un evento observado o 0 para una observación censurada (aún sin evento). Una línea con solo una duración cuenta como evento observado.",
+      "dataHelp": "Un sujeto por línea: la duración de seguimiento, luego el indicador. Use 1 o TRUE para un evento observado y 0 o FALSE para una observación censurada (aún sin evento). Con un encabezado como duration,event, rellene ambas columnas con el mismo separador (coma, punto y coma o tabulación). Sin encabezado, una duración sola cuenta como evento observado. Se admiten hasta {{limit}} observaciones por grupo. Si usa coma decimal, separe el indicador con un espacio (2,5 0), una tabulación o un punto y coma (2,5;0), o encierre la duración entre comillas dobles en CSV (\"2,5\",0). Omita los separadores de miles.",
       "alphaLabel": "Nivel de significación (alpha)",
-      "analyzeButton": "Ejecutar prueba de log-rank",
+      "analyzeButton": "Ejecutar análisis de supervivencia",
       "analyzing": "Analizando…",
       "validation": {
-        "parseError": "Introduzca al menos un sujeto por grupo, uno por línea: una duración no negativa, seguida opcionalmente de 1 (evento) o 0 (censurado).",
+        "emptyArm": "El grupo «{{arm}}» está vacío. Introduzca al menos una observación.",
+        "invalidDuration": "«{{arm}}», línea {{line}}. Introduzca la duración como un número decimal mayor o igual que cero, por ejemplo 2.5 o 1e-3.",
+        "durationOutOfRange": "«{{arm}}», línea {{line}}. La duración está fuera del intervalo numérico admitido. Revise el valor o convierta las duraciones de todos los grupos a otra unidad de tiempo.",
+        "invalidStatus": "«{{arm}}», línea {{line}}. Introduzca 1 o TRUE si se observó el evento, o bien 0 o FALSE si la observación está censurada.",
+        "extraColumns": "«{{arm}}», línea {{line}}. Elimine las columnas sobrantes. Solo se admiten la duración y el estado del evento.",
         "analysisUnavailable": "El análisis no está disponible. Revise los valores e inténtelo de nuevo.",
+        "armTooLarge": "El grupo «{{arm}}» contiene {{total}} observaciones. El máximo por grupo es {{limit}}.",
         "coxTwoArmsOnly": "El ajuste de Cox compara exactamente dos grupos: elimine los grupos adicionales o cambie a la prueba log-rank."
       },
       "statistic": {
         "chiSquare": "χ² de log-rank",
-        "waldChiSquare": "χ² de Wald"
+        "waldChiSquare": "χ² de Wald",
+        "unrounded": "χ² sin redondear"
       },
       "results": {
         "pValue": "valor p",
@@ -1222,19 +1271,21 @@
         "observedControl": "Eventos de control (obs. / esp.)",
         "observedTreatment": "Eventos de tratamiento (obs. / esp.)",
         "sampleSize": "n (control / tratamiento)",
-        "hazardRatio": "Hazard ratio [IC]"
+        "hazardRatio": "Hazard ratio [{{ci}}]"
       },
       "chart": {
-        "ariaLabel": "Curvas de supervivencia de Kaplan–Meier para el grupo de control y el de tratamiento",
+        "ariaLabel": "Curvas de supervivencia de Kaplan–Meier",
         "timeAxis": "Tiempo",
         "survivalAxis": "Supervivencia S(t)"
       },
       "curve": {
+        "noEvents": "No se observaron eventos. La probabilidad de supervivencia estimada se mantuvo en 1 hasta el final del seguimiento (t = {{time}}).",
+        "followUpAfterLastEvent": "Tras el último evento, el seguimiento continuó hasta t = {{time}}.",
         "time": "Tiempo",
         "atRisk": "En riesgo",
         "events": "Eventos",
         "survival": "S(t)",
-        "ci": "IC 95%"
+        "ci": "IC {{percent}}%"
       },
       "testTypeLabel": "Prueba",
       "testType": {

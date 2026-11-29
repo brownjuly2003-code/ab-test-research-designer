@@ -10,10 +10,13 @@ from app.backend.app.schemas.api import (
     ObservedResultsContinuous,
     ResultsRequest,
 )
-from app.backend.app.services.calculations_service import calculate_experiment_metrics
+from app.backend.app.services.calculations_service import (
+    calculate_experiment_metrics,
+    default_planned_test,
+)
 from app.backend.app.services.monte_carlo_service import (
+    beta_probability_treatment_beats_control,
     simulate_continuous_uplift_distribution,
-    simulate_uplift_distribution,
 )
 from app.backend.app.services.results_service import (
     analyze_results,
@@ -119,21 +122,15 @@ def _binary_comparison(
     analysis = analyze_results(request)
     control_rate = control["converted_users"] / control["exposed_users"]
     treatment_rate = treatment["converted_users"] / treatment["exposed_users"]
-    # Passing baseline == control_rate makes the simulation compare treatment draws against
-    # control draws (true P(B>A)) rather than against a fixed baseline.
-    simulation = simulate_uplift_distribution(
-        baseline_conversion=control_rate,
-        observed_conversion_a=control_rate,
-        sample_size_a=control["exposed_users"],
-        observed_conversion_b=treatment_rate,
-        sample_size_b=treatment["exposed_users"],
-        num_simulations=_BAYESIAN_SIMULATIONS,
-        seed=_BAYESIAN_SEED,
-    )
     base["status"] = "ok"
     base["analysis"] = analysis.model_dump()
-    base["probability_treatment_beats_control"] = round(
-        simulation["probability_uplift_positive"], _BAYESIAN_PROBABILITY_DECIMALS
+    base["probability_treatment_beats_control"] = (
+        beta_probability_treatment_beats_control(
+            control_users=control["exposed_users"],
+            control_conversions=control["converted_users"],
+            treatment_users=treatment["exposed_users"],
+            treatment_conversions=treatment["converted_users"],
+        )
     )
     # Anytime-valid view over the same observed difference. Unpooled variance matches the variance
     # behind the displayed frequentist confidence interval, so the two readouts stay consistent.
@@ -285,6 +282,146 @@ def _build_ratio_comparisons(
         for treatment_index in range(1, variants_count)
     ]
 
+# The design fields the planned sample size and the look boundaries depend on. Traffic,
+# audience share, holdout, seasonality and the Bayesian / CUPED companions change the duration
+# or the advice, not the plan a running experiment is read against, so editing them keeps it.
+_SIZING_INPUT_KEYS = (
+    "metric_type",
+    "baseline_value",
+    "std_dev",
+    "exposure_per_user",
+    "planned_test",
+    "equivalence_margin_pct",
+    "mde_pct",
+    "alpha",
+    "power",
+    "traffic_split",
+    "variants_count",
+    "randomization_unit",
+    "avg_cluster_size",
+    "icc",
+)
+
+
+def _normalized_plan_inputs(raw: dict[str, Any]) -> dict[str, Any]:
+    """Sizing inputs normalized so that two designs with the same plan compare equal.
+
+    Follows the dispatch of ``calculate_experiment_metrics``: unset fields are dropped, the
+    planned test is spelled out, the cluster parameters count only when the design is
+    cluster-randomized with both of them set, the standard deviation only for continuous and
+    ratio metrics, the exposure per user only for count metrics (one when unset), and an
+    equivalence plan is keyed by its margin instead of the MDE. The traffic split counts for
+    the z-test sizes only: the other tests size equal arms and only check that it gives every
+    variant a positive weight. A split that passes the check is left out for them; one that
+    fails it stays in the key, since that design cannot be sized and must not match a plan.
+
+    Applied to the current design and to the inputs a plan was stored with, so a plan stored
+    under an earlier, wider key (the whole calculation payload, or this key before a field
+    was found to size nothing) still matches an unchanged design.
+    """
+    inputs = {key: raw[key] for key in _SIZING_INPUT_KEYS if raw.get(key) is not None}
+    metric_type = inputs.get("metric_type")
+    planned_test = inputs.get("planned_test") or default_planned_test(metric_type)
+    if planned_test is not None:
+        inputs["planned_test"] = planned_test
+    cluster_design = (
+        inputs.get("randomization_unit") == "cluster"
+        and "avg_cluster_size" in inputs
+        and "icc" in inputs
+    )
+    if not cluster_design:
+        for key in ("randomization_unit", "avg_cluster_size", "icc"):
+            inputs.pop(key, None)
+    if metric_type not in ("continuous", "ratio"):
+        inputs.pop("std_dev", None)
+    if metric_type == "count":
+        inputs["exposure_per_user"] = inputs.get("exposure_per_user") or 1.0
+    else:
+        inputs.pop("exposure_per_user", None)
+    inputs.pop("mde_pct" if planned_test == "tost" else "equivalence_margin_pct", None)
+    if planned_test != "z_test" and _is_sizable_split(
+        inputs.get("traffic_split"), inputs.get("variants_count")
+    ):
+        inputs.pop("traffic_split", None)
+    return inputs
+
+
+def _is_sizable_split(traffic_split: object, variants_count: object) -> bool:
+    """Whether the sizing code accepts the split: one positive weight per variant."""
+    if not isinstance(traffic_split, list) or not traffic_split:
+        return False
+    if variants_count is not None and variants_count != len(traffic_split):
+        return False
+    return all(
+        isinstance(weight, (int, float)) and not isinstance(weight, bool) and weight > 0
+        for weight in traffic_split
+    )
+
+
+def _monitoring_plan_inputs(project_payload: dict[str, Any]) -> dict[str, Any]:
+    """The normalized design inputs a monitoring plan is computed from."""
+    return _normalized_plan_inputs(_calc_payload_from_design(project_payload))
+
+
+def compute_monitoring_plan(project_payload: dict[str, Any], n_looks: int) -> dict[str, Any] | None:
+    """The planned sample size and look boundaries of the design, from the current sizing code.
+
+    ``None`` when the design cannot be sized (some legacy or partially specified designs).
+    """
+    try:
+        calculation = calculate_experiment_metrics(_calc_payload_from_design(project_payload))
+    except (ValueError, KeyError, TypeError, ArithmeticError):
+        # TypeError: a required number is unset in a stored design (arithmetic on None).
+        # The plan is bound while exposures are ingested, so no stored design may fail here.
+        return None
+    if n_looks > 1:
+        planned_per_variant = int(
+            calculation.get("sequential_adjusted_sample_size")
+            or calculation.get("sample_size_per_variant")
+            or 0
+        )
+        boundaries = calculation.get("sequential_boundaries") or []
+    else:
+        planned_per_variant = int(
+            (calculation.get("results") or {}).get("sample_size_per_variant") or 0
+        )
+        boundaries = []
+    return {
+        "inputs": _monitoring_plan_inputs(project_payload),
+        "n_looks": n_looks,
+        "planned_sample_size_per_variant": planned_per_variant,
+        "boundaries": boundaries,
+    }
+
+
+def resolve_monitoring_plan(
+    project_payload: dict[str, Any],
+    n_looks: int,
+    stored_plan: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """The plan a read is evaluated against and whether it is new (has to be stored).
+
+    A stored plan stays in force while the design inputs it was computed from are unchanged:
+    the planned size and the look counts of a running experiment then do not move when the
+    sizing code changes (the exact inflation of 2026-11-20 moved a first look from 23753 to
+    23978 users, and a read at the old count found no boundary). An edited design is planned
+    again, as it always was.
+
+    Reads never store: the plan is bound by the write-authorized operations
+    (``services.monitoring_plan_service.bind_monitoring_plan``).
+    """
+    stored_inputs = (stored_plan or {}).get("inputs")
+    if (
+        stored_plan is not None
+        and stored_plan.get("n_looks") == n_looks
+        and isinstance(stored_inputs, dict)
+        and _normalized_plan_inputs(stored_inputs) == _monitoring_plan_inputs(project_payload)
+    ):
+        return stored_plan, False
+    plan = compute_monitoring_plan(project_payload, n_looks)
+    return plan, plan is not None
+
+
 def _build_sequential_block(
     *,
     project_payload: dict[str, Any],
@@ -292,7 +429,12 @@ def _build_sequential_block(
     variants_count: int,
     total_exposed: int,
     comparisons: list[dict[str, Any]],
+    monitoring_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    plan, plan_is_new = resolve_monitoring_plan(project_payload, n_looks, monitoring_plan)
+    # False: the read is evaluated against a plan computed just now (nothing stored yet, or the
+    # design was edited after the plan was bound), so a later sizing change could still move it.
+    plan_stored = plan is not None and not plan_is_new
     if n_looks <= 1:
         # A fixed-horizon design has no boundary to place, but the planned sample size still
         # matters: it tells the decision readout whether the current read *is* the planned single
@@ -301,29 +443,22 @@ def _build_sequential_block(
         # the decision falls back to treating the read as the planned one.
         planned_per_variant: int | None = None
         information_fraction: float | None = None
-        try:
-            calculation = calculate_experiment_metrics(_calc_payload_from_design(project_payload))
-            planned_per_variant = (
-                int((calculation.get("results") or {}).get("sample_size_per_variant") or 0) or None
-            )
-        except (ValueError, KeyError):
-            planned_per_variant = None
+        if plan is not None:
+            planned_per_variant = int(plan.get("planned_sample_size_per_variant") or 0) or None
         if planned_per_variant is not None:
-            information_fraction = round(
-                min(1.0, total_exposed / (planned_per_variant * variants_count)), 4
-            )
+            # The decision and per-look policy compare this fraction to the planned-read cutoff.
+            information_fraction = min(1.0, total_exposed / (planned_per_variant * variants_count))
         return {
             "status": "fixed_horizon",
             "n_looks": n_looks,
             "planned_sample_size_per_variant": planned_per_variant,
             "total_exposed": total_exposed,
             "information_fraction": information_fraction,
+            "plan_stored": plan_stored,
             "note": translate("live_stats.sequential.fixed_horizon"),
         }
 
-    try:
-        calculation = calculate_experiment_metrics(_calc_payload_from_design(project_payload))
-    except (ValueError, KeyError):
+    if plan is None:
         # Some legacy or partially specified designs still cannot produce a planned sample size.
         # Without that denominator the sequential boundary cannot be placed, so report insufficient
         # data rather than crash the whole live read; the frequentist comparison stays valid at the
@@ -333,14 +468,11 @@ def _build_sequential_block(
             "n_looks": n_looks,
             "planned_sample_size_per_variant": None,
             "total_exposed": total_exposed,
+            "plan_stored": False,
             "note": translate("live_stats.sequential.unsupported_metric"),
         }
-    planned_per_variant = int(
-        calculation.get("sequential_adjusted_sample_size")
-        or calculation.get("sample_size_per_variant")
-        or 0
-    )
-    boundaries = calculation.get("sequential_boundaries") or []
+    planned_per_variant = int(plan.get("planned_sample_size_per_variant") or 0)
+    boundaries = plan.get("boundaries") or []
     planned_total = planned_per_variant * variants_count
 
     if planned_total <= 0 or not boundaries or total_exposed == 0:
@@ -349,14 +481,25 @@ def _build_sequential_block(
             "n_looks": n_looks,
             "planned_sample_size_per_variant": planned_per_variant or None,
             "total_exposed": total_exposed,
+            "plan_stored": plan_stored,
             "note": translate("live_stats.sequential.insufficient_data"),
         }
 
     information_fraction = min(1.0, total_exposed / planned_total)
-    # The final-look boundary (info_fraction == 1) anchors the O'Brien-Fleming spending function;
-    # the critical value at the current information fraction is z_final / sqrt(fraction).
-    z_final = float(boundaries[-1]["z_boundary"])
-    current_boundary_z = z_final / math.sqrt(information_fraction) if information_fraction > 0 else None
+    # O'Brien-Fleming controls alpha only across the K looks fixed by the design. Dashboard reads
+    # between those looks use the always-valid block; treating every read as a new OBF look inflates
+    # type-I error. Ceil maps a fractional planned threshold to the first attainable user count.
+    planned_look: int | None = None
+    for look in range(1, n_looks + 1):
+        look_total = math.ceil(planned_total * look / n_looks)
+        if total_exposed == look_total:
+            planned_look = look
+            break
+    current_boundary_z = (
+        float(boundaries[planned_look - 1]["z_boundary"])
+        if planned_look is not None
+        else None
+    )
 
     if current_boundary_z is not None:
         for comparison in comparisons:
@@ -371,8 +514,9 @@ def _build_sequential_block(
         "n_looks": n_looks,
         "planned_sample_size_per_variant": planned_per_variant,
         "total_exposed": total_exposed,
-        "information_fraction": round(information_fraction, 4),
+        "information_fraction": information_fraction,
         "current_boundary_z": round(current_boundary_z, 4) if current_boundary_z is not None else None,
+        "plan_stored": plan_stored,
         "note": translate("live_stats.sequential.active"),
     }
 

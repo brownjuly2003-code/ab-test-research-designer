@@ -4,6 +4,7 @@ import type { AnalysisResponsePayload, ProjectHistory, SavedProject, WarningItem
 import type { SensitivityResponse } from "../../../lib/generated/api-contract";
 import { t } from "../../../i18n";
 import { formatCount } from "../../../lib/formatNumber";
+import { plannedDesignSize } from "../../../lib/plannedDesign";
 import Icon from "../../Icon";
 import MetricCard from "../../MetricCard";
 import styles from "../../ResultsPanel.module.css";
@@ -65,6 +66,10 @@ export default function SensitivityOverview({
   const warnings = displayedAnalysis.calculations.warnings ?? [];
   const warningSeverity = getHighestSeverity(warnings);
   const variantsCount = displayedAnalysis.report.experiment_design?.variants.length ?? 0;
+  // With interim looks the headline cards show the sequential maximum, the same numbers as the report.
+  const planned = plannedDesignSize(displayedAnalysis.calculations);
+  const sequentialMaximum = t("results.sequentialDesign.maximumLabel");
+  const fixedHorizonCompanion = t("results.sequentialDesign.fixedHorizonCompanion");
   const latestRun = projectHistory?.analysis_runs[0] ?? null;
   const latestExport = projectHistory?.export_events[0] ?? null;
   const currentMde = resolveCurrentMde(displayedAnalysis);
@@ -133,13 +138,13 @@ export default function SensitivityOverview({
         <MetricCard
           icon="activity"
           title={t("results.sensitivityOverview.cards.perVariant")}
-          value={displayedAnalysis.calculations.results.sample_size_per_variant != null ? formatCount(displayedAnalysis.calculations.results.sample_size_per_variant) : "-"}
-          subtitle={t("results.sensitivityOverview.cards.sampleSizePerVariant")}
+          value={planned.sampleSizePerVariant != null ? formatCount(planned.sampleSizePerVariant) : "-"}
+          subtitle={planned.sequential ? sequentialMaximum : t("results.sensitivityOverview.cards.sampleSizePerVariant")}
           meta={t("results.sensitivityOverview.cards.powerMeta", { power: String(displayedAnalysis.calculations.calculation_summary.power ?? "-") })}
           badge={displayedAnalysis.calculations.bonferroni_note ? <span className={styles["inline-note"]}>{t("results.sensitivityOverview.cards.bonferroni")}</span> : null}
         />
-        <MetricCard icon="check" title={t("results.sensitivityOverview.cards.totalSample")} value={displayedAnalysis.calculations.results.total_sample_size != null ? formatCount(displayedAnalysis.calculations.results.total_sample_size) : "-"} subtitle={t("results.sensitivityOverview.cards.totalSampleSubtitle")} meta={t("results.sensitivityOverview.cards.variantsMeta", { count: variantsCount })} />
-        <MetricCard icon="clock" title={t("results.sensitivityOverview.cards.duration")} value={t("livePreview.days", { count: Number(displayedAnalysis.calculations.results.estimated_duration_days ?? 0) })} subtitle={t("results.sensitivityOverview.cards.durationSubtitle")} meta={t("results.sensitivityOverview.cards.perDayMeta", { traffic: displayedAnalysis.calculations.results.effective_daily_traffic != null ? formatCount(displayedAnalysis.calculations.results.effective_daily_traffic) : "-" })} />
+        <MetricCard icon="check" title={t("results.sensitivityOverview.cards.totalSample")} value={planned.totalSampleSize != null ? formatCount(planned.totalSampleSize) : "-"} subtitle={planned.sequential ? sequentialMaximum : t("results.sensitivityOverview.cards.totalSampleSubtitle")} meta={t("results.sensitivityOverview.cards.variantsMeta", { count: variantsCount })} />
+        <MetricCard icon="clock" title={t("results.sensitivityOverview.cards.duration")} value={t("livePreview.days", { count: Number(planned.estimatedDurationDays ?? 0) })} subtitle={planned.sequential ? sequentialMaximum : t("results.sensitivityOverview.cards.durationSubtitle")} meta={t("results.sensitivityOverview.cards.perDayMeta", { traffic: displayedAnalysis.calculations.results.effective_daily_traffic != null ? formatCount(displayedAnalysis.calculations.results.effective_daily_traffic) : "-" })} />
         <MetricCard icon="warning" title={t("results.sensitivityOverview.cards.warnings")} value={String(warnings.length)} subtitle={t("results.sensitivityOverview.cards.warningsSubtitle")} meta={getWarningSeverityLabel(warnings, t)} tone={warningSeverity === "high" ? "warning" : "default"} />
         {displayedAnalysis.calculations.design_effect != null ? (
           <MetricCard
@@ -148,7 +153,7 @@ export default function SensitivityOverview({
             value={displayedAnalysis.calculations.design_effect.toFixed(2)}
             subtitle={t("results.sensitivityOverview.cards.designEffectSubtitle")}
             meta={t("results.sensitivityOverview.cards.clustersMeta", {
-              clusters: String(displayedAnalysis.calculations.clusters_per_variant ?? "-"),
+              clusters: String(planned.clustersPerVariant ?? "-"),
               size: String(displayedAnalysis.calculations.avg_cluster_size ?? "-")
             })}
           />
@@ -164,6 +169,7 @@ export default function SensitivityOverview({
             <div className={[styles["cuped-card"], styles["cuped-card-adjusted"]].join(" ")}><span className={styles["cuped-label"]}>{t("results.sensitivityOverview.bayesianEstimate.bayesian")}{displayedAnalysis.calculations.bayesian_credibility != null ? ` (${t("results.panel.credibilityInterval", { percent: Math.round(displayedAnalysis.calculations.bayesian_credibility * 100) })})` : ""}</span><span className={styles["cuped-value"]}>{displayedAnalysis.calculations.bayesian_sample_size_per_variant != null ? formatCount(displayedAnalysis.calculations.bayesian_sample_size_per_variant) : ""}</span><span className={styles["cuped-unit"]}>{t("results.sensitivityOverview.bayesianEstimate.usersPerVariant")}</span></div>
           </div>
           {displayedAnalysis.calculations.bayesian_note ? <p className="muted">{displayedAnalysis.calculations.bayesian_note}</p> : null}
+          {planned.sequential ? <p className="muted">{fixedHorizonCompanion}</p> : null}
         </div>
       ) : null}
       {displayedAnalysis.calculations.cuped_sample_size_per_variant !== null ? (
@@ -180,12 +186,14 @@ export default function SensitivityOverview({
             {displayedAnalysis.calculations.cuped_std !== null ? ` ${t("results.sensitivityOverview.cuped.adjustedStdDev", { value: displayedAnalysis.calculations.cuped_std })}` : ""}
             {displayedAnalysis.calculations.cuped_theta !== null && displayedAnalysis.calculations.cuped_theta !== undefined ? ` ${t("results.sensitivityOverview.cuped.theta", { value: displayedAnalysis.calculations.cuped_theta })}` : ""}
           </p>
+          {planned.sequential ? <p className="muted">{fixedHorizonCompanion}</p> : null}
         </div>
       ) : null}
       <div className="two-col" style={{ marginTop: "var(--space-4)" }}>
         <div className="card" style={{ minWidth: 0 }}>
           <h3>{t("results.sensitivityOverview.sensitivityTable.title")}</h3>
           <p className="muted">{t("results.sensitivityOverview.sensitivityTable.description")}</p>
+          {planned.sequential ? <p className="muted">{fixedHorizonCompanion}</p> : null}
           {sensitivityLoading ? <p className="muted">{t("results.sensitivityOverview.sensitivityTable.loading")}</p> : sensitivityData?.cells.length ? (
             <SensitivityTable cells={sensitivityData.cells} currentMde={currentMde} currentPower={currentPower} metricType={resolveMetricType(displayedAnalysis.calculations.calculation_summary.metric_type)} />
           ) : <div className="callout"><Icon name="info" className="icon icon-inline" /><span>{sensitivityUnavailableMessage}</span></div>}
@@ -193,7 +201,7 @@ export default function SensitivityOverview({
         <div className="card">
           <h3>{t("results.sensitivityOverview.sampleSizeBreakdown.title")}</h3>
           <p className="muted">{t("results.sensitivityOverview.sampleSizeBreakdown.description")}</p>
-          <SampleSizeBar sampleSizePerVariant={displayedAnalysis.calculations.results.sample_size_per_variant} variants={variantsCount} variantNames={displayedAnalysis.report.experiment_design?.variants.map((variant) => variant.name)} trafficSplit={displayedAnalysis.report.experiment_design?.traffic_split} />
+          <SampleSizeBar sampleSizePerVariant={planned.sampleSizePerVariant} variants={variantsCount} variantNames={displayedAnalysis.report.experiment_design?.variants.map((variant) => variant.name)} trafficSplit={displayedAnalysis.report.experiment_design?.traffic_split} />
         </div>
       </div>
       <div className="two-col" style={{ marginTop: "var(--space-4)" }}>

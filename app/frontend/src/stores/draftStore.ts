@@ -42,6 +42,8 @@ type DraftStoreState = {
 
 type InternalDraftState = {
   baselineDraft: string;
+  // Identifies the loaded draft across field edits and changes when a different draft is opened.
+  draftGeneration: number;
   restoreWarningLevel: StorageWarningLevel;
   restoreWarningMessage: string | null;
 };
@@ -191,7 +193,7 @@ function persistSerializedDraft(serializedDraft: string) {
   }
 }
 
-function setDraftState(nextDraft: FullPayload, options: ReplaceDraftOptions = {}) {
+function setDraftState(nextDraft: FullPayload, options: ReplaceDraftOptions & { replacesDraft?: boolean } = {}) {
   const currentSerializedDraft = serializeDraft(useDraftStore.getState().draft);
   const nextSerializedDraft = serializeDraft(nextDraft);
 
@@ -199,6 +201,7 @@ function setDraftState(nextDraft: FullPayload, options: ReplaceDraftOptions = {}
     const nextBaselineDraft = options.markDirty ? state.baselineDraft : nextSerializedDraft;
     return {
       draft: nextDraft,
+      draftGeneration: options.replacesDraft ? state.draftGeneration + 1 : state.draftGeneration,
       baselineDraft: nextBaselineDraft,
       isDirty: nextSerializedDraft !== nextBaselineDraft
     };
@@ -214,6 +217,7 @@ function setDraftState(nextDraft: FullPayload, options: ReplaceDraftOptions = {}
 export const useDraftStore = create<DraftStoreState & InternalDraftState>((set, get) => ({
   draft: initialBootstrap.form,
   baselineDraft: serializeDraft(initialBootstrap.form),
+  draftGeneration: 0,
   isDirty: false,
   restoredFromBootstrap: initialBootstrap.restored,
   restoreWarningLevel: initialBootstrap.warningLevel,
@@ -226,6 +230,7 @@ export const useDraftStore = create<DraftStoreState & InternalDraftState>((set, 
 
     set({
       draft: bootstrap.form,
+      draftGeneration: get().draftGeneration + 1,
       baselineDraft: serializedDraft,
       isDirty: false,
       restoredFromBootstrap: bootstrap.restored,
@@ -254,10 +259,10 @@ export const useDraftStore = create<DraftStoreState & InternalDraftState>((set, 
     );
   },
   replaceDraft: (nextDraft, options = {}) => {
-    setDraftState(nextDraft, options);
+    setDraftState(nextDraft, { ...options, replacesDraft: true });
   },
   resetDraft: () => {
-    setDraftState(cloneInitialState());
+    setDraftState(cloneInitialState(), { replacesDraft: true });
   },
   parseImportedDraftText: (raw) => parseImportedDraft(raw),
   clearDraftStorageWarning: () => {

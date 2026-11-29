@@ -39,7 +39,7 @@ from math import isfinite, sqrt
 from statistics import fmean
 from typing import Any
 
-from app.backend.app.stats.student_t import t_cdf, t_ppf
+from app.backend.app.stats.student_t import t_cdf, t_ppf, t_sf
 
 # Conventional default trimming fraction for Yuen's test (20% from each tail — Wilcox's default).
 DEFAULT_TRIM = 0.2
@@ -49,8 +49,13 @@ def _bounded_probability(value: float) -> float:
     return min(1.0, max(0.0, value))
 
 
-def _winsorized_ssd_and_trimmed_mean(sorted_values: list[float], g: int) -> tuple[float, float]:
-    """Return ``(SSD_win, trimmed_mean)`` for one already-sorted arm.
+def trimmed_sample(values: list[float], tail_count: int) -> list[float]:
+    """Return the observations left after trimming tail_count values from each tail."""
+    return sorted(values)[tail_count : len(values) - tail_count]
+
+
+def _winsorized_ssd_and_trimmed_mean(values: list[float], g: int) -> tuple[float, float]:
+    """Return ``(SSD_win, trimmed_mean)`` for one arm.
 
     The g lowest values are pulled up to ``sorted_values[g]`` and the g highest down to
     ``sorted_values[n−g−1]`` (Winsorization); ``SSD_win`` is the sum of squared deviations of that
@@ -58,12 +63,12 @@ def _winsorized_ssd_and_trimmed_mean(sorted_values: list[float], g: int) -> tupl
     With ``g = 0`` this collapses to the ordinary sum of squares and arithmetic mean, so the γ = 0
     path reduces to Welch's t-test.
     """
-    n = len(sorted_values)
-    low = sorted_values[g]
-    high = sorted_values[n - g - 1]
-    middle = sorted_values[g : n - g]
+    middle = trimmed_sample(values, g)
+    if middle[0] == middle[-1]:
+        # A rounded floating-point mean can otherwise give a constant sample a positive SSD.
+        return 0.0, middle[0]
     trimmed_mean = fmean(middle)
-    winsorized = [low] * g + middle + [high] * g
+    winsorized = [middle[0]] * g + middle + [middle[-1]] * g
     winsorized_mean = fmean(winsorized)
     ssd = sum((value - winsorized_mean) ** 2 for value in winsorized)
     return ssd, trimmed_mean
@@ -107,8 +112,8 @@ def trimmed_means_t_test(
         # Too few untrimmed observations to estimate the variance of a trimmed mean.
         return None
 
-    ssd_control, mean_control = _winsorized_ssd_and_trimmed_mean(sorted(control), g_control)
-    ssd_treatment, mean_treatment = _winsorized_ssd_and_trimmed_mean(sorted(treatment), g_treatment)
+    ssd_control, mean_control = _winsorized_ssd_and_trimmed_mean(control, g_control)
+    ssd_treatment, mean_treatment = _winsorized_ssd_and_trimmed_mean(treatment, g_treatment)
 
     # Squared standard error of each trimmed mean (Yuen 1974): SSD_win / (h·(h−1)).
     d_control = ssd_control / (h_control * (h_control - 1))
@@ -128,7 +133,7 @@ def trimmed_means_t_test(
         (d_control**2) / (h_control - 1) + (d_treatment**2) / (h_treatment - 1)
     )
 
-    p_value = _bounded_probability(2.0 * (1.0 - t_cdf(abs(test_statistic), degrees_of_freedom)))
+    p_value = _bounded_probability(2.0 * t_sf(abs(test_statistic), degrees_of_freedom))
 
     t_critical = t_ppf(1.0 - alpha / 2.0, degrees_of_freedom)
     margin = t_critical * standard_error
@@ -139,7 +144,7 @@ def trimmed_means_t_test(
     # non-centrality equal to the observed |t|, approximating the non-central t by a shifted central t
     # — the same shape the other distribution-free analyzers report.
     standardized = abs(test_statistic)
-    power_achieved = (1.0 - t_cdf(t_critical - standardized, degrees_of_freedom)) + t_cdf(
+    power_achieved = t_sf(t_critical - standardized, degrees_of_freedom) + t_cdf(
         -t_critical - standardized, degrees_of_freedom
     )
 

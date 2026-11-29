@@ -1,3 +1,4 @@
+import tracemalloc
 import uuid
 from copy import deepcopy
 from pathlib import Path
@@ -7,6 +8,7 @@ import pytest
 
 from app.backend.app.repository import ProjectRepository
 from app.backend.app.services.calculations_service import calculate_experiment_metrics
+from app.backend.app.stats.cox_ph import cox_ph_treatment_effect
 
 PAYLOADS = {
     "binary": {
@@ -64,6 +66,25 @@ def test_calculation_p95_latency_stays_below_100ms(payload_name: str) -> None:
     p95_ms = benchmark_payload(PAYLOADS[payload_name])
 
     assert p95_ms < 100, f"{payload_name} calculation p95 was {p95_ms:.3f}ms"
+
+
+def test_cox_memory_with_many_distinct_event_times() -> None:
+    # Identical arms have HR=1. Keeping individual risk sets used over 17 MiB here.
+    durations = [float(t) for t in reversed(range(800))]
+    events = [i % 11 != 0 for i in range(len(durations))]
+    already_tracing = tracemalloc.is_tracing()
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        baseline, _ = tracemalloc.get_traced_memory()
+        result = cox_ph_treatment_effect(durations, events, durations, events)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not already_tracing:
+            tracemalloc.stop()
+
+    assert result is not None and result["hazard_ratio"] == pytest.approx(1.0)
+    assert peak - baseline < 2 * 1024**2
 
 
 def _scale_repo(tmp_path: Path) -> tuple[ProjectRepository, str]:

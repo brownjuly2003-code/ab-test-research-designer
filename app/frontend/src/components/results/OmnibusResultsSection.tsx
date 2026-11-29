@@ -1,13 +1,13 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { apiUrl } from "../../lib/experiment";
-import type { OmnibusResultsResponse } from "../../lib/generated/api-contract";
-import { formatPValue, formatStat } from "../../lib/formatNumber";
+import type { OmnibusResultsRequest, OmnibusResultsResponse } from "../../lib/generated/api-contract";
+import { formatPValueAtAlpha, formatStat } from "../../lib/formatNumber";
 import Icon from "../Icon";
-import { buildApiRequestHeaders } from "./resultsShared";
+import { isOmnibusAnalysis } from "./experimentResultValidation";
+import { useResultsRequest } from "./useResultsRequest";
 
-type OmnibusTestType = "welch_anova" | "kruskal_wallis";
+type OmnibusTestType = OmnibusResultsRequest["test_type"];
 
 const TEST_TYPES: OmnibusTestType[] = ["welch_anova", "kruskal_wallis"];
 
@@ -50,45 +50,22 @@ export default function OmnibusResultsSection() {
   const [testType, setTestType] = useState<OmnibusTestType>("welch_anova");
   const [groupsText, setGroupsText] = useState("");
   const [alpha, setAlpha] = useState("0.05");
-  const [analysis, setAnalysis] = useState<OmnibusResultsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const { analysis, loading, error, resetAnalysis, submitAnalysis } = useResultsRequest<OmnibusResultsResponse, OmnibusResultsRequest>(
+    "/api/v1/results/omnibus", t("results.omnibusResults.validation.analysisUnavailable"), { isAnalysis: isOmnibusAnalysis }
+  );
 
-  async function runAnalysis() {
+  function runAnalysis() {
     const groups = parseGroups(groupsText);
     if (!groups) {
-      setError(t("results.omnibusResults.validation.parseError"));
-      setAnalysis(null);
+      resetAnalysis(t("results.omnibusResults.validation.parseError"));
       return;
     }
     const alphaValue = Number(alpha);
-    setLoading(true);
-    setError("");
-    try {
-      const response = await fetch(apiUrl("/api/v1/results/omnibus"), {
-        method: "POST",
-        headers: buildApiRequestHeaders(),
-        body: JSON.stringify({
-          test_type: testType,
-          groups,
-          alpha: Number.isFinite(alphaValue) ? alphaValue : 0.05
-        })
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(
-          typeof body.detail === "string"
-            ? body.detail
-            : t("results.omnibusResults.validation.analysisUnavailable")
-        );
-      }
-      setAnalysis(body as OmnibusResultsResponse);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : t("results.omnibusResults.validation.analysisUnavailable"));
-      setAnalysis(null);
-    } finally {
-      setLoading(false);
-    }
+    return submitAnalysis({
+      test_type: testType,
+      groups,
+      alpha: Number.isFinite(alphaValue) ? alphaValue : 0.05
+    });
   }
 
   const isWelch = analysis?.test_type === "welch_anova";
@@ -102,17 +79,13 @@ export default function OmnibusResultsSection() {
     <div className="card">
       <h3>{t("results.omnibusResults.title")}</h3>
       <p className="muted">{t("results.omnibusResults.description")}</p>
-      <div style={{ display: "grid", gap: "var(--space-3)", marginTop: "var(--space-4)" }}>
+      <div onChange={() => resetAnalysis()} style={{ display: "grid", gap: "var(--space-3)", marginTop: "var(--space-4)" }}>
         <div className="field" style={{ maxWidth: "320px" }}>
           <label htmlFor="omnibus-test-type">{t("results.omnibusResults.testTypeLabel")}</label>
           <select
             id="omnibus-test-type"
             value={testType}
-            onChange={(event) => {
-              setTestType(event.target.value as OmnibusTestType);
-              setAnalysis(null);
-              setError("");
-            }}
+            onChange={(event) => setTestType(event.target.value as OmnibusTestType)}
           >
             {TEST_TYPES.map((value) => (
               <option key={value} value={value}>
@@ -146,7 +119,7 @@ export default function OmnibusResultsSection() {
           <div style={{ display: "grid", gap: "var(--space-3)", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))" }}>
             <div className="card"><strong>{t(`results.omnibusResults.statistic.${analysis.test_type}`)}</strong><div style={{ marginTop: "8px" }}>{formatStat(analysis.test_statistic)}</div></div>
             <div className="card"><strong>{t("results.omnibusResults.results.degreesOfFreedom")}</strong><div style={{ marginTop: "8px" }}>{degreesOfFreedom}</div></div>
-            <div className="card"><strong>{t("results.omnibusResults.results.pValue")}</strong><div style={{ marginTop: "8px" }}>{formatPValue(analysis.p_value)}</div></div>
+            <div className="card"><strong>{t("results.omnibusResults.results.pValue")}</strong><div style={{ marginTop: "8px" }}>{formatPValueAtAlpha(analysis.p_value, Number(alpha), analysis.is_significant)}</div></div>
             <div className="card"><strong>{analysis.effect_size_label}</strong><div style={{ marginTop: "8px" }}>{formatStat(analysis.effect_size)}</div></div>
             <div className="card"><strong>{t("results.omnibusResults.results.groups")}</strong><div style={{ marginTop: "8px" }}>{analysis.num_groups}</div></div>
             <div className="card"><strong>{t("results.omnibusResults.results.sampleSize")}</strong><div style={{ marginTop: "8px" }}>{analysis.n_total}</div></div>

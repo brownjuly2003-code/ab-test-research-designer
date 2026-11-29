@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 
+import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import AssignmentSection from "../AssignmentSection";
 import { changeValue, click, findButton, flushEffects, renderIntoDocument } from "../../../test/dom";
-import { resetResultsStores, seedResultsStores } from "./resultsTestUtils";
+import { pendingResponse, resetResultsStores, seedResultsStores } from "./resultsTestUtils";
 import { useAnalysisStore } from "../../../stores/analysisStore";
 import { useProjectStore } from "../../../stores/projectStore";
 
@@ -69,6 +70,59 @@ describe("AssignmentSection", () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const requestedUrl = String(fetchMock.mock.calls[0]?.[0]);
       expect(requestedUrl).toContain("/api/v1/experiments/p-1/assign");
+      expect(view.container.textContent).toContain("Assigned to Treatment");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    ["empty body", () => new Response(null)],
+    ["empty object", () => Response.json({})],
+    ["another experiment", () => Response.json({ ...assignResponse, experiment_id: "p-2" })],
+    ["another user", () => Response.json({ ...assignResponse, user_id: "other" })],
+    ["negative assigned variation", () => Response.json({ ...assignResponse, variation_index: -1 })],
+    ["malformed exclusion", () => Response.json({ ...assignResponse, namespace_excluded: "false" })]
+  ] as const)("shows an error for %s and accepts a valid retry", async (_, invalidResponse) => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(invalidResponse())
+      .mockResolvedValueOnce(Response.json(assignResponse)));
+    const view = await renderIntoDocument(<AssignmentSection />);
+    try {
+      await changeValue(view.container.querySelector("input")!, "user-99");
+      await click(findButton(view.container, "Assign"));
+      expect(view.container.querySelector(".error")?.textContent).toBe("Assignment unavailable.");
+      expect(view.container.querySelector(".callout")).toBeNull();
+      await click(findButton(view.container, "Assign"));
+      expect(view.container.textContent).toContain("Assigned to Treatment");
+      expect(view.container.querySelector(".error")).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["switch experiment", "edit user", "edit attributes"])("ignores an obsolete assignment after %s", async change => {
+    const earlier = pendingResponse();
+    const current = pendingResponse();
+    const fetchMock = vi.fn<typeof fetch>().mockReturnValueOnce(earlier.promise).mockReturnValueOnce(current.promise);
+    vi.stubGlobal("fetch", fetchMock);
+    const view = await renderIntoDocument(<AssignmentSection />);
+    try {
+      const input = () => view.container.querySelector("input")!;
+      await changeValue(input(), "user-99");
+      await click(findButton(view.container, "Assign"));
+      if (change === "switch experiment") await act(() => useAnalysisStore.setState({ resultsProjectId: "p-2" }));
+      if (change === "edit user") await changeValue(input(), "next-user");
+      if (change === "edit attributes") await changeValue(view.container.querySelector("textarea")!, '{"plan":"pro"}');
+      await click(findButton(view.container, "Assign"));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      await act(() => earlier.resolve(Response.json(assignResponse)));
+      expect(view.container.querySelector(".callout")).toBeNull();
+      expect(findButton(view.container, "Assigning...").disabled).toBe(true);
+      await act(() => current.resolve(Response.json({
+        ...assignResponse, user_id: input().value, experiment_id: change === "switch experiment" ? "p-2" : "p-1"
+      })));
       expect(view.container.textContent).toContain("Assigned to Treatment");
     } finally {
       await view.unmount();

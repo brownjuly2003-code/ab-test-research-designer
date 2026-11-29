@@ -191,21 +191,53 @@ class ResultsRequest(BaseModel):
         return self
 
 
-class ResultsResponse(BaseModel):
+ResultsLineageReference = Literal["protocol", "metric", "query", "source", "runner"]
+_REQUIRED_RESULTS_LINEAGE_REFERENCES: tuple[ResultsLineageReference, ...] = (
+    "protocol",
+    "metric",
+    "query",
+    "source",
+    "runner",
+)
+
+
+class ResultsLineageDisclosure(BaseModel):
+    """Fail-closed provenance status for the legacy observed-results calculator.
+
+    This legacy analyzer response family does not bind its readout to frozen Trialmark artifacts.
+    Keeping the exact missing-reference set in the response prevents a statistical readout from
+    being mistaken for verifiable evidence.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: Literal["partial"] = "partial"
+    origin: Literal["legacy_results"] = "legacy_results"
+    is_verifiable_evidence: Literal[False] = False
+    available_references: tuple[ResultsLineageReference, ...] = ()
+    missing_references: tuple[ResultsLineageReference, ...] = (
+        _REQUIRED_RESULTS_LINEAGE_REFERENCES
+    )
+
+    @model_validator(mode="after")
+    def validate_fail_closed_disclosure(self) -> "ResultsLineageDisclosure":
+        if self.available_references:
+            raise ValueError("legacy results cannot claim available lineage references")
+        if self.missing_references != _REQUIRED_RESULTS_LINEAGE_REFERENCES:
+            raise ValueError("legacy results must report every required lineage reference as missing")
+        return self
+
+
+class _ResultsSummary(BaseModel):
     metric_type: str
     observed_effect: float
-    observed_effect_relative: float
+    observed_effect_relative: float | None
     control_rate: float | None = None
     treatment_rate: float | None = None
-    ci_lower: float
-    ci_upper: float
     ci_level: float
-    p_value: float
-    test_statistic: float
-    is_significant: bool
-    power_achieved: float
     verdict: str
     interpretation: str
+    lineage: ResultsLineageDisclosure = Field(default_factory=ResultsLineageDisclosure)
     # Populated by the rank-sum analyzer: a distribution-level effect size (rank-biserial
     # correlation) and its i18n label. ``None`` for the mean-based binary / continuous / ratio paths.
     effect_size: float | None = None
@@ -215,6 +247,30 @@ class ResultsResponse(BaseModel):
     # both are ``None`` for every other analyzer and when no estimable interval exists.
     effect_size_ci_lower: float | None = None
     effect_size_ci_upper: float | None = None
+
+
+class ResultsResponse(_ResultsSummary):
+    ci_lower: float
+    ci_upper: float
+    p_value: float
+    test_statistic: float
+    is_significant: bool
+    power_achieved: float
+
+
+class DescriptiveTrimmedResult(_ResultsSummary):
+    """The sample trimmed means exist, but their Yuen–Welch inference is undefined."""
+
+    metric_type: Literal["trimmed_t"]
+    ci_lower: None
+    ci_upper: None
+    p_value: None
+    test_statistic: None
+    is_significant: None
+    power_achieved: None
+
+
+ObservedResultsResponse = ResultsResponse | DescriptiveTrimmedResult
 
 
 class CategoricalResultsRequest(BaseModel):
@@ -491,10 +547,11 @@ class SurvivalCurvePoint(BaseModel):
 class SurvivalArmSummary(BaseModel):
     """Per-arm readout of a k-sample survival comparison, in request arm order.
 
-    ``observed`` / ``expected`` are the observed and risk-set-expected event counts (an arm with
-    fewer events than expected is surviving longer); ``expected`` is always the unweighted risk-set
-    expectation even for the Fleming–Harrington branch (the weights enter the statistic, not the
-    descriptive counts).
+    ``observed`` counts events in this arm. At each event time, the log-rank calculation
+    multiplies the total number of events by this arm's share of participants still at risk.
+    ``expected`` sums those contributions. The Fleming–Harrington test uses these same
+    unweighted descriptive counts and applies its weights when computing the test statistic.
+    Use the Kaplan–Meier curves to compare survival probabilities over time.
     """
 
     n: int
@@ -516,6 +573,11 @@ class SurvivalResultsResponse(BaseModel):
     """
 
     chi_square: float
+    chi_square_unrounded: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False,
+        description="Full-precision test statistic for reproducing p_value with degrees_of_freedom. "
+        "Older responses provide only the display value in chi_square.",
+    )
     degrees_of_freedom: int
     p_value: float
     is_significant: bool

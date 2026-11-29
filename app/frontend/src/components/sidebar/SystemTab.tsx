@@ -507,7 +507,7 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
             ))}
           </select>
         </div>
-        {auditLog.error ? (
+        {auditLog.error !== null ? (
           <div className="status">{t("sidebarPanel.auditLog.unavailable")} {auditLog.error}</div>
         ) : auditLog.loading && auditLog.entries.length === 0 ? (
           <p className="muted">{t("sidebarPanel.auditLog.loading")}</p>

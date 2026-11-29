@@ -22,88 +22,63 @@ export default function InlineConfirmButton({
   ariaLabel,
   disabled = false
 }: InlineConfirmButtonProps) {
-  const [confirming, setConfirming] = useState(false);
+  const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const [count, setCount] = useState(countdownSeconds);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  function cancel() {
-    setConfirming(false);
-    setCount(countdownSeconds);
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-  }
-
-  function confirm() {
-    cancel();
-    onConfirm();
-  }
-
-  function startConfirm() {
-    cancel();
-    setConfirming(true);
-    setCount(countdownSeconds);
-    timerRef.current = setInterval(() => {
-      setCount((current) => {
-        if (current <= 1) {
-          cancel();
-          return countdownSeconds;
-        }
-
-        return current - 1;
-      });
-    }, 1000);
-  }
-
-  useEffect(() => () => {
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-  }, []);
+  const confirming = expiresAt !== null && !disabled;
+  const buttonText = confirming ? `${confirmLabel} (${count})` : label;
 
   useEffect(() => {
+    if (expiresAt === null) return;
     if (disabled) {
-      cancel();
-    }
-  }, [disabled, countdownSeconds]);
-
-  useEffect(() => {
-    if (!confirming) {
+      setExpiresAt(null);
       return;
     }
 
-    function handlePointerDown(event: MouseEvent) {
-      if (!(event.target instanceof Node) || buttonRef.current?.contains(event.target)) {
-        return;
-      }
-
-      cancel();
+    const timer = window.setInterval(() => {
+      const remaining = Math.ceil((expiresAt - Date.now()) / 1000);
+      if (remaining <= 0) setExpiresAt(null);
+      else setCount(remaining);
+    }, 1000);
+    function handlePointerDown(event: PointerEvent) {
+      if (event.target instanceof Node && !buttonRef.current?.contains(event.target)) setExpiresAt(null);
     }
-
-    document.addEventListener("mousedown", handlePointerDown);
-    return () => document.removeEventListener("mousedown", handlePointerDown);
-  }, [confirming, countdownSeconds]);
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+    };
+  }, [expiresAt, disabled]);
 
   return (
     <button
       ref={buttonRef}
       type="button"
       className={[styles.button, confirming ? styles[variant] : styles.secondary].join(" ")}
-      aria-label={ariaLabel}
+      aria-label={confirming ? `${buttonText} — ${ariaLabel ?? label}` : ariaLabel}
       disabled={disabled}
+      onBlur={() => setExpiresAt(null)}
+      onKeyDown={event => {
+        if (event.key === "Enter" && event.repeat) event.preventDefault();
+        if (event.key === "Escape" && confirming) {
+          event.stopPropagation();
+          event.preventDefault();
+          setExpiresAt(null);
+        }
+      }}
       onClick={() => {
-        if (confirming) {
-          confirm();
+        const now = Date.now();
+        if (expiresAt !== null && now < expiresAt) {
+          setExpiresAt(null);
+          onConfirm();
           return;
         }
-
-        startConfirm();
+        const seconds = Number.isFinite(countdownSeconds) ? Math.max(1, Math.ceil(countdownSeconds)) : 3;
+        setCount(seconds);
+        setExpiresAt(now + seconds * 1000);
       }}
     >
-      {confirming ? `${confirmLabel} (${String(count)})` : label}
+      {buttonText}
     </button>
   );
 }

@@ -198,3 +198,14 @@ class ReadinessResponse(BaseModel):
     status: str
     generated_at: str
     checks: list[ReadinessCheck]
+    # Whether anything at all gates a mutating request, reported next to the
+    # storage and frontend checks because an operator reading a readiness probe
+    # is asking "is this safe to send traffic to", and "ready" plus
+    # ``auth_mode: "open"`` is a different answer from "ready" alone. Production
+    # cannot reach "open": configuration refuses to boot without auth material
+    # and `http_runtime.auth_enabled` stays true there whatever the key table
+    # holds, unless AB_ALLOW_INSECURE_PRODUCTION says otherwise; with no usable
+    # credential left, production reports "closed" instead (I-02,
+    # docs/specs/production-auth.md). It is not a failing check, because an open
+    # local instance is the normal way to develop against this service.
+    auth_mode: str

@@ -45,16 +45,43 @@ export function formatStat(value: number, sig = 3): string {
   return String(Number(value.toPrecision(sig)));
 }
 
+/** Keep the first Kaplan–Meier step at or below 50% identifiable in a displayed curve. */
+export function formatSurvivalEstimate(value: number, decimals: number): string {
+  let rounded = value.toFixed(decimals);
+  while (value !== 0.5 && Number(rounded) === 0.5) {
+    decimals += 1;
+    rounded = value.toFixed(decimals);
+  }
+  return rounded;
+}
+
 // p-value formatter. Shows "< 0.001" for very small values — a plain toFixed(6) collapsed a genuine
 // 1e-9 to a misleading "0.000000" that reads as exactly zero — and otherwise up to four decimals with
 // trailing zeros trimmed (0.032000 -> "0.032", 0.0012 -> "0.0012"). Non-finite input falls back to a
 // plain string.
-export function formatPValue(value: number): string {
-  if (!Number.isFinite(value)) {
+export function formatPValue(value: number | null | undefined, notation: "value" | "comparison" = "value"): string {
+  if (value != null && !Number.isFinite(value)) {
     return String(value);
+  }
+  if (value == null || value < 0 || value > 1) {
+    return "—";
   }
   if (value < 0.001) {
     return "< 0.001";
   }
-  return String(Number(value.toFixed(4)));
+  const rounded = String(Number(value.toFixed(4)));
+  return notation === "comparison" ? `= ${rounded}` : rounded;
+}
+
+export function formatPValueAtAlpha(p: number, alpha: number, significant: boolean): string {
+  // Older servers rounded p after deciding. At the boundary only the verdict's bound is reliable.
+  if (p === alpha || significant !== (p < alpha)) {
+    return significant ? `< ${alpha}` : `≥ ${alpha}`;
+  }
+  const compact = formatPValue(p);
+  const rounded = Number(compact);
+  if (Number.isFinite(rounded) && Math.sign(rounded - alpha) !== Math.sign(p - alpha)) {
+    return String(p);
+  }
+  return compact;
 }

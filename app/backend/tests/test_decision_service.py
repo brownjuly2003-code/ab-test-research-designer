@@ -9,6 +9,8 @@ hand-built live-stats dict where engineering a crossing through the real planner
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from app.backend.app.services.decision_service import synthesize_decision
@@ -115,6 +117,7 @@ def test_clear_positive_result_ships_with_high_confidence() -> None:
     codes = _codes(decision["reasons"])
     assert "significant_win" in codes
     assert "practical_threshold_met" in codes
+    assert "practical_threshold_unavailable" not in codes
     assert "bayesian_win" in codes
     assert decision["blockers"] == []
     assert decision["policy"]["version"] == "practical_v1"
@@ -122,6 +125,15 @@ def test_clear_positive_result_ships_with_high_confidence() -> None:
     win = next(r for r in decision["reasons"] if r["code"] == "significant_win")
     assert win["params"]["arm"] == 1
     assert win["params"]["effect_relative"] is not None
+
+
+@pytest.mark.parametrize("conversions,verdict", [(200, "ship"), (50, "no_ship")])
+def test_zero_control_win_reports_absolute_effect(conversions: int, verdict: str) -> None:
+    decision = _decide(_binary_design(mde_pct=20), _arm(0, 5000, 0), _arm(1, 5000, conversions))
+    assert decision["verdict"] == verdict
+    params = next(r["params"] for r in decision["reasons"] if r["code"] == "significant_win")
+    assert params["effect_relative"] is None
+    assert params["effect_absolute"] == pytest.approx(100 * conversions / 5000)
 
 
 def test_ship_reports_a_losing_arm_alongside_the_winner() -> None:
@@ -165,6 +177,24 @@ def test_inconclusive_ci_keeps_running_under_fixed_horizon() -> None:
     assert "inconclusive_ci" in _codes(decision["reasons"])
 
 
+@pytest.mark.parametrize("control,treatment,split", [
+    ((400, 73), (100, 27), [80, 20]),
+    ((100, 27), (400, 73), [20, 80]),
+])
+def test_nonsignificant_primary_test_with_interval_excluding_zero(control, treatment, split) -> None:
+    design = _binary_design(traffic_split=split)
+    live = build_live_stats("e", design, _aggregates(_arm(0, *control), _arm(1, *treatment)))
+    analysis = live["comparisons"][0]["analysis"]
+    assert analysis["p_value"] == pytest.approx(0.050399)
+    assert not analysis["is_significant"]
+    assert analysis["ci_lower"] > 0 or analysis["ci_upper"] < 0
+
+    decision = synthesize_decision(live, project_payload=design)
+    assert decision["verdict"] == "keep_running"
+    assert {"code": "primary_not_significant", "params": {"arm": 1, "p_value": analysis["p_value"]}} in decision["reasons"]
+    assert "inconclusive_ci" not in _codes(decision["reasons"])
+
+
 def test_sequential_significant_but_boundary_not_crossed_keeps_running() -> None:
     # n_looks=3: the fixed-horizon test is significant, but the O'Brien-Fleming boundary is not
     # crossed at this early information fraction -> do not act on the unconfirmed crossing.
@@ -174,6 +204,35 @@ def test_sequential_significant_but_boundary_not_crossed_keeps_running() -> None
 
 
 # --- fixed-horizon peeking guard (audit 2026-07-02 finding A) ---------------------------
+
+
+@pytest.mark.parametrize("looks,total,verdict,reason", [
+    (1, 37_999, "keep_running", "fixed_horizon_before_planned_read"),
+    (1, 38_000, "no_ship", "significant_loss"),
+    (5, 39_999, "keep_running", "info_fraction_incomplete"),
+    (5, 40_000, "no_ship", "info_fraction_complete_no_effect"),
+])
+def test_decision_at_last_user_before_sample_threshold(looks, total, verdict, reason) -> None:
+    # Both designs size to 20,000/arm. The fixed-horizon loss is significant only
+    # on the ordinary test. The five-look design has equal conversions in both arms.
+    fixed = looks == 1
+    design = _binary_design(n_looks=looks, mde_pct=8.56209 if fixed else 8.72551)
+    control_n = total // 2
+    live = build_live_stats("e", design, _aggregates(
+        _arm(0, control_n, 1900 if fixed else 2000),
+        _arm(1, total - control_n, 1777 if fixed else 2000),
+    ))
+    assert live["sequential"]["planned_sample_size_per_variant"] == 20_000
+    decision = synthesize_decision(live, project_payload=design)
+    assert decision["verdict"] == verdict
+    assert reason in _codes(decision["reasons"])
+    assert live["sequential"]["information_fraction"] == total / 40_000
+    if fixed:
+        comparison = live["comparisons"][0]
+        assert comparison["analysis"]["is_significant"] is True
+        assert comparison["always_valid"]["is_significant"] is False
+        issues = comparison["per_look_applicability"]["domain_issues"]
+        assert ("early_fixed_horizon" in issues) == (total < 38_000)
 
 
 def test_fixed_horizon_early_read_does_not_ship_on_z_alone() -> None:
@@ -300,6 +359,17 @@ def _ok_comparison(
     }
 
 
+def test_significant_loss_with_undefined_relative_change_reports_absolute_effect() -> None:
+    comparison = _ok_comparison(arm=1, effect=-3.0, significant=True, prob=None, seq_sig=None, effect_relative=None)
+    stats = _live_stats(comparisons=[comparison], sequential={"status": "fixed_horizon"})
+    stats["metric_type"] = "continuous"
+    decision = synthesize_decision(stats)
+    assert decision["verdict"] == "no_ship"
+    loss = next(reason["params"] for reason in decision["reasons"] if reason["code"] == "significant_loss")
+    assert loss["effect_relative"] is None
+    assert loss["effect_absolute"] == -3.0
+
+
 def test_sequential_crossing_with_strong_probability_ships() -> None:
     decision = synthesize_decision(
         _live_stats(
@@ -398,6 +468,35 @@ def test_guardrail_breach_vetoes_a_primary_win() -> None:
     assert blocker["params"]["metric"] == "error_rate"
 
 
+def test_guardrail_veto_keeps_each_primary_arms_practical_evidence() -> None:
+    design = _binary_design(variants_count=4, traffic_split=[25] * 4, mde_pct=20)
+    design["metrics"]["guardrail_metrics"] = [_guardrail("error_rate", baseline_rate=5.0)]
+    # The primary gains 2, 4 and 1 percentage points against a 2-point threshold.
+    decision = _decide_with_guardrail(
+        design,
+        [_arm(i, 100_000, n) for i, n in enumerate([10_000, 12_000, 14_000, 11_000])],
+        "error_rate",
+        [_arm(i, 100_000, n) for i, n in enumerate([5_000, 5_000, 5_000, 8_000])],
+    )
+    assert (decision["verdict"], decision["confidence"]) == ("no_ship", "high")
+    assert _codes(decision["blockers"]) == ["guardrail_breach"]
+    winners = decision["evidence"]["winning_arms"]
+    assert [win["arm"] for win in winners] == [1, 2, 3]
+    expected = [
+        ("uncertain", "practical_threshold_uncertain", ("ci_lower", "ci_upper")),
+        ("met", "practical_threshold_met", ("ci_lower",)),
+        ("proven_below", "below_practical_threshold_proven", ("ci_upper",)),
+    ]
+    for win, (status, code, bounds) in zip(winners, expected, strict=True):
+        assessment = win["practical"]
+        assert assessment is not None and assessment["status"] == status
+        reason = next(item for item in decision["reasons"] if item["code"] == code)
+        assert reason["params"]["arm"] == win["arm"]
+        assert reason["params"]["mwe"] == assessment["mwe"] == 2.0
+        for bound in bounds:
+            assert reason["params"][bound] == assessment[bound]
+
+
 def test_guardrail_warning_does_not_veto_a_win() -> None:
     # A guardrail that only warns (degrades but not significantly) is not a breach: the primary win
     # still ships. Only a breach vetoes.
@@ -412,6 +511,21 @@ def test_guardrail_warning_does_not_veto_a_win() -> None:
     assert decision["verdict"] == "ship"
     assert "guardrail_breach" not in _codes(decision["blockers"])
     assert "guardrail_vetoed" not in _codes(decision["reasons"])
+
+
+def test_guardrail_blocker_identifies_only_treatments_that_breached() -> None:
+    design = _binary_design(variants_count=4, traffic_split=[25] * 4, mde_pct=20)
+    design["metrics"]["guardrail_metrics"] = [_guardrail("error_rate", baseline_rate=2)]
+    decision = _decide_with_guardrail(
+        design, [_arm(i, 5000, 700 if i == 2 else 500) for i in range(4)], "error_rate",
+        [_arm(i, 5000, count) for i, count in enumerate([100, 400, 110, 300])],
+    )
+    # Arm 2 improves the primary and only warns on the guardrail; arms 1 and 3 breach it.
+    assert decision["verdict"] == "no_ship"
+    assert any(r["code"] == "significant_win" and r["params"]["arm"] == 2 for r in decision["reasons"])
+    assert decision["blockers"] == [
+        {"code": "guardrail_breach", "params": {"metric": "error_rate", "arms": [1, 3]}},
+    ]
 
 
 # --- practical significance policy (ADR 0001 / audit F-07) ------------------------------------
@@ -464,4 +578,58 @@ def test_missing_mde_keeps_statistical_only_ship_compat() -> None:
     assert decision["policy"]["require_practical_evidence"] is False
     assert decision["policy"]["mwe_source"] == "unavailable"
     assert decision["verdict"] == "ship"
-    assert "practical_threshold_met" not in _codes(decision["reasons"])
+    codes = _codes(decision["reasons"])
+    assert codes.count("practical_threshold_unavailable") == 1
+    assert "practical_threshold_met" not in codes
+
+
+# --- unavailable sequential boundary (Codex audit 2026-11-20, blocker) -------------------
+
+
+def test_stored_plan_outside_sizing_domain_does_not_ship_on_z_alone() -> None:
+    # A stored K=5 plan with power .9999995 is outside the validated sizing domain, so live
+    # stats cannot place the boundary (status insufficient_data). The 10% -> 15% read at
+    # 1000/arm is z-significant, but its place in the look schedule is unknown: before the fix
+    # it fell through to the fixed-horizon rule and shipped.
+    design = _binary_design(n_looks=5)
+    design["metrics"]["power"] = 0.9999995
+    live = build_live_stats("e", design, _aggregates(_arm(0, 1000, 100), _arm(1, 1000, 150)))
+    assert live["sequential"]["status"] == "insufficient_data"
+    comparison = live["comparisons"][0]
+    assert comparison["analysis"]["is_significant"] is True
+    assert (comparison.get("always_valid") or {}).get("is_significant") is not True
+    decision = synthesize_decision(live, project_payload=design)
+    assert decision["verdict"] == "keep_running"
+    codes = _codes(decision["reasons"])
+    assert "sequential_boundary_unavailable" in codes
+    assert "significant_win" not in codes
+
+
+def _unavailable_boundary_live_stats(*, effect: float, always_valid: bool) -> dict:
+    comparison = _ok_comparison(arm=1, effect=effect, significant=True, prob=0.999 if effect > 0 else 0.001,
+                                seq_sig=None)
+    comparison["always_valid"] = {"is_significant": always_valid}
+    return _live_stats(
+        comparisons=[comparison],
+        sequential={"status": "insufficient_data", "n_looks": 3, "planned_sample_size_per_variant": None},
+    )
+
+
+def test_unavailable_boundary_keeps_running_without_anytime_valid_confirmation() -> None:
+    for effect in (0.02, -0.02):
+        decision = synthesize_decision(_unavailable_boundary_live_stats(effect=effect, always_valid=False))
+        assert decision["verdict"] == "keep_running"
+        assert _codes(decision["reasons"]) == [
+            "sequential_boundary_unavailable", "practical_threshold_unavailable",
+        ]
+
+
+def test_unavailable_boundary_accepts_anytime_valid_confirmation_at_medium_confidence() -> None:
+    win = synthesize_decision(_unavailable_boundary_live_stats(effect=0.02, always_valid=True))
+    assert win["verdict"] == "ship"
+    assert win["confidence"] == "medium"
+    assert "anytime_valid_confirmed" in _codes(win["reasons"])
+    loss = synthesize_decision(_unavailable_boundary_live_stats(effect=-0.02, always_valid=True))
+    assert loss["verdict"] == "no_ship"
+    assert loss["confidence"] == "medium"
+    assert "anytime_valid_confirmed" in _codes(loss["reasons"])

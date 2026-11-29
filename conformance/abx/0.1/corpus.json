@@ -1,0 +1,114 @@
+{
+  "abx_version": "0.1.0",
+  "cases": [
+    {
+      "archive": "valid/asos.tmk",
+      "expected_error_codes": [],
+      "expected_exit_code": 0,
+      "id": "valid-asos",
+      "sha256": "sha256:6f8e714a4537e2a92c7347c2e2e8b933a865ba6e175f4b3c92522bb8f861706a",
+      "valid": true
+    },
+    {
+      "archive": "additional/design-mismatch.tmk",
+      "expected_error_codes": [],
+      "expected_exit_code": 0,
+      "id": "additional-design-mismatch",
+      "sha256": "sha256:4ba7e8afe4e882147610a88f28f1399bcfd9082af090e84fb33f68d29e362c66",
+      "valid": true
+    },
+    {
+      "archive": "additional/replay-control.tmk",
+      "expected_error_codes": [],
+      "expected_exit_code": 0,
+      "id": "additional-replay-control",
+      "sha256": "sha256:90b37d937bedaa6c9bf2eeb796897fbd90f61b529de0a30f7c2d6ea60c8200d8",
+      "valid": true
+    },
+    {
+      "archive": "additional/replay-edited.tmk",
+      "expected_error_codes": [],
+      "expected_exit_code": 0,
+      "id": "additional-replay-edited",
+      "sha256": "sha256:cb4681c5d7970d3111fb5abd6a8710ecaf37d1de7a9ffc15e90fc7a9d12c2a55",
+      "valid": true
+    },
+    {
+      "archive": "additional/replay-loose-tolerances.tmk",
+      "expected_error_codes": [],
+      "expected_exit_code": 0,
+      "id": "additional-replay-loose-tolerances",
+      "sha256": "sha256:1211bdac9a7e5786c49924518bfd4f4f37ef6526af5476afffbd6ffe3d0a8ddf",
+      "valid": true
+    },
+    {
+      "archive": "additional/replay-ambiguous.tmk",
+      "expected_error_codes": [],
+      "expected_exit_code": 0,
+      "id": "additional-replay-ambiguous",
+      "sha256": "sha256:3e313644db689f08f0d9b23a43e4acd23b44764b7f6ffe17ce79de6fb6725f8e",
+      "valid": true
+    },
+    {
+      "archive": "invalid/digest-mismatch.tmk",
+      "expected_error_codes": [
+        "digest_mismatch"
+      ],
+      "expected_exit_code": 1,
+      "id": "invalid-digest-mismatch",
+      "sha256": "sha256:405b9e5986a65471ed6a9ba03e86f9bf2ff5440c5c1d600a22a996be43bb7ad4",
+      "valid": false
+    },
+    {
+      "archive": "invalid/bundle-id-mismatch.tmk",
+      "expected_error_codes": [
+        "bundle_id_mismatch"
+      ],
+      "expected_exit_code": 1,
+      "id": "invalid-bundle-id-mismatch",
+      "sha256": "sha256:3aed2c4fb93168c606979bec8c7414d4f7de26625f1a736628ccdbde0255b051",
+      "valid": false
+    },
+    {
+      "archive": "invalid/manifest-schema.tmk",
+      "expected_error_codes": [
+        "manifest_schema"
+      ],
+      "expected_exit_code": 1,
+      "id": "invalid-manifest-schema",
+      "sha256": "sha256:d6ff6b8123faf23b8c8452383cc5fe4018a333dae78ed25e474f99dc1da9f7f6",
+      "valid": false
+    },
+    {
+      "archive": "invalid/manifest-run-id.tmk",
+      "expected_error_codes": [
+        "manifest_run_id"
+      ],
+      "expected_exit_code": 1,
+      "id": "invalid-manifest-run-id",
+      "sha256": "sha256:70faee3f3c929645bbde9f20b6e739ce8e7745542713a8a2f2b387586d1b1d1b",
+      "valid": false
+    },
+    {
+      "archive": "invalid/unlisted-member.tmk",
+      "expected_error_codes": [
+        "unlisted_member"
+      ],
+      "expected_exit_code": 1,
+      "id": "invalid-unlisted-member",
+      "sha256": "sha256:b656a263255245e27f83bf7bf319abd4bc2cc273944f062c39f978dc2fdb0905",
+      "valid": false
+    },
+    {
+      "archive": "invalid/unsafe-member-path.tmk",
+      "expected_error_codes": [
+        "unsafe_member_path"
+      ],
+      "expected_exit_code": 1,
+      "id": "invalid-unsafe-member-path",
+      "sha256": "sha256:44c6bafcf520fa437ef9ad6ed48699f3a6774f369d212bff6d737ec800eded38",
+      "valid": false
+    }
+  ],
+  "schema_version": 1
+}

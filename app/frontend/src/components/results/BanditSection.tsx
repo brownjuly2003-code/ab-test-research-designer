@@ -1,12 +1,11 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { t } from "../../i18n";
-import type { BanditSimulationResponse } from "../../lib/api";
-import { apiUrl } from "../../lib/experiment";
-import { useAnalysisStore } from "../../stores/analysisStore";
-import { useProjectStore } from "../../stores/projectStore";
+import type { BanditSimulationRequest, BanditSimulationResponse } from "../../lib/api";
+import type { AnalysisResponsePayload } from "../../lib/experiment";
+import { isBanditSimulation } from "./experimentResultValidation";
 import BanditView from "./internal/BanditView";
-import { buildApiRequestHeaders, getDisplayedAnalysis } from "./resultsShared";
+import { useResultsRequest } from "./useResultsRequest";
 
 const DEFAULT_HORIZON = "2000";
 
@@ -17,17 +16,7 @@ function toPercentString(fraction: number): string {
   return Number((fraction * 100).toFixed(2)).toString();
 }
 
-export default function BanditSection() {
-  const analysisResult = useAnalysisStore((state) => state.analysisResult);
-  const selectedHistoryAnalysis = useProjectStore((state) => state.selectedHistoryRun?.analysis ?? null);
-  const selectedHistoryRunId = useProjectStore((state) => state.selectedHistoryRun?.id ?? "");
-  const displayedAnalysis = getDisplayedAnalysis(selectedHistoryAnalysis, analysisResult);
-  const [armRates, setArmRates] = useState<string[]>([]);
-  const [horizon, setHorizon] = useState<string>(DEFAULT_HORIZON);
-  const [result, setResult] = useState<BanditSimulationResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-
+export default function BanditSection({ displayedAnalysis }: { displayedAnalysis: AnalysisResponsePayload | null }) {
   const variantNames = displayedAnalysis?.report?.experiment_design?.variants.map((variant) => variant.name) ?? [];
   const summary = displayedAnalysis?.calculations?.calculation_summary;
   const metricType = summary?.metric_type ?? "";
@@ -35,18 +24,13 @@ export default function BanditSection() {
   const mdeAbsolute = Number(summary?.mde_absolute ?? 0);
   const unavailable = metricType !== "binary";
 
-  useEffect(() => {
-    const defaults = variantNames.map((_name, index) => {
-      const rate = index === 0 ? baselineValue : Math.min(baselineValue + mdeAbsolute, 0.999);
-      return toPercentString(rate);
-    });
-    setArmRates(defaults);
-    setHorizon(DEFAULT_HORIZON);
-    setResult(null);
-    setLoading(false);
-    setError("");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedHistoryRunId, variantNames.join("|"), metricType, baselineValue, mdeAbsolute]);
+  const [armRates, setArmRates] = useState(() => variantNames.map((_name, index) =>
+    toPercentString(index === 0 ? baselineValue : Math.min(baselineValue + mdeAbsolute, 0.999))
+  ));
+  const [horizon, setHorizon] = useState(DEFAULT_HORIZON);
+  const { analysis: result, loading, error, resetAnalysis, submitAnalysis } = useResultsRequest<BanditSimulationResponse, BanditSimulationRequest>(
+    "/api/v1/simulate/bandit", t("results.bandit.serviceUnavailable"), { isAnalysis: isBanditSimulation }
+  );
 
   if (!displayedAnalysis?.report) {
     return null;
@@ -62,59 +46,28 @@ export default function BanditSection() {
     horizonValue >= 10 &&
     horizonValue <= 5000;
 
-  async function runBanditSimulation(): Promise<void> {
-    if (!canRun) {
-      return;
-    }
-
-    const payload = {
-      arm_rates: armRates.map((value) => Number(value) / 100),
-      horizon: horizonValue
-    };
-
-    setLoading(true);
-    setResult(null);
-    setError("");
-
-    try {
-      const response = await fetch(apiUrl("/api/v1/simulate/bandit"), {
-        method: "POST",
-        headers: buildApiRequestHeaders(),
-        body: JSON.stringify(payload)
-      });
-      const body = await response.json().catch(() => ({}));
-
-      if (!response.ok) {
-        const detail = typeof body.detail === "string" ? body.detail : t("results.bandit.serviceUnavailable");
-        throw new Error(detail);
-      }
-
-      setResult(body);
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : t("results.bandit.serviceUnavailable"));
-    } finally {
-      setLoading(false);
-    }
-  }
-
   return (
     <BanditView
       variantNames={variantNames}
       armRates={armRates}
       onChangeRate={(index, value) => {
+        resetAnalysis();
         const next = [...armRates];
         next[index] = value;
         setArmRates(next);
       }}
       horizon={horizon}
-      onChangeHorizon={setHorizon}
+      onChangeHorizon={(value) => {
+        resetAnalysis();
+        setHorizon(value);
+      }}
       onRun={() => {
-        void runBanditSimulation();
+        if (canRun) void submitAnalysis({ arm_rates: armRates.map(value => Number(value) / 100), horizon: horizonValue });
       }}
       canRun={canRun}
       loading={loading}
       error={error}
-      result={result}
+      result={loading ? null : result}
       unavailable={unavailable}
     />
   );

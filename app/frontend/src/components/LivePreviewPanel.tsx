@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import type { CalculationResponse } from "../lib/experiment";
 import { formatCount } from "../lib/formatNumber";
+import { plannedDesignSize } from "../lib/plannedDesign";
 import Spinner from "./Spinner";
 
 type LivePreviewPanelProps = {
@@ -12,6 +13,8 @@ type LivePreviewPanelProps = {
 
 export default function LivePreviewPanel({ result, isLoading, error }: LivePreviewPanelProps) {
   const { t } = useTranslation();
+  // With interim looks the preview shows the sequential maximum, like the report will.
+  const planned = result ? plannedDesignSize(result) : null;
   const hasCupedEstimate = result?.cuped_sample_size_per_variant !== null && result?.cuped_sample_size_per_variant !== undefined;
   const hasClusterDesign =
     result?.design_effect !== null &&
@@ -41,18 +44,26 @@ export default function LivePreviewPanel({ result, isLoading, error }: LivePrevi
 
       {error ? (
         <span className="live-preview-message live-preview-error">{t(error)}</span>
-      ) : result ? (
+      ) : result && planned ? (
         <>
           <div className="live-preview-cards">
             <div className="live-preview-card">
               <span className="preview-title">{t("livePreview.sampleSizeTitle")}</span>
-              <span className="preview-value">{formatCount(result.results.sample_size_per_variant)}</span>
-              <span className="preview-unit">{t("livePreview.usersPerVariant")}</span>
+              <span className="preview-value">{formatCount(planned.sampleSizePerVariant)}</span>
+              <span className="preview-unit">
+                {planned.sequential
+                  ? `${t("livePreview.usersPerVariant")} · ${t("results.sequentialDesign.maximumLabel")}`
+                  : t("livePreview.usersPerVariant")}
+              </span>
             </div>
             <div className="live-preview-card">
               <span className="preview-title">{t("livePreview.durationTitle")}</span>
-              <span className="preview-value">{formatDuration(result.results.estimated_duration_days)}</span>
-              <span className="preview-unit">{t("livePreview.durationMeta")}</span>
+              <span className="preview-value">{formatDuration(planned.estimatedDurationDays)}</span>
+              <span className="preview-unit">
+                {planned.sequential
+                  ? `${t("livePreview.durationMeta")} · ${t("results.sequentialDesign.maximumLabel")}`
+                  : t("livePreview.durationMeta")}
+              </span>
             </div>
             {hasCupedEstimate ? (
               <div className="live-preview-card">
@@ -77,7 +88,7 @@ export default function LivePreviewPanel({ result, isLoading, error }: LivePrevi
             <span className="preview-badge">
               {t("livePreview.clusterDesignBadge", {
                 deff: result.design_effect?.toFixed(2),
-                clusters: result.clusters_per_variant != null ? formatCount(result.clusters_per_variant) : "",
+                clusters: planned.clustersPerVariant != null ? formatCount(planned.clustersPerVariant) : "",
                 size: result.avg_cluster_size
               })}
             </span>

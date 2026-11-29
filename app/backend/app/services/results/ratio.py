@@ -64,11 +64,12 @@ def build_ratio_results_response(result: dict[str, Any], alpha: float) -> Result
     ``control_rate`` / ``treatment_rate`` stay ``None`` here (a ratio is not a percentage rate).
     """
     effect = result["effect"]
+    relative_effect = result["relative_effect"]
     is_significant = result["is_significant"]
     return ResultsResponse(
         metric_type="ratio",
         observed_effect=round(effect, 6),
-        observed_effect_relative=round(result["relative_effect"], 2),
+        observed_effect_relative=round(relative_effect, 2) if relative_effect is not None else None,
         control_rate=None,
         treatment_rate=None,
         ci_lower=round(result["ci_lower"], 6),

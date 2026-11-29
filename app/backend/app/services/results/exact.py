@@ -104,6 +104,7 @@ def _binary_exact_response(
     p1 = result["control_rate"]
     p2 = result["treatment_rate"]
     effect = result["risk_difference"]
+    relative_effect = result["relative_risk_difference"]
     p_value = result["p_value"]
     is_significant = p_value < obs.alpha
     odds_ratio = result["odds_ratio"]
@@ -151,7 +152,7 @@ def _binary_exact_response(
     return ResultsResponse(
         metric_type=metric_type,
         observed_effect=round(effect * 100, 4),
-        observed_effect_relative=round(result["relative_risk_difference"] * 100, 2),
+        observed_effect_relative=round(relative_effect * 100, 2) if relative_effect is not None else None,
         control_rate=round(p1 * 100, 4),
         treatment_rate=round(p2 * 100, 4),
         ci_lower=round(ci_lower * 100, 4),

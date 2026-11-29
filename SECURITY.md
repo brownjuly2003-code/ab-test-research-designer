@@ -31,7 +31,14 @@ This is a **local-first** tool; the documented threat model and its accepted tra
   rather than a cookie — an accepted trade-off: CSP (`script-src 'self'`) mitigates XSS
   exfiltration, and the token never persists to disk. CodeQL flags this pattern; the alert is
   dismissed with this rationale.
-- `AB_ENV=production` fail-fast requires PostgreSQL and configured auth tokens.
+- `AB_ENV=production` fails fast: configuration requires a PostgreSQL `AB_DATABASE_URL` and
+  auth material (`AB_API_TOKEN`, `AB_ADMIN_TOKEN`, `AB_API_KEYS_ONLY=true`, or the
+  `AB_ALLOW_INSECURE_PRODUCTION=true` opt-out, which logs `event=insecure_production`), and
+  startup refuses to boot without a write-capable credential — an active write-scoped API key
+  when `AB_API_KEYS_ONLY=true` is declared without `AB_ADMIN_TOKEN` (which excludes
+  `AB_API_TOKEN` and remains allowed for recovery). Auth stays enabled whatever the key table
+  holds, so deleting key rows outside the API cannot reopen anonymous writes; `/readyz` then
+  reports `auth_mode=closed` instead of `open` (I-02, `docs/specs/production-auth.md`).
 - Issued API keys are **read** or **write** only. Operator surfaces (`/api/v1/keys`,
   `/api/v1/webhooks`) require the static `AB_ADMIN_TOKEN`; a database key never grants
   operator access (legacy `scope=admin` keys are normalized to `write` on startup).

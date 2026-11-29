@@ -5,7 +5,7 @@ name: CodeQL
 # an unchanged codebase.
 on:
   push:
-    branches: [main]
+    branches: [main, release/trialmark-preview-2026-11-29.1]
   pull_request:
     branches: [main]
   schedule:
@@ -15,6 +15,7 @@ jobs:
   analyze:
     name: analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
+    if: github.repository == 'brownjuly2003-code/ab-test-research-designer'
     timeout-minutes: 20
     permissions:
       security-events: write
@@ -28,7 +29,7 @@ jobs:
           - javascript-typescript
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@e4fba868fa4b1b91e1fdab776edc8cfbe6e9fb81 # v4

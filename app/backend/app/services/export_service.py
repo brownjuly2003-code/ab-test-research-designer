@@ -4,16 +4,21 @@ import math
 from datetime import UTC, datetime
 from html import escape
 from io import BytesIO, StringIO
-from statistics import NormalDist
 from typing import Any
 
 from openpyxl import Workbook
 
-from app.backend.app.i18n import translate
+from app.backend.app.i18n import get_current_language, translate
 from app.backend.app.schemas.api import StandaloneExportRequest
+from app.backend.app.services.calculations_service import (
+    planned_design_size,
+    power_curve_sample_sizes,
+    sequential_plan_note,
+)
 from app.backend.app.services.pdf_service import (
     _build_sensitivity_rows,
     generate_comparison_report_pdf,
+    sensitivity_grid_is_simplified,
 )
 
 
@@ -27,6 +32,12 @@ def _as_html(value: object) -> str:
     return escape(str(value))
 
 
+def _html_language_attributes() -> str:
+    language = get_current_language()
+    direction = "rtl" if language == "ar" else "ltr"
+    return f'lang="{language}" dir="{direction}"'
+
+
 def _format_metric_value(value: object) -> str:
     if value is None:
         return "—"
@@ -37,41 +48,118 @@ def _format_metric_value(value: object) -> str:
     if isinstance(value, float):
         if value.is_integer():
             return f"{int(value):,}"
-        return f"{value:.2f}"
+        # The result may sit just above or below a decision threshold.
+        return str(value)
     return _as_html(value)
 
 
-def _render_power_curve_svg(calculation: dict[str, Any]) -> str:
-    summary = calculation.get("calculation_summary", {})
-    results = calculation.get("results", {})
-    sample_size = results.get("sample_size_per_variant")
-    alpha = summary.get("alpha")
-    current_power = summary.get("power")
+def _planned_design(calculation: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """The planned size / duration of an exported calculation and the sequential-plan note.
 
-    if not isinstance(sample_size, int) or sample_size <= 0:
-        return ""
-    if not isinstance(alpha, (int, float)) or not 0 < alpha < 1:
-        return ""
-    if not isinstance(current_power, (int, float)) or not 0 < current_power < 1:
-        return ""
-
-    powers = sorted({0.7, 0.8, 0.9, 0.95, round(float(current_power), 4)})
-    dist = NormalDist()
-    z_alpha = dist.inv_cdf(1 - (float(alpha) / 2))
-    z_current = dist.inv_cdf(float(current_power))
-    estimated = [
-        (
-            power,
-            max(
-                1,
-                round(
-                    sample_size
-                    * (((z_alpha + dist.inv_cdf(power)) / (z_alpha + z_current)) ** 2)
-                ),
-            ),
+    The calculation can be a client-supplied or an older stored dict, so a missing piece falls
+    back to whatever fixed-horizon numbers it carries instead of failing the export.
+    """
+    try:
+        return planned_design_size(calculation), sequential_plan_note(calculation)
+    except (KeyError, TypeError):
+        results = calculation.get("results") or {}
+        return (
+            {
+                "sequential": False,
+                "sample_size_per_variant": results.get("sample_size_per_variant"),
+                "total_sample_size": results.get("total_sample_size"),
+                "estimated_duration_days": results.get("estimated_duration_days"),
+                "clusters_per_variant": calculation.get("clusters_per_variant"),
+            },
+            None,
         )
-        for power in powers
-    ]
+
+
+def _design_variants_count(design: dict[str, Any]) -> int | None:
+    """The number of variants an exported design names, when it names them."""
+    for key in ("traffic_split", "variants"):
+        value = design.get(key)
+        if isinstance(value, list) and value:
+            return len(value)
+    return None
+
+
+def _positive_counts(source: object, keys: tuple[str, ...]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    if isinstance(source, dict):
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                counts[key] = value
+    return counts
+
+
+def _client_calculation(calculation: dict[str, Any]) -> dict[str, Any]:
+    """Read the standalone report's fields from a possibly incomplete snapshot."""
+    raw_summary = calculation.get("calculation_summary")
+    summary = dict(raw_summary) if isinstance(raw_summary, dict) else {}
+    alpha = summary.get("alpha")
+    if not isinstance(alpha, (int, float)) or not 0 < alpha < 1:
+        summary.pop("alpha", None)
+    cleaned: dict[str, Any] = {
+        "calculation_summary": summary,
+        "results": _positive_counts(calculation.get("results"), (
+            "sample_size_per_variant", "total_sample_size", "estimated_duration_days",
+        )),
+    }
+    boundaries = calculation.get("sequential_boundaries")
+    inflation = calculation.get("sequential_inflation_factor")
+    if (
+        isinstance(boundaries, list) and len(boundaries) >= 2
+        and all(isinstance(look, dict) for look in boundaries)
+        and isinstance(inflation, (int, float)) and not isinstance(inflation, bool)
+        and 1 <= inflation < math.inf
+    ):
+        cleaned.update(_positive_counts(calculation, (
+            "sequential_adjusted_sample_size", "sequential_total_sample_size", "sequential_duration_days",
+        )))
+        cleaned["sequential_boundaries"] = boundaries
+        cleaned["sequential_inflation_factor"] = inflation
+    assumptions = calculation.get("assumptions")
+    cleaned["assumptions"] = assumptions if isinstance(assumptions, list) else []
+    warnings = calculation.get("warnings")
+    cleaned["warnings"] = (
+        [warning for warning in warnings if isinstance(warning, dict)]
+        if isinstance(warnings, list)
+        else []
+    )
+    return cleaned
+
+
+def _chart_label(key: str, **values: object) -> str:
+    return _as_html(translate(f"export.standalone.{key}", values))
+
+
+def _render_power_curve_svg(calculation: dict[str, Any], variants_count: int | None = None) -> str:
+    summary = calculation.get("calculation_summary")
+    current_power = summary.get("power") if isinstance(summary, dict) else None
+    if (
+        isinstance(current_power, bool)
+        or not isinstance(current_power, (int, float))
+        or not 0 < current_power < 1
+    ):
+        return ""
+
+    # The size was computed for the per-comparison alpha (Bonferroni with more than two
+    # variants), so the curve is rescaled with that quantile, not the nominal one. An older
+    # stored calculation has no such field; the design's number of variants gives it back.
+    # A power that rounds to one has no point of its own on the axis.
+    powers = sorted(
+        power
+        for power in {0.7, 0.8, 0.9, 0.95, round(float(current_power), 4)}
+        if 0 < power < 1
+    )
+    sizes = power_curve_sample_sizes(calculation, powers, variants_count=variants_count)
+    if sizes is None:
+        return ""
+    estimated = list(zip(powers, sizes, strict=True))
     values = [item[1] for item in estimated]
     min_value = min(values)
     max_value = max(values)
@@ -112,9 +200,9 @@ def _render_power_curve_svg(calculation: dict[str, Any]) -> str:
     )
 
     return f"""<div class="section">
-  <h2>Power Curve Approximation</h2>
+  <h2>{_chart_label("power_curve")}</h2>
   <div class="svg-shell">
-    <svg viewBox="0 0 {width} {height}" role="img" aria-label="Power curve approximation">
+    <svg viewBox="0 0 {width} {height}" role="img" aria-label="{_chart_label("power_curve_aria")}">
       <rect x="0" y="0" width="{width}" height="{height}" rx="16" fill="#ffffff" />
       {y_ticks}
       {x_ticks}
@@ -122,8 +210,8 @@ def _render_power_curve_svg(calculation: dict[str, Any]) -> str:
       <line x1="{padding_left}" y1="{padding_top}" x2="{padding_left}" y2="{padding_top + chart_height}" stroke="#94a3b8" />
       <polyline fill="none" stroke="#0d9488" stroke-width="3" points="{points}" />
       {dots}
-      <text x="{width / 2:.1f}" y="{height - 4}" text-anchor="middle" fill="#475569" font-size="12">Power target</text>
-      <text x="18" y="{height / 2:.1f}" text-anchor="middle" fill="#475569" font-size="12" transform="rotate(-90 18 {height / 2:.1f})">Sample size / variant</text>
+      <text x="{width / 2:.1f}" y="{height - 4}" text-anchor="middle" fill="#475569" font-size="12">{_chart_label("power_target")}</text>
+      <text x="18" y="{height / 2:.1f}" text-anchor="middle" fill="#475569" font-size="12" transform="rotate(-90 18 {height / 2:.1f})">{_chart_label("sample_size_per_variant_axis")}</text>
     </svg>
   </div>
 </div>"""
@@ -198,7 +286,7 @@ def _render_sensitivity_svg(data: dict[str, Any] | None) -> str:
                     f'<rect x="{x}" y="{y}" width="{cell_width}" height="{cell_height}" rx="10" fill="#f8fafc" stroke="#e2e8f0" />'
                 )
                 parts.append(
-                    f'<text x="{x + (cell_width / 2):.1f}" y="{y + (cell_height / 2) + 4:.1f}" text-anchor="middle" fill="#94a3b8" font-size="12">n/a</text>'
+                    f'<text x="{x + (cell_width / 2):.1f}" y="{y + (cell_height / 2) + 4:.1f}" text-anchor="middle" fill="#94a3b8" font-size="12">{_chart_label("na")}</text>'
                 )
                 continue
 
@@ -210,26 +298,23 @@ def _render_sensitivity_svg(data: dict[str, Any] | None) -> str:
                 f'<rect x="{x}" y="{y}" width="{cell_width}" height="{cell_height}" rx="10" fill="{_duration_color(duration)}" stroke="{stroke}" stroke-width="{stroke_width}" />'
             )
             parts.append(
-                f'<text x="{x + (cell_width / 2):.1f}" y="{y + 23:.1f}" text-anchor="middle" fill="#0f172a" font-size="14" font-weight="700">{math.ceil(duration)}d</text>'
+                f'<text x="{x + (cell_width / 2):.1f}" y="{y + 23:.1f}" text-anchor="middle" fill="#0f172a" font-size="14" font-weight="700">{_chart_label("days_short", days=math.ceil(duration))}</text>'
             )
             parts.append(
                 f'<text x="{x + (cell_width / 2):.1f}" y="{y + 40:.1f}" text-anchor="middle" fill="#475569" font-size="11">n={_format_metric_value(sample)}</text>'
             )
 
     parts.append(
-        '<text x="20" y="30" fill="#475569" font-size="12" font-weight="600">MDE</text>'
+        f'<text x="20" y="30" fill="#475569" font-size="12" font-weight="600">{_chart_label("mde")}</text>'
     )
     parts.append(
-        f'<text x="{width / 2:.1f}" y="{height - 16}" text-anchor="middle" fill="#475569" font-size="12">Power target</text>'
-    )
-    parts.append(
-        f'<text x="20" y="{height / 2:.1f}" text-anchor="middle" fill="#475569" font-size="12" transform="rotate(-90 20 {height / 2:.1f})">Duration</text>'
+        f'<text x="{width / 2:.1f}" y="{height - 16}" text-anchor="middle" fill="#475569" font-size="12">{_chart_label("power_target")}</text>'
     )
 
     return f"""<div class="section">
-  <h2>Sensitivity Table</h2>
+  <h2>{_chart_label("sensitivity_table")}</h2>
   <div class="svg-shell">
-    <svg viewBox="0 0 {width} {height}" role="img" aria-label="Sensitivity table">
+    <svg viewBox="0 0 {width} {height}" role="img" aria-label="{_chart_label("sensitivity_aria")}">
       <rect x="0" y="0" width="{width}" height="{height}" rx="16" fill="#ffffff" />
       {''.join(parts)}
     </svg>
@@ -295,6 +380,12 @@ def _render_warnings_section(warnings: list[dict[str, Any]]) -> str:
 
 
 def _render_ai_section(ai_advice: dict[str, Any]) -> str:
+    # The results panel sends the analysis response; older clients send the advice directly.
+    if "available" in ai_advice and "advice" in ai_advice:
+        advice = ai_advice["advice"]
+        if ai_advice["available"] is not True or not isinstance(advice, dict):
+            return ""
+        ai_advice = advice
     blocks = []
     for key, value in ai_advice.items():
         title = _as_html(str(key).replace("_", " ").title())
@@ -314,9 +405,10 @@ def _render_ai_section(ai_advice: dict[str, Any]) -> str:
 
 
 def _render_results_section(results: dict[str, Any]) -> str:
+    relative_change = results.get("observed_effect_relative")
     cards = [
         (translate("export.standalone.observed_effect"), results.get("observed_effect")),
-        (translate("export.standalone.relative_change"), f"{_format_metric_value(results.get('observed_effect_relative'))}%"),
+        (translate("export.standalone.relative_change"), f"{_format_metric_value(relative_change)}%" if relative_change is not None else None),
         (translate("export.standalone.p_value"), results.get("p_value")),
         (translate("export.standalone.power_achieved"), results.get("power_achieved")),
     ]
@@ -324,11 +416,13 @@ def _render_results_section(results: dict[str, Any]) -> str:
         f'<div class="metric-card"><div class="metric-value">{_format_metric_value(value)}</div><div class="metric-label">{_as_html(label)}</div></div>'
         for label, value in cards
     )
+    ci_lower, ci_upper = results.get("ci_lower"), results.get("ci_upper")
     summary_rows = [
         (translate("export.standalone.metric_type"), results.get("metric_type")),
         (translate("export.standalone.control_rate"), results.get("control_rate")),
         (translate("export.standalone.treatment_rate"), results.get("treatment_rate")),
-        (translate("export.standalone.confidence_interval"), f"{_format_metric_value(results.get('ci_lower'))} to {_format_metric_value(results.get('ci_upper'))}"),
+        (translate("export.standalone.confidence_interval"),
+         f"{_format_metric_value(ci_lower)} to {_format_metric_value(ci_upper)}" if ci_lower is not None and ci_upper is not None else "—"),
         (translate("export.standalone.verdict"), results.get("verdict")),
         (translate("export.standalone.interpretation"), results.get("interpretation")),
     ]
@@ -345,30 +439,43 @@ def _render_results_section(results: dict[str, Any]) -> str:
 
 
 def build_standalone_html(request: StandaloneExportRequest) -> str:
-    calculation = request.calculation
-    results = calculation.get("results", {})
-    summary = calculation.get("calculation_summary", {})
+    calculation = _client_calculation(request.calculation)
+    summary = calculation["calculation_summary"]
     generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
-    assumptions = calculation.get("assumptions", [])
-    assumptions_html = "".join(f"<li>{_as_html(item)}</li>" for item in assumptions)
+    # With interim looks the cards quote the sequential maximum, like the report; the note
+    # names the fixed-horizon design next to it.
+    planned, plan_note = _planned_design(calculation)
+    boundaries = request.calculation.get("sequential_boundaries")
+    if not planned["sequential"] and (
+        (isinstance(boundaries, list) and boundaries)
+        or any(
+            request.calculation.get(key) is not None for key in (
+                "sequential_adjusted_sample_size", "sequential_total_sample_size",
+                "sequential_duration_days", "sequential_inflation_factor",
+            )
+        )
+    ):
+        plan_note = translate("export.standalone.incomplete_sequential_plan")
+    plan_note_html = f"<p>{_as_html(plan_note)}</p>" if plan_note else ""
+    assumptions_html = "".join(f"<li>{_as_html(item)}</li>" for item in calculation["assumptions"])
     key_metrics = [
-        (translate("export.standalone.users_per_variant"), results.get("sample_size_per_variant")),
-        (translate("export.standalone.days_estimated"), results.get("estimated_duration_days")),
-        (translate("export.standalone.total_sample"), results.get("total_sample_size")),
+        (translate("export.standalone.users_per_variant"), planned["sample_size_per_variant"]),
+        (translate("export.standalone.days_estimated"), planned["estimated_duration_days"]),
+        (translate("export.standalone.total_sample"), planned["total_sample_size"]),
         (translate("export.standalone.alpha"), summary.get("alpha")),
     ]
     metric_cards = "".join(
         f'<div class="metric-card"><div class="metric-value">{_format_metric_value(value)}</div><div class="metric-label">{_as_html(label)}</div></div>'
         for label, value in key_metrics
     )
-    power_curve_svg = _render_power_curve_svg(calculation)
+    power_curve_svg = _render_power_curve_svg(calculation, _design_variants_count(request.design))
     sensitivity_svg = _render_sensitivity_svg(request.sensitivity)
     warnings_section = _render_warnings_section(calculation.get("warnings", []))
     ai_section = _render_ai_section(request.ai_advice) if request.ai_advice else ""
     results_section = _render_results_section(request.results) if request.results else ""
 
     return f"""<!doctype html>
-<html lang="en">
+<html {_html_language_attributes()}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -400,15 +507,15 @@ def build_standalone_html(request: StandaloneExportRequest) -> str:
       .metric-value {{ font-size: 1.65rem; font-weight: 700; color: var(--color-primary); font-variant-numeric: tabular-nums; }}
       .metric-label {{ margin-top: 6px; color: var(--color-muted); font-size: 0.86rem; }}
       .svg-shell {{ overflow-x: auto; }}
-      svg {{ width: 100%; height: auto; display: block; }}
+      svg {{ width: 100%; height: auto; display: block; direction: ltr; }}
       table {{ width: 100%; border-collapse: collapse; margin-top: 12px; }}
-      th {{ width: 34%; text-align: left; color: var(--color-muted); background: #f8fafc; }}
+      th {{ width: 34%; text-align: start; color: var(--color-muted); background: #f8fafc; }}
       th, td {{ padding: 10px 12px; border: 1px solid var(--color-border); vertical-align: top; }}
-      ul {{ margin: 0; padding-left: 20px; }}
+      ul {{ margin: 0; padding-inline-start: 20px; }}
       .warning-high, .warning-medium, .warning-low {{ padding: 12px 14px; border-radius: 12px; margin-top: 10px; }}
-      .warning-high {{ background: #fef2f2; border-left: 4px solid #ef4444; }}
-      .warning-medium {{ background: #fffbeb; border-left: 4px solid #f59e0b; }}
-      .warning-low {{ background: #f0fdf4; border-left: 4px solid #22c55e; }}
+      .warning-high {{ background: #fef2f2; border-inline-start: 4px solid #ef4444; }}
+      .warning-medium {{ background: #fffbeb; border-inline-start: 4px solid #f59e0b; }}
+      .warning-low {{ background: #f0fdf4; border-inline-start: 4px solid #22c55e; }}
       footer {{ margin-top: 28px; color: var(--color-muted); font-size: 0.85rem; text-align: center; }}
       @media print {{
         body {{ padding: 0; background: #ffffff; font-size: 11pt; }}
@@ -432,6 +539,7 @@ def build_standalone_html(request: StandaloneExportRequest) -> str:
       <div class="section">
         <h2>{translate("export.standalone.key_metrics")}</h2>
         <div class="metric-grid">{metric_cards}</div>
+        {plan_note_html}
       </div>
       {_render_hypothesis_section(request.hypothesis)}
       {power_curve_svg}
@@ -653,7 +761,7 @@ def export_report_to_html(report: dict[str, Any]) -> str:
     }
 
     return f"""<!doctype html>
-<html lang="en">
+<html {_html_language_attributes()}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -684,9 +792,9 @@ def export_report_to_html(report: dict[str, Any]) -> str:
       .summary-label {{ margin-top: 6px; color: var(--color-muted); font-size: 0.88rem; }}
       .two-col {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }}
       table {{ width: 100%; border-collapse: collapse; margin-top: 12px; }}
-      th, td {{ padding: 10px 12px; border: 1px solid var(--color-border); text-align: left; vertical-align: top; }}
+      th, td {{ padding: 10px 12px; border: 1px solid var(--color-border); text-align: start; vertical-align: top; }}
       th {{ background: #f2fbf8; color: var(--color-muted); }}
-      ul {{ margin: 0; padding-left: 20px; }}
+      ul {{ margin: 0; padding-inline-start: 20px; }}
       .meta {{ color: var(--color-muted); }}
       @media print {{
         body {{ padding: 0; background: #ffffff; font-size: 11pt; }}
@@ -813,12 +921,15 @@ def _build_report_export_sections(project: dict[str, Any], analysis: dict[str, A
     traffic_split = experiment_design.get("traffic_split", setup.get("traffic_split", []))
     results = calculations.get("results", {})
     sensitivity_rows = _build_sensitivity_rows(payload, calculations)
+    # Required n and duration are the plan (the sequential maximum with interim looks); the
+    # sensitivity rows stay the fixed-horizon what-if grid, and ``plan_note`` says so.
+    planned, plan_note = _planned_design(calculations)
     sample_rows = [
         [
             str(variant.get("name", f"Variant {index + 1}")),
-            results.get("sample_size_per_variant"),
+            planned["sample_size_per_variant"],
             results.get("effective_daily_traffic"),
-            results.get("estimated_duration_days"),
+            planned["estimated_duration_days"],
             traffic_split[index] if index < len(traffic_split) else None,
         ]
         for index, variant in enumerate(variants)
@@ -834,6 +945,21 @@ def _build_report_export_sections(project: dict[str, Any], analysis: dict[str, A
     ]
     return {
         "sample_rows": sample_rows,
+        "plan_note": plan_note,
+        # Next to a sequential plan the what-if grid quotes smaller sizes and shorter
+        # durations than the plan, and it sizes every design as a two-sample z-test at equal
+        # allocation: the notes say which of the two applies to this design.
+        "sensitivity_notes": [
+            translate(f"export.project.{key}")
+            for key, applies in (
+                ("fixed_horizon_grid_note", plan_note is not None),
+                (
+                    "simplified_grid_note",
+                    sensitivity_grid_is_simplified(calculations, traffic_split),
+                ),
+            )
+            if applies
+        ],
         "sensitivity_rows": sensitivity_rows,
         "guardrail_rows": guardrail_rows,
         "raw_input_rows": _raw_input_rows(payload),
@@ -854,6 +980,8 @@ def export_project_report_to_csv(project: dict[str, Any], analysis: dict[str, An
         translate("export.project.traffic_split_pct"),
     ])
     writer.writerows(sections["sample_rows"])
+    if sections["plan_note"]:
+        writer.writerow([f'# {sections["plan_note"]}'])
     writer.writerow([])
 
     writer.writerow([f'# {translate("export.project.sensitivity_header")}'])
@@ -872,6 +1000,8 @@ def export_project_report_to_csv(project: dict[str, Any], analysis: dict[str, An
             row.get("n_90"),
             row.get("days_90"),
         ])
+    for note in sections["sensitivity_notes"]:
+        writer.writerow([f"# {note}"])
     writer.writerow([])
 
     writer.writerow([f'# {translate("export.project.guardrails_header")}'])
@@ -903,6 +1033,9 @@ def export_project_report_to_xlsx(project: dict[str, Any], analysis: dict[str, A
     ])
     for row in sections["sample_rows"]:
         summary_sheet.append(row)
+    if sections["plan_note"]:
+        summary_sheet.append([])
+        summary_sheet.append([sections["plan_note"]])
 
     sensitivity_sheet = workbook.create_sheet(translate("export.project.sensitivity_sheet"))
     sensitivity_sheet.append([
@@ -920,6 +1053,10 @@ def export_project_report_to_xlsx(project: dict[str, Any], analysis: dict[str, A
             row.get("n_90"),
             row.get("days_90"),
         ])
+    if sections["sensitivity_notes"]:
+        sensitivity_sheet.append([])
+        for note in sections["sensitivity_notes"]:
+            sensitivity_sheet.append([note])
 
     guardrails_sheet = workbook.create_sheet(translate("export.project.guardrails_sheet"))
     guardrails_sheet.append([

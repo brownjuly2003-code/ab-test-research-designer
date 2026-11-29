@@ -1,0 +1,255 @@
+{
+  "case": "jennison_turnbull_classical",
+  "source": {
+    "citation": "Jennison C., Turnbull B.W. From Group Sequential to Adaptive Designs. Authors' manuscript, 16 December 2009.",
+    "url": "https://people.bath.ac.uk/mascj/papers/crc_book_chapter.pdf",
+    "sha256": "be31aa690260f3378ef341a9c2866ff30f1823a57b0d0bb132bd43bc0418d862",
+    "pages": 45,
+    "status": "Authors' reprint of book Tables 2.1-2.4 (Group Sequential Methods with Applications to Clinical Trials, 2000), per its pp.5-6; the printed first-edition pages were not inspected.",
+    "transcription": "Text layer of the born-digital PDF, extracted with pypdf by scripts/import_r203_gsdesign.py."
+  },
+  "design": "Classical O'Brien-Fleming two-sided tests, K equally sized groups, boundaries C_B*sqrt(K/k).",
+  "alphas": [
+    0.01,
+    0.05,
+    0.1
+  ],
+  "C_B": {
+    "table": "Table 2",
+    "page": 42,
+    "rows": {
+      "1": [
+        "2.576",
+        "1.960",
+        "1.645"
+      ],
+      "2": [
+        "2.580",
+        "1.977",
+        "1.678"
+      ],
+      "3": [
+        "2.595",
+        "2.004",
+        "1.710"
+      ],
+      "4": [
+        "2.609",
+        "2.024",
+        "1.733"
+      ],
+      "5": [
+        "2.621",
+        "2.040",
+        "1.751"
+      ],
+      "6": [
+        "2.631",
+        "2.053",
+        "1.765"
+      ],
+      "7": [
+        "2.640",
+        "2.063",
+        "1.776"
+      ],
+      "8": [
+        "2.648",
+        "2.072",
+        "1.786"
+      ],
+      "9": [
+        "2.654",
+        "2.080",
+        "1.794"
+      ],
+      "10": [
+        "2.660",
+        "2.087",
+        "1.801"
+      ],
+      "11": [
+        "2.665",
+        "2.092",
+        "1.807"
+      ],
+      "12": [
+        "2.670",
+        "2.098",
+        "1.813"
+      ],
+      "15": [
+        "2.681",
+        "2.110",
+        "1.826"
+      ],
+      "20": [
+        "2.695",
+        "2.126",
+        "1.842"
+      ]
+    }
+  },
+  "R_B": {
+    "table": "Table 4",
+    "page": 44,
+    "header_as_printed": "RP (K, α, β)",
+    "columns": [
+      {
+        "power": 0.8,
+        "alpha": 0.01
+      },
+      {
+        "power": 0.8,
+        "alpha": 0.05
+      },
+      {
+        "power": 0.8,
+        "alpha": 0.1
+      },
+      {
+        "power": 0.9,
+        "alpha": 0.01
+      },
+      {
+        "power": 0.9,
+        "alpha": 0.05
+      },
+      {
+        "power": 0.9,
+        "alpha": 0.1
+      }
+    ],
+    "rows": {
+      "1": [
+        "1.000",
+        "1.000",
+        "1.000",
+        "1.000",
+        "1.000",
+        "1.000"
+      ],
+      "2": [
+        "1.001",
+        "1.008",
+        "1.016",
+        "1.001",
+        "1.007",
+        "1.014"
+      ],
+      "3": [
+        "1.007",
+        "1.017",
+        "1.027",
+        "1.006",
+        "1.016",
+        "1.025"
+      ],
+      "4": [
+        "1.011",
+        "1.024",
+        "1.035",
+        "1.010",
+        "1.022",
+        "1.032"
+      ],
+      "5": [
+        "1.015",
+        "1.028",
+        "1.040",
+        "1.014",
+        "1.026",
+        "1.037"
+      ],
+      "6": [
+        "1.017",
+        "1.032",
+        "1.044",
+        "1.016",
+        "1.030",
+        "1.041"
+      ],
+      "7": [
+        "1.019",
+        "1.035",
+        "1.047",
+        "1.018",
+        "1.032",
+        "1.044"
+      ],
+      "8": [
+        "1.021",
+        "1.037",
+        "1.049",
+        "1.020",
+        "1.034",
+        "1.046"
+      ],
+      "9": [
+        "1.022",
+        "1.038",
+        "1.051",
+        "1.021",
+        "1.036",
+        "1.048"
+      ],
+      "10": [
+        "1.024",
+        "1.040",
+        "1.053",
+        "1.022",
+        "1.037",
+        "1.049"
+      ],
+      "11": [
+        "1.025",
+        "1.041",
+        "1.054",
+        "1.023",
+        "1.039",
+        "1.051"
+      ],
+      "12": [
+        "1.026",
+        "1.042",
+        "1.055",
+        "1.024",
+        "1.040",
+        "1.052"
+      ],
+      "15": [
+        "1.028",
+        "1.045",
+        "1.058",
+        "1.026",
+        "1.042",
+        "1.054"
+      ],
+      "20": [
+        "1.030",
+        "1.047",
+        "1.061",
+        "1.029",
+        "1.045",
+        "1.057"
+      ]
+    }
+  },
+  "tolerances": {
+    "exact": {
+      "absolute": 0.0,
+      "relative": 0.0
+    },
+    "printed_3dp": {
+      "absolute": 0.000501,
+      "relative": 0.0,
+      "rationale": "half-unit of the printed third decimal plus 1e-6 for the r80 reference"
+    },
+    "classical_convergence": {
+      "absolute": 1e-06,
+      "relative": 0.0,
+      "rationale": "r64 vs r80 classical constants, far below the printed half-unit"
+    }
+  },
+  "importer_sha256": "da269f737888d61d35a5124c2e63c30ec0318922aa6135c7940082e4b534ade7"
+}

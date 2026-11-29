@@ -1,14 +1,14 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { apiUrl } from "../../lib/experiment";
-import type { PairedResultsResponse } from "../../lib/generated/api-contract";
+import type { PairedResultsRequest, PairedResultsResponse } from "../../lib/generated/api-contract";
 import { formatPValue } from "../../lib/formatNumber";
 import Icon from "../Icon";
-import { parseSampleValues } from "./observedResultsShared";
-import { buildApiRequestHeaders } from "./resultsShared";
+import { isPairedAnalysis } from "./experimentResultValidation";
+import { parseNumericCells } from "./observedResultsShared";
+import { useResultsRequest } from "./useResultsRequest";
 
-type PairedTestType = "paired_t" | "wilcoxon" | "mcnemar";
+type PairedTestType = PairedResultsRequest["test_type"];
 
 const TEST_TYPES: PairedTestType[] = ["paired_t", "wilcoxon", "mcnemar"];
 
@@ -18,52 +18,29 @@ export default function PairedResultsSection() {
   const [controlText, setControlText] = useState("");
   const [treatmentText, setTreatmentText] = useState("");
   const [alpha, setAlpha] = useState("0.05");
-  const [analysis, setAnalysis] = useState<PairedResultsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const { analysis, loading, error, resetAnalysis, submitAnalysis } = useResultsRequest<PairedResultsResponse>(
+    "/api/v1/results/paired", t("results.pairedResults.validation.analysisUnavailable"),
+    { isAnalysis: value => isPairedAnalysis(value, testType) }
+  );
 
-  async function runAnalysis() {
-    const control = parseSampleValues(controlText);
-    const treatment = parseSampleValues(treatmentText);
+  function runAnalysis() {
+    const control = parseNumericCells(controlText);
+    const treatment = parseNumericCells(treatmentText);
     if (control === null || treatment === null) {
-      setError(t("results.pairedResults.validation.parseError"));
-      setAnalysis(null);
+      resetAnalysis(t("results.pairedResults.validation.parseError"));
       return;
     }
     if (control.length !== treatment.length) {
-      setError(t("results.pairedResults.validation.lengthMismatch"));
-      setAnalysis(null);
+      resetAnalysis(t("results.pairedResults.validation.lengthMismatch"));
       return;
     }
     const alphaValue = Number(alpha);
-    setLoading(true);
-    setError("");
-    try {
-      const response = await fetch(apiUrl("/api/v1/results/paired"), {
-        method: "POST",
-        headers: buildApiRequestHeaders(),
-        body: JSON.stringify({
-          test_type: testType,
-          control_values: control,
-          treatment_values: treatment,
-          alpha: Number.isFinite(alphaValue) ? alphaValue : 0.05
-        })
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(
-          typeof body.detail === "string"
-            ? body.detail
-            : t("results.pairedResults.validation.analysisUnavailable")
-        );
-      }
-      setAnalysis(body as PairedResultsResponse);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : t("results.pairedResults.validation.analysisUnavailable"));
-      setAnalysis(null);
-    } finally {
-      setLoading(false);
-    }
+    return submitAnalysis({
+      test_type: testType,
+      control_values: control,
+      treatment_values: treatment,
+      alpha: Number.isFinite(alphaValue) ? alphaValue : 0.05
+    });
   }
 
   const isMcNemar = testType === "mcnemar";
@@ -72,17 +49,13 @@ export default function PairedResultsSection() {
     <div className="card">
       <h3>{t("results.pairedResults.title")}</h3>
       <p className="muted">{t("results.pairedResults.description")}</p>
-      <div style={{ display: "grid", gap: "var(--space-3)", marginTop: "var(--space-4)" }}>
+      <div onChange={() => resetAnalysis()} style={{ display: "grid", gap: "var(--space-3)", marginTop: "var(--space-4)" }}>
         <div className="field" style={{ maxWidth: "320px" }}>
           <label htmlFor="paired-test-type">{t("results.pairedResults.testTypeLabel")}</label>
           <select
             id="paired-test-type"
             value={testType}
-            onChange={(event) => {
-              setTestType(event.target.value as PairedTestType);
-              setAnalysis(null);
-              setError("");
-            }}
+            onChange={(event) => setTestType(event.target.value as PairedTestType)}
           >
             {TEST_TYPES.map((value) => (
               <option key={value} value={value}>

@@ -2,22 +2,39 @@
 from __future__ import annotations
 
 import math
+from statistics import mean
 from typing import Any
 
 from app.backend.app.i18n import translate
 from app.backend.app.schemas.api import (
+    DescriptiveTrimmedResult,
     ObservedResultsContinuous,
     ObservedResultsRanked,
+    ObservedResultsResponse,
     ResultsResponse,
 )
 from app.backend.app.stats.bootstrap_permutation import bootstrap_permutation_test
 from app.backend.app.stats.equivalence import tost_equivalence_test
 from app.backend.app.stats.mann_whitney import mann_whitney_u_test
 from app.backend.app.stats.quantile_te import quantile_treatment_effect_test
-from app.backend.app.stats.student_t import t_cdf, t_ppf
-from app.backend.app.stats.trimmed_t import trimmed_means_t_test
+from app.backend.app.stats.student_t import t_cdf, t_ppf, t_sf
+from app.backend.app.stats.trimmed_t import trimmed_means_t_test, trimmed_sample
 
-from .common import _bounded_probability, _degenerate_response, _verdict, _welch_df
+from .common import (
+    _bounded_probability,
+    _degenerate_response,
+    _relative_change_pct,
+    _verdict,
+    _welch_df,
+)
+
+
+def _degenerate_location_response(metric_type: str, ci_level: float, control: float, treatment: float) -> ResultsResponse:
+    # Equal, nonzero locations still establish a zero relative change when inference is unavailable.
+    return _degenerate_response(
+        metric_type=metric_type, ci_level=ci_level,
+        observed_effect_relative=0.0 if control == treatment and control != 0 else None,
+    )
 
 
 def _continuous_t_response(
@@ -37,26 +54,22 @@ def _continuous_t_response(
     effect = treatment_mean - control_mean
 
     if standard_error == 0:
-        return _degenerate_response(
-            metric_type="continuous",
-            ci_level=1 - alpha,
-        )
+        return _degenerate_location_response("continuous", 1 - alpha, control_mean, treatment_mean)
 
     test_statistic = effect / standard_error
-    p_value = 2 * (1 - t_cdf(abs(test_statistic), degrees_of_freedom))
+    p_value = 2.0 * t_sf(abs(test_statistic), degrees_of_freedom)
     t_critical = t_ppf(1 - alpha / 2, degrees_of_freedom)
     ci_lower = effect - t_critical * standard_error
     ci_upper = effect + t_critical * standard_error
-    relative_effect = (effect / control_mean * 100) if control_mean != 0 else 0.0
     is_significant = p_value < alpha
-    upper_tail = 1.0 - t_cdf(t_critical - abs(test_statistic), degrees_of_freedom)
+    upper_tail = t_sf(t_critical - abs(test_statistic), degrees_of_freedom)
     lower_tail = t_cdf(-t_critical - abs(test_statistic), degrees_of_freedom)
     power_achieved = upper_tail + lower_tail
 
     return ResultsResponse(
         metric_type="continuous",
         observed_effect=round(effect, 4),
-        observed_effect_relative=round(relative_effect, 2),
+        observed_effect_relative=_relative_change_pct(effect, control_mean),
         ci_lower=round(ci_lower, 4),
         ci_upper=round(ci_upper, 4),
         ci_level=round(1 - alpha, 4),
@@ -114,17 +127,16 @@ def _analyze_equivalence(obs: ObservedResultsContinuous | None) -> ResultsRespon
     )
     if result is None:
         # Zero standard error in both arms: the TOST statistic is undefined.
-        return _degenerate_response(metric_type="equivalence", ci_level=1 - 2 * obs.alpha)
+        return _degenerate_location_response("equivalence", 1 - 2 * obs.alpha, obs.control_mean, obs.treatment_mean)
 
     effect = result["effect"]
-    relative_effect = (effect / obs.control_mean * 100) if obs.control_mean != 0 else 0.0
     is_equivalent = result["is_equivalent"]
     cohens_d = result.get("cohens_d")
 
     return ResultsResponse(
         metric_type="equivalence",
         observed_effect=round(effect, 4),
-        observed_effect_relative=round(relative_effect, 2),
+        observed_effect_relative=_relative_change_pct(effect, obs.control_mean),
         ci_lower=round(result["ci_lower"], 4),
         ci_upper=round(result["ci_upper"], 4),
         ci_level=round(result["ci_level"], 4),
@@ -178,18 +190,17 @@ def _analyze_mann_whitney(obs: ObservedResultsRanked | None) -> ResultsResponse:
 
     result = mann_whitney_u_test(obs.control_values, obs.treatment_values, obs.alpha)
     if result is None:
-        # Every observation tied across both arms (or an empty arm): no rank signal.
-        return _degenerate_response(metric_type="mann_whitney", ci_level=1 - obs.alpha)
+        # Validated arms are nonempty, so every observation is tied here.
+        return _degenerate_location_response("mann_whitney", 1 - obs.alpha, obs.control_values[0], obs.treatment_values[0])
 
     shift = result["hodges_lehmann_shift"]
     control_median = result["control_median"]
-    relative_effect = (shift / control_median * 100) if control_median != 0 else 0.0
     is_significant = result["is_significant"]
 
     return ResultsResponse(
         metric_type="mann_whitney",
         observed_effect=round(shift, 4),
-        observed_effect_relative=round(relative_effect, 2),
+        observed_effect_relative=_relative_change_pct(shift, control_median),
         ci_lower=round(result["ci_lower"], 4),
         ci_upper=round(result["ci_upper"], 4),
         ci_level=round(result["ci_level"], 4),
@@ -245,14 +256,13 @@ def _analyze_bootstrap(obs: ObservedResultsRanked | None) -> ResultsResponse:
 
     effect = result["observed_diff"]
     control_mean = result["control_mean"]
-    relative_effect = (effect / control_mean * 100) if control_mean != 0 else 0.0
     is_significant = result["is_significant"]
     cohens_d = result["cohens_d"]
 
     return ResultsResponse(
         metric_type="bootstrap",
         observed_effect=round(effect, 4),
-        observed_effect_relative=round(relative_effect, 2),
+        observed_effect_relative=_relative_change_pct(effect, control_mean),
         ci_lower=round(result["ci_lower"], 4),
         ci_upper=round(result["ci_upper"], 4),
         ci_level=round(result["ci_level"], 4),
@@ -303,13 +313,12 @@ def _analyze_quantile(obs: ObservedResultsRanked | None) -> ResultsResponse:
 
     effect = result["observed_diff"]
     control_quantile = result["control_quantile"]
-    relative_effect = (effect / control_quantile * 100) if control_quantile != 0 else 0.0
     is_significant = result["is_significant"]
 
     return ResultsResponse(
         metric_type="quantile",
         observed_effect=round(effect, 4),
-        observed_effect_relative=round(relative_effect, 2),
+        observed_effect_relative=_relative_change_pct(effect, control_quantile),
         ci_lower=round(result["ci_lower"], 4),
         ci_upper=round(result["ci_upper"], 4),
         ci_level=round(result["ci_level"], 4),
@@ -345,25 +354,38 @@ def _interpretation_quantile(result: dict[str, Any]) -> str:
     )
 
 
-def _analyze_trimmed_t(obs: ObservedResultsRanked | None) -> ResultsResponse:
+def _analyze_trimmed_t(obs: ObservedResultsRanked | None) -> ObservedResultsResponse:
     if obs is None:
         raise ValueError("ranked observations are required")
 
     result = trimmed_means_t_test(obs.control_values, obs.treatment_values, obs.trim, obs.alpha)
     if result is None:
-        # An effective per-arm size below 2, or zero Winsorized variance (constant arms): the
-        # parametric trimmed-mean test has no standard error and is not evaluable.
-        return _degenerate_response(metric_type="trimmed_t", ci_level=1 - obs.alpha)
+        control = trimmed_sample(obs.control_values, int(len(obs.control_values) * obs.trim))
+        treatment = trimmed_sample(obs.treatment_values, int(len(obs.treatment_values) * obs.trim))
+        control_mean = mean(control)
+        effect = mean(treatment) - control_mean
+        return DescriptiveTrimmedResult(
+            metric_type="trimmed_t",
+            observed_effect=round(effect, 4),
+            observed_effect_relative=_relative_change_pct(effect, control_mean),
+            ci_level=round(1 - obs.alpha, 4),
+            ci_lower=None, ci_upper=None, p_value=None, test_statistic=None,
+            is_significant=None, power_achieved=None,
+            verdict=translate(
+                "results.verdict.trimmed_t_insufficient" if min(len(control), len(treatment)) < 2
+                else "results.verdict.degenerate"
+            ),
+            interpretation=translate("results.interpretation.trimmed_t_descriptive", {"effect": f"{effect:+.4f}"}),
+        )
 
     effect = result["observed_diff"]
     control_trimmed_mean = result["control_trimmed_mean"]
-    relative_effect = (effect / control_trimmed_mean * 100) if control_trimmed_mean != 0 else 0.0
     is_significant = result["is_significant"]
 
     return ResultsResponse(
         metric_type="trimmed_t",
         observed_effect=round(effect, 4),
-        observed_effect_relative=round(relative_effect, 2),
+        observed_effect_relative=_relative_change_pct(effect, control_trimmed_mean),
         ci_lower=round(result["ci_lower"], 4),
         ci_upper=round(result["ci_upper"], 4),
         ci_level=round(result["ci_level"], 4),

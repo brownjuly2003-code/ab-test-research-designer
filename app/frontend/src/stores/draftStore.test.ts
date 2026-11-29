@@ -65,6 +65,25 @@ describe("draftStore", () => {
     expect(useDraftStore.getState().draft.project.project_name).toBe("Recovered draft");
   });
 
+  it.each([
+    { request: { metric_type: "binary" }, analysis: null },
+    { analysis: { metric_type: "binary" } },
+    { request: {}, analysis: {} }
+  ])("recovers the rest of a browser draft with an incomplete observed-results record %#", async (observed_results) => {
+    const draft = cloneInitialState();
+    draft.project.project_name = "Recovered experiment";
+    const stored = JSON.stringify({ ...draft, additional_context: { llm_context: "Research notes", observed_results } });
+    localStorage.setItem(browserDraftStorageKey, stored);
+
+    const { readDraftBootstrap } = await loadDraftStore();
+    const recovered = readDraftBootstrap();
+    expect(recovered.restored).toBe(true);
+    expect(recovered.form.project.project_name).toBe("Recovered experiment");
+    expect(recovered.form.additional_context.llm_context).toBe("Research notes");
+    expect(recovered.form.additional_context.observed_results).toBeUndefined();
+    expect(localStorage.getItem(browserDraftStorageKey)).toBe(stored);
+  });
+
   it("cleans up corrupted storage payloads and surfaces a restore warning", async () => {
     const removeItemSpy = vi.spyOn(Storage.prototype, "removeItem");
     window.localStorage.setItem(browserDraftStorageKey, "{broken-json");

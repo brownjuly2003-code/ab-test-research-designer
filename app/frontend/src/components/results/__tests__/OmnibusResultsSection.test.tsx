@@ -6,6 +6,36 @@ import OmnibusResultsSection, { parseGroups } from "../OmnibusResultsSection";
 import i18n from "../../../i18n";
 import { changeValue, click, findButton, flushEffects, renderIntoDocument } from "../../../test/dom";
 
+const groupsInput = [
+  "5.1 4.8 6.2 5.5 4.9 5.7 6.0 5.3",
+  "6.5 7.1 6.8 7.4 6.9 7.7 6.2 7.0 7.3",
+  "5.9 6.3 6.7 5.5 6.1 6.4 7.2"
+].join("\n");
+const welchResult = {
+  test_type: "welch_anova", test_statistic: 20.6234, df_numerator: 2, df_denominator: 13.2251,
+  p_value: 0.000086, is_significant: true, effect_size: 0.6578, effect_size_label: "eta squared (η²)",
+  num_groups: 3, n_total: 24,
+  group_summaries: [
+    { n: 8, mean: 5.4375, std: 0.5069, median: null, mean_rank: null },
+    { n: 9, mean: 6.9889, std: 0.4595, median: null, mean_rank: null },
+    { n: 7, mean: 6.3, std: 0.5508, median: null, mean_rank: null }
+  ],
+  verdict: "At least one group differs at alpha=0.050",
+  interpretation: "Welch's ANOVA F 20.6234 on 2 and 13.2251 degrees of freedom..."
+};
+const kruskalResult = {
+  test_type: "kruskal_wallis", test_statistic: 15.3559, df_numerator: 2, df_denominator: null,
+  p_value: 0.000463, is_significant: true, effect_size: 0.6676, effect_size_label: "epsilon squared (ε²)",
+  num_groups: 3, n_total: 24,
+  group_summaries: [
+    { n: 8, median: 5.4, mean_rank: 5.375 },
+    { n: 9, median: 7, mean_rank: 18.8333 },
+    { n: 7, median: 6.3, mean_rank: 12.5 }
+  ],
+  verdict: "At least one group differs at alpha=0.050",
+  interpretation: "Kruskal–Wallis H 15.3559 on 2 degrees of freedom..."
+};
+
 describe("parseGroups", () => {
   it("parses one group per line into numeric arrays", () => {
     expect(parseGroups("1 2 3\n4,5,6")).toEqual([
@@ -44,33 +74,14 @@ describe("OmnibusResultsSection", () => {
   });
 
   it("posts the parsed groups and renders the Welch result with a per-group summary", async () => {
-    const response = {
-      test_type: "welch_anova",
-      test_statistic: 20.6234,
-      df_numerator: 2,
-      df_denominator: 13.2251,
-      p_value: 0.000086,
-      is_significant: true,
-      effect_size: 0.6578,
-      effect_size_label: "eta squared (η²)",
-      num_groups: 3,
-      n_total: 24,
-      group_summaries: [
-        { n: 8, mean: 5.4375, std: 0.5069, median: null, mean_rank: null },
-        { n: 9, mean: 6.9889, std: 0.4595, median: null, mean_rank: null },
-        { n: 7, mean: 6.3, std: 0.5508, median: null, mean_rank: null }
-      ],
-      verdict: "At least one group differs at alpha=0.050",
-      interpretation: "Welch's ANOVA F 20.6234 on 2 and 13.2251 degrees of freedom..."
-    };
-    const fetchMock = vi.fn(async (..._args: unknown[]) => ({ ok: true, json: async () => response }));
+    const fetchMock = vi.fn(async (..._args: unknown[]) => ({ ok: true, json: async () => welchResult }));
     vi.stubGlobal("fetch", fetchMock);
 
     const view = await renderIntoDocument(<OmnibusResultsSection />);
     try {
       await flushEffects();
       const textarea = view.container.querySelector("textarea") as HTMLTextAreaElement;
-      await changeValue(textarea, "5.1 4.8 6.2 5.5\n6.5 7.1 6.8 7.4\n5.9 6.3 6.7 5.5");
+      await changeValue(textarea, groupsInput);
 
       await click(findButton(view.container, "Run omnibus test"));
       await flushEffects();
@@ -81,7 +92,7 @@ describe("OmnibusResultsSection", () => {
       const body = JSON.parse(String(requestInit.body));
       expect(body.test_type).toBe("welch_anova");
       expect(body.groups).toHaveLength(3);
-      expect(body.groups[0]).toHaveLength(4);
+      expect(body.groups.map((group: number[]) => group.length)).toEqual([8, 9, 7]);
       expect(body.alpha).toBe(0.05);
 
       expect(view.container.textContent).toContain("At least one group differs");
@@ -89,6 +100,86 @@ describe("OmnibusResultsSection", () => {
       // per-group summary table rendered (mean column value, formatStat 4 sig figs: 5.4375 -> "5.438")
       expect(view.container.querySelector("table")).not.toBeNull();
       expect(view.container.textContent).toContain("5.438");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { method: welchResult, alpha: 0.05, p: 0.0499999, significant: true, expected: "0.0499999" },
+    { method: kruskalResult, alpha: 0.01, p: 0.0100001, significant: false, expected: "0.0100001" },
+    { method: welchResult, alpha: 0.01, p: 0.01, significant: true, expected: "< 0.01" },
+    { method: kruskalResult, alpha: 0.01, p: 0.01, significant: false, expected: "≥ 0.01" },
+  ])("shows $expected in the $method.test_type p-value card", async ({ method, alpha, p, significant, expected }) => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      ...method, p_value: p, is_significant: significant
+    })));
+    const view = await renderIntoDocument(<OmnibusResultsSection />);
+    try {
+      await changeValue(view.container.querySelector("select")!, method.test_type);
+      await changeValue(view.container.querySelector("textarea")!, groupsInput);
+      await changeValue(view.container.querySelector<HTMLInputElement>("#omnibus-alpha")!, String(alpha));
+      await click(findButton(view.container, "Run omnibus test"));
+      const label = Array.from(view.container.querySelectorAll(".card > strong"))
+        .find(element => element.textContent === i18n.t("results.omnibusResults.results.pValue"));
+      expect(label?.nextElementSibling?.textContent).toBe(expected);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { issue: "wrong method", valid: welchResult, invalid: kruskalResult },
+    { issue: "missing summaries", valid: welchResult, invalid: { ...welchResult, group_summaries: null } },
+    { issue: "missing Welch denominator", valid: welchResult, invalid: { ...welchResult, df_denominator: null } },
+    { issue: "swapped group sizes", valid: welchResult, invalid: {
+      ...welchResult, group_summaries: [welchResult.group_summaries[1], welchResult.group_summaries[0], welchResult.group_summaries[2]]
+    } },
+    { issue: "wrong sample total", valid: kruskalResult, invalid: { ...kruskalResult, n_total: 23 } },
+    { issue: "Welch summaries for a rank test", valid: kruskalResult, invalid: { ...kruskalResult, group_summaries: welchResult.group_summaries } },
+    { issue: "out-of-range p-value", valid: kruskalResult, invalid: { ...kruskalResult, p_value: 1.1 } }
+  ])("rejects $issue and renders the correct summaries on retry", async ({ valid, invalid }) => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ ...invalid, verdict: "Unexpected result" }))
+      .mockResolvedValueOnce(Response.json(valid)));
+    const view = await renderIntoDocument(<OmnibusResultsSection />);
+    try {
+      await changeValue(view.container.querySelector("select")!, valid.test_type);
+      await changeValue(view.container.querySelector("textarea")!, groupsInput);
+      const run = findButton(view.container, "Run omnibus test");
+      await click(run);
+      expect(view.container.querySelector("table")).toBeNull();
+      expect(view.container.querySelector(".error")?.textContent).toContain("Analysis is unavailable");
+      expect(view.container.textContent).not.toContain("Unexpected result");
+      await click(run);
+      expect(view.container.querySelector(".error")).toBeNull();
+      expect(view.container.textContent).toContain(valid.verdict);
+      const cells = view.container.querySelectorAll("tbody tr:first-child td");
+      const expected = valid.test_type === "welch_anova" ? ["1", "8", "5.438", "0.5069"] : ["1", "8", "5.4", "5.375"];
+      expect(Array.from(cells, cell => cell.textContent)).toEqual(expected);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { method: welchResult, denominator: 2, summary: { n: 2, mean: 0, std: 0 }, spread: "0" },
+    { method: kruskalResult, denominator: null, summary: { n: 2, median: 0, mean_rank: 2.5 }, spread: "2.5" }
+  ])("displays zero effect for identical groups with $method.test_type", async ({ method, denominator, summary, spread }) => {
+    const result = {
+      ...method, test_statistic: 0, effect_size: 0, p_value: 1, is_significant: false,
+      df_numerator: 1, df_denominator: denominator, n_total: 4, num_groups: 2, group_summaries: [summary, summary],
+      verdict: "No significant difference between groups", interpretation: "Identical samples"
+    };
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(result)));
+    const view = await renderIntoDocument(<OmnibusResultsSection />);
+    try {
+      await changeValue(view.container.querySelector("select")!, method.test_type);
+      await changeValue(view.container.querySelector("textarea")!, "-0.00001 0.00001\n-0.00001 0.00001");
+      await click(findButton(view.container, "Run omnibus test"));
+      expect(view.container.textContent).toContain(result.verdict);
+      expect(Array.from(view.container.querySelectorAll("tbody tr:first-child td"), cell => cell.textContent))
+        .toEqual(["1", "2", "0", spread]);
     } finally {
       await view.unmount();
     }

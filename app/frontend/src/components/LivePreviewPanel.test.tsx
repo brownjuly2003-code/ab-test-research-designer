@@ -26,6 +26,43 @@ function makeResult(overrides: Partial<Record<string, unknown>> = {}): Calculati
 }
 
 describe("LivePreviewPanel", () => {
+  it("shows the sequential maximum when the plan has interim looks", async () => {
+    const view = await renderIntoDocument(
+      <LivePreviewPanel
+        result={makeResult({
+          sequential_adjusted_sample_size: 3093,
+          sequential_total_sample_size: 6186,
+          sequential_duration_days: 13
+        })}
+        isLoading={false}
+        error={null}
+      />
+    );
+
+    try {
+      const text = view.container.textContent ?? "";
+      expect(text).toContain("3,093");
+      expect(text).not.toContain("2,980");
+      expect(text).toContain("13 days");
+      expect(text).toContain("sequential maximum");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps the fixed-horizon numbers without interim looks", async () => {
+    const view = await renderIntoDocument(<LivePreviewPanel result={makeResult()} isLoading={false} error={null} />);
+
+    try {
+      const text = view.container.textContent ?? "";
+      expect(text).toContain("2,980");
+      expect(text).toContain("12 days");
+      expect(text).not.toContain("sequential maximum");
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it("renders a cluster design-effect badge when a cluster design is planned", async () => {
     const view = await renderIntoDocument(
       <LivePreviewPanel

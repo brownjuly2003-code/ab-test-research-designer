@@ -63,6 +63,23 @@ export async function flushLazy(): Promise<void> {
   }
 }
 
+// Wait for an element that mounts asynchronously (e.g. a lazy() chunk behind Suspense) until a
+// wall-clock deadline. A fixed iteration budget runs out on a loaded machine before the chunk is
+// transformed and imported. Returns null at the deadline so callers keep their own error message.
+export async function waitForSelector(selector: string, timeoutMs = 10_000): Promise<Element | null> {
+  const deadline = Date.now() + timeoutMs;
+  let element = document.querySelector(selector);
+
+  while (element === null && Date.now() < deadline) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    element = document.querySelector(selector);
+  }
+
+  return element;
+}
+
 export function findButton(container: HTMLElement, label: string): HTMLButtonElement {
   const button = Array.from(container.querySelectorAll("button")).find(
     (candidate) => candidate.textContent?.trim() === label

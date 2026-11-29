@@ -1,0 +1,109 @@
+{
+  "metadata": {
+    "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
+    "dbt_version": "1.11.6",
+    "generated_at": "2026-08-22T12:00:00Z"
+  },
+  "nodes": {
+    "seed.analytics.orders": {
+      "database": "analytics",
+      "schema": "main",
+      "name": "orders",
+      "resource_type": "seed",
+      "package_name": "analytics",
+      "path": "orders.csv",
+      "original_file_path": "seeds/orders.csv",
+      "unique_id": "seed.analytics.orders",
+      "fqn": [
+        "analytics",
+        "orders"
+      ],
+      "alias": "orders",
+      "checksum": {
+        "name": "sha256",
+        "checksum": "fixture-checksum"
+      },
+      "root_path": "C:\\dbt\\analytics",
+      "depends_on": {
+        "macros": []
+      }
+    }
+  },
+  "sources": {},
+  "macros": {},
+  "docs": {},
+  "exposures": {},
+  "metrics": {
+    "metric.analytics.conversion_rate": {
+      "name": "conversion_rate",
+      "resource_type": "metric",
+      "package_name": "analytics",
+      "path": "metrics.yml",
+      "original_file_path": "models/metrics.yml",
+      "unique_id": "metric.analytics.conversion_rate",
+      "fqn": [
+        "analytics",
+        "conversion_rate"
+      ],
+      "description": "Completed orders divided by sessions.",
+      "label": "Conversion rate",
+      "type": "simple",
+      "type_params": {
+        "measure": {
+          "name": "completed_orders"
+        }
+      },
+      "filter": {
+        "where_filters": [
+          {
+            "where_sql_template": "{{ Dimension('order__is_valid') }} = true"
+          }
+        ]
+      },
+      "time_granularity": "day",
+      "group": "growth",
+      "depends_on": {
+        "macros": [],
+        "nodes": [
+          "seed.analytics.orders"
+        ]
+      }
+    }
+  },
+  "groups": {
+    "group.analytics.growth": {
+      "name": "growth",
+      "resource_type": "group",
+      "package_name": "analytics",
+      "path": "groups.yml",
+      "original_file_path": "models/groups.yml",
+      "unique_id": "group.analytics.growth",
+      "owner": {
+        "name": "Growth Analytics",
+        "email": "analytics@example.com"
+      }
+    }
+  },
+  "selectors": {},
+  "disabled": {},
+  "parent_map": {
+    "metric.analytics.conversion_rate": [
+      "seed.analytics.orders"
+    ],
+    "seed.analytics.orders": []
+  },
+  "child_map": {
+    "metric.analytics.conversion_rate": [],
+    "seed.analytics.orders": [
+      "metric.analytics.conversion_rate"
+    ]
+  },
+  "group_map": {
+    "group.analytics.growth": [
+      "metric.analytics.conversion_rate"
+    ]
+  },
+  "saved_queries": {},
+  "semantic_models": {},
+  "unit_tests": {}
+}

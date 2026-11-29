@@ -64,22 +64,18 @@ def benjamini_hochberg(pvalues: list[float], q: float = 0.05) -> dict[str, Any]:
     order = sorted(range(m), key=lambda i: pvalues[i])
     sorted_p = [pvalues[i] for i in order]
 
-    # Step-up: the largest rank k (1-based) whose p-value clears the (k/m)q critical line.
-    threshold_rank = 0
-    for k in range(m, 0, -1):
-        if sorted_p[k - 1] <= (k / m) * q:
-            threshold_rank = k
-            break
-    critical_value = sorted_p[threshold_rank - 1] if threshold_rank > 0 else 0.0
-
     # Adjusted p-values: running minimum of (m/k)*p(k) from the tail toward the head, clamped to 1.
     adjusted_sorted = [0.0] * m
     running_min = 1.0
     for k in range(m, 0, -1):
-        running_min = min(running_min, min(1.0, sorted_p[k - 1] * m / k))
+        # Scale the input float's exact ratio so only the final division rounds.
+        numerator, denominator = sorted_p[k - 1].as_integer_ratio()
+        running_min = min(running_min, (numerator * m) / (denominator * k))
         adjusted_sorted[k - 1] = running_min
 
-    rejected_sorted = [rank <= threshold_rank for rank in range(1, m + 1)]
+    rejected_sorted = [p <= q for p in adjusted_sorted]
+    threshold_rank = sum(rejected_sorted)
+    critical_value = sorted_p[threshold_rank - 1] if threshold_rank else 0.0
 
     rejected = [False] * m
     adjusted = [0.0] * m
@@ -123,16 +119,9 @@ def holm_bonferroni(pvalues: list[float], alpha: float = 0.05) -> dict[str, Any]
         running_max = max(running_max, min(1.0, sorted_p[k - 1] * (m - k + 1)))
         adjusted_sorted[k - 1] = running_max
 
-    # Step-down: reject the leading run that clears alpha/(m-k+1); the first failure stops the run.
-    threshold_rank = 0
-    for k in range(1, m + 1):
-        if sorted_p[k - 1] <= alpha / (m - k + 1):
-            threshold_rank = k
-        else:
-            break
-    critical_value = sorted_p[threshold_rank - 1] if threshold_rank > 0 else 0.0
-
-    rejected_sorted = [rank <= threshold_rank for rank in range(1, m + 1)]
+    rejected_sorted = [p <= alpha for p in adjusted_sorted]
+    threshold_rank = sum(rejected_sorted)
+    critical_value = sorted_p[threshold_rank - 1] if threshold_rank else 0.0
 
     rejected = [False] * m
     adjusted = [0.0] * m

@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.backend.app.constants import BOT_CONVERSION_EVENT_THRESHOLD
 from app.backend.app.logging_utils import log_event
+from app.backend.app.services.monitoring_plan_service import bind_monitoring_plan
 
 if TYPE_CHECKING:
     from app.backend.app.repository import ProjectRepository
@@ -347,6 +348,8 @@ def _ingest(repository: ProjectRepository, experiment_id: str, batches: Executio
     """Push one demo's batches through the ordinary record_* methods (one transaction each)."""
     if batches.exposures:
         repository.record_exposures(experiment_id, batches.exposures)
+        # As the exposure route does: the seeded demo is a running experiment.
+        bind_monitoring_plan(repository, experiment_id)
     if batches.holdout:
         repository.record_holdout(experiment_id, batches.holdout)
     if batches.identities:

@@ -214,8 +214,8 @@ def test_service_rounds_and_sets_verdict() -> None:
     assert response.is_significant is True
     assert response.verdict == "Association detected"
     assert "Cramér's V" in response.interpretation
-    # rounded to 6 dp for the p-value, 4 dp for chi-square / V
-    assert response.p_value == pytest.approx(0.000045, abs=1e-6)
+    # For two degrees of freedom the survival function is exp(-chi_square / 2).
+    assert response.p_value == pytest.approx(math.exp(-10), abs=1e-11)
     assert response.cramers_v == pytest.approx(0.4082, abs=1e-4)
 
 
@@ -225,6 +225,30 @@ def test_service_degenerate_raises_value_error() -> None:
 
 
 # --- HTTP endpoint ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "method,a,b,alpha,expected_p",
+    [
+        ("chi_square", 2706, 2605, 0.05, 0.04999993148270149),
+        ("chi_square", 3622, 3505, 0.05, 0.05000032223322738),
+        ("g_test", 2014, 1927, 0.05, 0.04999969304426347),
+        ("g_test", 2498, 2401, 0.05, 0.05000046873013878),
+        ("chi_square", 2706, 2605, 0.04999992, 0.04999993148270149),
+    ],
+)
+def test_endpoint_preserves_p_value_near_alpha(method, a, b, alpha, expected_p) -> None:
+    # References use erfc(sqrt(statistic / 2)), the survival function for one degree of freedom.
+    response = TestClient(create_app()).post(
+        "/api/v1/results/categorical",
+        json={"table": [[a, b], [b, a]], "test_type": method, "alpha": alpha},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["is_significant"] is (expected_p < alpha)
+    assert body["p_value"] == pytest.approx(expected_p, abs=5e-11)
+    displayed_p = float(body["interpretation"].split("p-value ")[1].split(";")[0])
+    assert (displayed_p < alpha) if expected_p < alpha else (displayed_p > alpha)
 
 
 def test_endpoint_significant() -> None:
@@ -319,6 +343,15 @@ def test_g_test_matches_scipy_reference(table, g, dof, p) -> None:
     assert result["p_value"] == pytest.approx(p, abs=1e-6)
 
 
+@pytest.mark.parametrize(
+    "table,expected_v",
+    [([[10, 0], [0, 10]], 1.0), ([[15, 5], [5, 15]], 0.5)],
+)
+def test_g_test_reports_cramers_v_from_pearson(table, expected_v) -> None:
+    result = g_test_independence(table)
+    assert result["cramers_v"] == pytest.approx(expected_v)
+
+
 def test_g_test_zero_cell_contributes_nothing() -> None:
     """An empty *cell* (O = 0) is fine — lim_{x->0} x*ln x = 0 — only an empty row/column is degenerate.
     Recompute G from the definition, skipping the zero cell, and confirm the module agrees."""
@@ -382,6 +415,7 @@ def test_endpoint_g_test_returns_g_statistic() -> None:
     assert body["test_type"] == "g_test"
     assert body["chi_square"] == pytest.approx(3.9620, abs=1e-4)
     assert body["p_value"] == pytest.approx(0.411175, abs=1e-6)
+    assert body["cramers_v"] == 0.1054
 
 
 def test_endpoint_g_test_localizes_via_accept_language() -> None:

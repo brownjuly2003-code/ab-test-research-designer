@@ -127,7 +127,7 @@ def fisher_exact_test(
         "treatment_rate": treatment_rate,
         "risk_difference": treatment_rate - control_rate,
         "relative_risk_difference": (
-            (treatment_rate - control_rate) / control_rate if control_rate > 0 else 0.0
+            (treatment_rate - control_rate) / control_rate if control_rate > 0 else None
         ),
         "table_total": total,
     }

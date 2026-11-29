@@ -2,6 +2,8 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
 
 from app.backend.app.compute_admission import (
     ComputeAdmissionController,
@@ -14,6 +16,7 @@ from app.backend.app.compute_admission import (
     estimate_results_cost,
     estimate_survival_cost,
 )
+from app.backend.app.constants import MetricType
 from app.backend.app.errors import ApiError
 from app.backend.app.execution.bucketer import preview_assignment_distribution
 from app.backend.app.execution.experiment_assignment import build_experiment_assignment
@@ -47,6 +50,7 @@ from app.backend.app.schemas.api import (
     MultipleTestingMetricResult,
     MultipleTestingRequest,
     MultipleTestingResponse,
+    ObservedResultsResponse,
     OmnibusResultsRequest,
     OmnibusResultsResponse,
     PairedResultsRequest,
@@ -65,6 +69,7 @@ from app.backend.app.schemas.api import (
 from app.backend.app.services.calculations_service import calculate_experiment_metrics
 from app.backend.app.services.design_service import build_experiment_report
 from app.backend.app.services.monte_carlo_service import simulate_thompson_sampling
+from app.backend.app.services.results.survival import UndefinedSurvivalComparisonError
 from app.backend.app.services.results_service import (
     analyze_categorical_results,
     analyze_omnibus_results,
@@ -125,6 +130,18 @@ def _build_calculation_payload(payload: ExperimentInput) -> CalculationRequest:
                 "read its live delta-method execution stats."
             ),
         )
+    try:
+        return _calculation_request(payload, metric_type)
+    except ValidationError as exc:
+        # CalculationRequest checks cross-field limits that ExperimentInput
+        # cannot mirror without rejecting stored projects (the sequential sizing
+        # domain needs alpha, power, variants_count and n_looks together). Report
+        # them as the 422 /api/v1/calculate returns, not as the generic 400
+        # "Invalid value" production gives a stray ValueError.
+        raise RequestValidationError(exc.errors(include_url=False)) from exc
+
+
+def _calculation_request(payload: ExperimentInput, metric_type: MetricType) -> CalculationRequest:
     return CalculationRequest(
         metric_type=metric_type,
         baseline_value=payload.metrics.baseline_value,
@@ -416,7 +433,7 @@ def create_analysis_router(
             MultipleTestingMetricResult(
                 label=metric.label,
                 p_value=metric.p_value,
-                adjusted_p_value=round(adjusted, 6),
+                adjusted_p_value=adjusted,
                 rejected=rejected,
             )
             for metric, adjusted, rejected in zip(
@@ -429,16 +446,16 @@ def create_analysis_router(
             num_tests=correction["num_tests"],
             num_rejected=correction["num_rejected"],
             threshold_rank=correction["threshold_rank"],
-            critical_value=round(correction["critical_value"], 6),
+            critical_value=correction["critical_value"],
             results=results,
         )
 
     @router.post(
         "/api/v1/results",
-        response_model=ResultsResponse,
+        response_model=ObservedResultsResponse,
         dependencies=[Depends(require_auth)],
     )
-    def results(payload: ResultsRequest, request: Request) -> ResultsResponse:
+    def results(payload: ResultsRequest, request: Request) -> ObservedResultsResponse:
         estimate = estimate_results_cost(payload)
         return _run_with_admission(request, estimate, lambda: analyze_results(payload))
 
@@ -480,7 +497,10 @@ def create_analysis_router(
         payload: SurvivalResultsRequest, request: Request
     ) -> SurvivalResultsResponse:
         estimate = estimate_survival_cost(payload)
-        return _run_with_admission(request, estimate, lambda: analyze_survival_results(payload))
+        try:
+            return _run_with_admission(request, estimate, lambda: analyze_survival_results(payload))
+        except UndefinedSurvivalComparisonError as exc:
+            raise ApiError(str(exc), error_code="bad_request", status_code=400) from exc
 
     @router.post(
         "/api/v1/results/ratio",

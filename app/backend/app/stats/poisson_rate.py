@@ -115,7 +115,7 @@ def poisson_rate_test(
         ci_lower = ci_upper = rate_difference
         power_achieved = 0.0
 
-    relative_effect = (rate_difference / control_rate * 100.0) if control_rate > 0 else 0.0
+    relative_effect = (rate_difference / control_rate * 100.0) if control_rate > 0 else None
 
     return {
         "p_value": p_value,

@@ -539,7 +539,7 @@ describe("test registry — restoreObservedTest", () => {
   });
 
   it("round-trips every button through resolve -> restore for each base plan", () => {
-    const bases: ObservedBaseMetricType[] = ["binary", "continuous", "ratio"];
+    const bases: ObservedBaseMetricType[] = ["binary", "continuous", "ratio", "count"];
     for (const base of bases) {
       for (const button of observedTestButtons(base)) {
         const resolved = resolveEffectiveMetricType(base, button.test);
@@ -548,6 +548,13 @@ describe("test registry — restoreObservedTest", () => {
         const expected: ObservedTestSelection = button.test === "parametric" ? "parametric" : button.test;
         expect(restored).toBe(expected);
       }
+    }
+  });
+
+  it("restores the analyzer used by count plans saved before Poisson became the default", () => {
+    for (const analyzer of ["binary", "fisher_exact", "boschloo_exact", "barnard_exact", "count"] as const) {
+      expect(supportedObservedMetricTypes("count")).toContain(analyzer);
+      expect(resolveEffectiveMetricType("count", restoreObservedTest("count", analyzer))).toBe(analyzer);
     }
   });
 });

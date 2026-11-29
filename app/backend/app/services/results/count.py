@@ -31,12 +31,13 @@ def _analyze_count(obs: ObservedResultsCount | None) -> ResultsResponse:
 
     rate_difference = result["rate_difference"]
     rate_ratio = result["rate_ratio"]
+    relative_effect = result["relative_effect"]
     is_significant = result["is_significant"]
 
     return ResultsResponse(
         metric_type="count",
         observed_effect=round(rate_difference, 6),
-        observed_effect_relative=round(result["relative_effect"], 2),
+        observed_effect_relative=round(relative_effect, 2) if relative_effect is not None else None,
         control_rate=None,
         treatment_rate=None,
         ci_lower=round(result["ci_lower"], 6),

@@ -66,7 +66,7 @@ def create_export_router(
             project = repository.get_project(project_id)
             if project is None:
                 raise HTTPException(status_code=404, detail="Project not found")
-            analysis_run = repository.get_latest_analysis_run(project_id)
+            analysis_run = repository.get_comparison_run(project_id)
             if analysis_run is None:
                 raise HTTPException(status_code=404, detail="Project analysis snapshot not found")
             projects_with_runs.append((project, analysis_run))

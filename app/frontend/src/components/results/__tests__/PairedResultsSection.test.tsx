@@ -6,6 +6,20 @@ import PairedResultsSection from "../PairedResultsSection";
 import i18n from "../../../i18n";
 import { changeValue, click, findButton, flushEffects, renderIntoDocument } from "../../../test/dom";
 
+const wilcoxonResult = {
+  test_type: "wilcoxon", n_pairs: 4, effect: 0.5, effect_label: "Hodges–Lehmann pseudomedian",
+  ci_lower: 0, ci_upper: 1, ci_level: 0.95, p_value: 0.345779, test_statistic: 0, is_significant: false,
+  effect_size: 1, effect_size_label: "rank-biserial correlation", n_zero_differences: 2,
+  verdict: "Wilcoxon result", interpretation: "Two non-zero differences"
+};
+const mcnemarResult = {
+  test_type: "mcnemar", n_pairs: 4, effect: 0.5, effect_label: "marginal proportion difference",
+  ci_lower: 0.010009, ci_upper: 0.989991, ci_level: 0.95, p_value: 0.5, test_statistic: 0,
+  is_significant: false, effect_size: null, effect_size_label: "odds ratio", method: "exact",
+  discordant_positive: 2, discordant_negative: 0, n_discordant: 2,
+  verdict: "McNemar result", interpretation: "Two pairs switched to success"
+};
+
 describe("PairedResultsSection", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("en");
@@ -75,6 +89,89 @@ describe("PairedResultsSection", () => {
       expect(view.container.textContent).toContain("Statistically significant uplift");
       expect(view.container.textContent).toContain("mean difference");
       expect(view.container.textContent).toContain("Cohen's dz");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { issue: "a result from a different method", invalid: mcnemarResult, valid: wilcoxonResult },
+    { issue: "missing statistics", invalid: { test_type: "mcnemar" }, valid: mcnemarResult },
+    { issue: "an invalid p-value", invalid: { ...wilcoxonResult, p_value: -0.1 }, valid: wilcoxonResult },
+    { issue: "a reversed interval", invalid: { ...mcnemarResult, ci_upper: -1 }, valid: mcnemarResult },
+    { issue: "an invalid rank correlation", invalid: { ...wilcoxonResult, effect_size: 1.5 }, valid: wilcoxonResult },
+    { issue: "too many zero differences", invalid: { ...wilcoxonResult, n_zero_differences: 5 }, valid: wilcoxonResult },
+    { issue: "inconsistent discordant counts", invalid: { ...mcnemarResult, n_discordant: 3 }, valid: mcnemarResult }
+  ])("rejects $issue and displays the valid retry", async ({ invalid, valid }) => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ ...invalid, verdict: "Invalid paired result" }))
+      .mockResolvedValueOnce(Response.json(valid)));
+    const view = await renderIntoDocument(<PairedResultsSection />);
+    try {
+      await changeValue(view.container.querySelector("select")!, valid.test_type);
+      await changeValue(view.container.querySelector<HTMLTextAreaElement>("#paired-control")!, "0 0 1 1");
+      await changeValue(view.container.querySelector<HTMLTextAreaElement>("#paired-treatment")!, "1 1 1 1");
+      const run = findButton(view.container, "Run paired test");
+      await click(run);
+      expect(view.container.textContent).not.toContain("Invalid paired result");
+      expect(view.container.querySelector(".error")?.textContent).toContain("Analysis is unavailable");
+      await click(run);
+      expect(view.container.querySelector(".error")).toBeNull();
+      expect(view.container.textContent).toContain(valid.verdict);
+      if (valid.test_type === "mcnemar") {
+        expect(view.container.textContent).toContain("2 / 0 (2)");
+        expect(view.container.textContent).not.toContain("odds ratio");
+      } else {
+        expect(view.container.textContent).toContain("rank-biserial correlation");
+      }
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    {
+      control: "0 1", treatment: "0 1", counts: "0 / 0 (0)",
+      result: { ...mcnemarResult, n_pairs: 2, n_discordant: 0, discordant_positive: 0, effect: 0,
+        ci_lower: 0, ci_upper: 0, p_value: 1, interpretation: "No discordant pairs" }
+    },
+    {
+      control: Array(26).fill(1).join(" "), treatment: Array(26).fill(0).join(" "), counts: "0 / 26 (26)",
+      result: { ...mcnemarResult, method: "chi_square", n_pairs: 26, n_discordant: 26, discordant_positive: 0,
+        discordant_negative: 26, effect: -1, ci_lower: -1, ci_upper: -1, effect_size: 0, test_statistic: 24.0385,
+        p_value: 0.000001, is_significant: true, interpretation: "All 26 pairs switched away" }
+    }
+  ])("renders McNemar discordant counts $counts and the corresponding odds ratio", async ({ control, treatment, counts, result }) => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(result)));
+    const view = await renderIntoDocument(<PairedResultsSection />);
+    try {
+      await changeValue(view.container.querySelector("select")!, "mcnemar");
+      await changeValue(view.container.querySelector<HTMLTextAreaElement>("#paired-control")!, control);
+      await changeValue(view.container.querySelector<HTMLTextAreaElement>("#paired-treatment")!, treatment);
+      await click(findButton(view.container, "Run paired test"));
+      expect(view.container.textContent).toContain(counts);
+      const oddsLabel = Array.from(view.container.querySelectorAll("strong")).find(label => label.textContent === "odds ratio");
+      expect(oddsLabel?.nextElementSibling?.textContent).toBe(result.effect_size === null ? undefined : "0");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    ["10,,30,40", "11,22,,44"],
+    ["10\r\n\r\n30\r\n40", "11\r\n22\r\n\r\n44"],
+    ["10\t\t30\t40", "11\t22\t\t44"],
+    [";20;30", "11;22;"]
+  ])("rejects missing observations even when the remaining lists have equal lengths (%j)", async (control, treatment) => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({}, { status: 422 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const view = await renderIntoDocument(<PairedResultsSection />);
+    try {
+      await changeValue(view.container.querySelector<HTMLTextAreaElement>("#paired-control")!, control);
+      await changeValue(view.container.querySelector<HTMLTextAreaElement>("#paired-treatment")!, treatment);
+      await click(findButton(view.container, "Run paired test"));
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(view.container.querySelector(".error")?.textContent).toContain("empty cells or rows");
     } finally {
       await view.unmount();
     }

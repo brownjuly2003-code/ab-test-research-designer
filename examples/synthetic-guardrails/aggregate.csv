@@ -1,0 +1,2 @@
+control_users,control_conversions,treatment_users,treatment_conversions,refund_control_conversions,refund_treatment_conversions,support_contact_control_conversions,support_contact_treatment_conversions
+2000,240,2000,270,10,40,100,110

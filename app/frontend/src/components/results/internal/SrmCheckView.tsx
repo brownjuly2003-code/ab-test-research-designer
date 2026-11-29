@@ -44,7 +44,7 @@ export default function SrmCheckView({
           <div style={{ display: "grid", gap: "6px" }}>
             <strong>{srmResult.is_srm ? t("results.srmCheck.detected") : t("results.srmCheck.notDetected")}</strong>
             <span>{srmResult.verdict}</span>
-            <span>{t("results.srmCheck.chiSquare", { chiSquare: formatStat(srmResult.chi_square), pValue: formatPValue(srmResult.p_value) })}</span>
+            <span>{t("results.srmCheck.chiSquare", { chiSquare: formatStat(srmResult.chi_square), pValue: formatPValue(srmResult.p_value, "comparison") })}</span>
             {srmResult.is_srm ? <span>{t("results.srmCheck.expectedObserved", { expected: srmResult.expected_counts.map((count) => Math.round(count)).join(", "), observed: srmResult.observed_counts.join(", ") })}</span> : null}
           </div>
         </div>

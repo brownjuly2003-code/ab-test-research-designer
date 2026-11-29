@@ -39,6 +39,14 @@ export type ApiBlobRequestOptions = {
   fallbackFilename: string;
 };
 
+export type ApiBinaryJsonRequestOptions = {
+  body: Blob;
+  headers?: Record<string, string>;
+  auth?: ApiAuthMode;
+  signal?: AbortSignal;
+  errorFallback: string;
+};
+
 function readApiSessionToken(): string {
   const storage = typeof globalThis !== "undefined" ? globalThis.sessionStorage : undefined;
   if (!storage) {
@@ -242,25 +250,38 @@ async function readJson<T>(response: Response): Promise<T> {
   return data;
 }
 
-function getErrorMessage(payload: ApiErrorResponse, response: Response, fallback: string): string {
+export class ApiConnectionError extends TypeError {}
+
+export class ApiFallbackError extends Error {
+  readonly code?: string;
+
+  constructor(fallback: string, code?: string) {
+    super();
+    this.code = code;
+    this.message = this.formatMessage(fallback);
+  }
+
+  formatMessage(fallback: string): string {
+    return this.code ? `${fallback} (${this.code})` : fallback;
+  }
+}
+
+function getResponseError(payload: ApiErrorResponse | null, response: Response, fallback: string): Error {
   const retryAfter = response.headers.get("Retry-After")?.trim();
-  if (payload.error_code === "rate_limited" || payload.error_code === "auth_rate_limited") {
+  if (payload?.error_code === "rate_limited" || payload?.error_code === "auth_rate_limited") {
     const detail = typeof payload.detail === "string" && payload.detail.length > 0 ? payload.detail : "Too many requests";
-    return retryAfter ? `${detail}. Retry after ${retryAfter}s.` : detail;
+    return new Error(retryAfter ? `${detail}. Retry after ${retryAfter}s.` : detail);
   }
-  if (payload.error_code === "request_body_too_large") {
+  if (payload?.error_code === "request_body_too_large") {
     if (typeof payload.detail === "string" && payload.detail.length > 0) {
-      return `${payload.detail}. Reduce the payload size or raise the backend limit.`;
+      return new Error(`${payload.detail}. Reduce the payload size or raise the backend limit.`);
     }
-    return "Request payload is too large for the current backend limit.";
+    return new Error("Request payload is too large for the current backend limit.");
   }
-  if (typeof payload.detail === "string") {
-    return payload.detail;
+  if (typeof payload?.detail === "string" && payload.detail.trim()) {
+    return new Error(payload.detail);
   }
-  if (typeof payload.error_code === "string" && payload.error_code.length > 0) {
-    return `${fallback} (${payload.error_code})`;
-  }
-  return fallback;
+  return new ApiFallbackError(fallback, typeof payload?.error_code === "string" ? payload.error_code : undefined);
 }
 
 /**
@@ -291,11 +312,19 @@ export async function apiJsonRequest<T>(path: string, options: ApiJsonRequestOpt
     init.body = typeof body === "string" ? body : JSON.stringify(body);
   }
 
-  const response = await fetch(apiUrl(path), init);
-  const data = await readJson<T & ApiErrorResponse>(response);
+  const url = apiUrl(path);
+  let response: Response;
+  let data: T & ApiErrorResponse;
+  try {
+    response = await fetch(url, init);
+    data = await readJson<T & ApiErrorResponse>(response);
+  } catch (error) {
+    if (error instanceof TypeError) throw new ApiConnectionError(error.message);
+    throw error;
+  }
 
   if (!response.ok) {
-    throw new Error(getErrorMessage(data, response, errorFallback));
+    throw getResponseError(data, response, errorFallback);
   }
 
   return data;
@@ -314,7 +343,7 @@ export async function apiBlobRequest(
 
   if (!response.ok) {
     const data = await response.json().catch(() => ({} as ApiErrorResponse));
-    throw new Error(getErrorMessage(data, response, errorFallback));
+    throw getResponseError(data, response, errorFallback);
   }
 
   const blob = await response.blob();
@@ -322,4 +351,33 @@ export async function apiBlobRequest(
     /filename="([^"]+)"/i.exec(response.headers.get("content-disposition") ?? "")?.[1] ??
     fallbackFilename;
   return { blob, filename };
+}
+
+/** Upload a binary artifact and decode the endpoint's typed JSON response. */
+export async function apiBinaryJsonRequest<T>(
+  path: string,
+  options: ApiBinaryJsonRequestOptions
+): Promise<T> {
+  const {
+    body,
+    headers: extraHeaders = {},
+    auth = "session",
+    signal,
+    errorFallback
+  } = options;
+  const withContentType =
+    "Content-Type" in extraHeaders
+      ? extraHeaders
+      : { "Content-Type": "application/octet-stream", ...extraHeaders };
+  const headers =
+    auth === "admin" ? buildAdminHeaders(withContentType) : buildHeaders(withContentType);
+
+  const response = await fetch(apiUrl(path), { method: "POST", headers, body, signal });
+  const data = await readJson<T & ApiErrorResponse>(response);
+
+  if (!response.ok) {
+    throw getResponseError(data, response, errorFallback);
+  }
+
+  return data;
 }

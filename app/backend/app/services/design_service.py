@@ -11,6 +11,10 @@ from app.backend.app.schemas.report import (
     RisksSection,
     VariantDefinition,
 )
+from app.backend.app.services.calculations_service import (
+    planned_design_size,
+    sequential_plan_note,
+)
 from app.backend.app.stats.binary import calculate_detectable_mde_binary
 from app.backend.app.stats.continuous import calculate_detectable_mde_continuous
 
@@ -117,6 +121,15 @@ def build_experiment_report(
         power=metrics["power"],
     )
 
+    # With interim looks the report quotes the sequential maximum, the size live monitoring
+    # places its looks on; the fixed-horizon numbers stay in the note below and in
+    # ``calculations.results``.
+    planned = planned_design_size(calculation_result)
+    assumptions = list(calculation_result["assumptions"])
+    plan_note = sequential_plan_note(calculation_result)
+    if plan_note is not None:
+        assumptions.append(plan_note)
+
     report = ExperimentReport(
         executive_summary=(
             translate(
@@ -126,18 +139,18 @@ def build_experiment_report(
                     "change_description": hypothesis["change_description"].lower(),
                     "primary_metric_name": metrics["primary_metric_name"],
                     "target_audience": hypothesis["target_audience"],
-                    "estimated_duration_days": calculation_result["results"]["estimated_duration_days"],
-                    "sample_size_per_variant": calculation_result["results"]["sample_size_per_variant"],
+                    "estimated_duration_days": planned["estimated_duration_days"],
+                    "sample_size_per_variant": planned["sample_size_per_variant"],
                 },
             )
         ),
         calculations=CalculationsSection(
-            sample_size_per_variant=calculation_result["results"]["sample_size_per_variant"],
-            total_sample_size=calculation_result["results"]["total_sample_size"],
-            estimated_duration_days=calculation_result["results"]["estimated_duration_days"],
-            assumptions=calculation_result["assumptions"],
+            sample_size_per_variant=planned["sample_size_per_variant"],
+            total_sample_size=planned["total_sample_size"],
+            estimated_duration_days=planned["estimated_duration_days"],
+            assumptions=assumptions,
             design_effect=calculation_result.get("design_effect"),
-            clusters_per_variant=calculation_result.get("clusters_per_variant"),
+            clusters_per_variant=planned["clusters_per_variant"],
         ),
         experiment_design=ExperimentDesignSection(
             variants=variants,
@@ -146,7 +159,7 @@ def build_experiment_report(
             target_audience=hypothesis["target_audience"],
             inclusion_criteria=setup["inclusion_criteria"],
             exclusion_criteria=setup["exclusion_criteria"],
-            recommended_duration_days=calculation_result["results"]["estimated_duration_days"],
+            recommended_duration_days=planned["estimated_duration_days"],
             stopping_conditions=[
                 translate("report.stopping_conditions.planned_duration_reached"),
                 translate("report.stopping_conditions.critical_instrumentation_failure"),

@@ -1,6 +1,6 @@
 import { Suspense, lazy } from "react";
 
-import { t } from "../../../i18n";
+import i18n, { t } from "../../../i18n";
 import type { BanditSimulationResponse } from "../../../lib/api";
 import Icon from "../../Icon";
 import Skeleton from "../../Skeleton";
@@ -55,7 +55,9 @@ export default function BanditView({
     result && result.final_uniform_regret > 0
       ? (result.final_uniform_regret - result.final_bandit_regret) / result.final_uniform_regret
       : null;
-  const bestVariant = result ? variantNames[result.best_arm_index] ?? `#${result.best_arm_index + 1}` : "";
+  const rates = armRates.map(value => Number(value) / 100);
+  const bestRate = result ? rates[result.best_arm_index] : null;
+  const bestVariants = variantNames.filter((_name, index) => rates[index] === bestRate);
 
   return (
     <div className="card">
@@ -70,7 +72,7 @@ export default function BanditView({
               type="number"
               min="0"
               max="100"
-              step="0.1"
+              step="any"
               inputMode="decimal"
               placeholder={t("results.bandit.ratePlaceholder")}
               value={armRates[index] ?? ""}
@@ -85,7 +87,7 @@ export default function BanditView({
             type="number"
             min="10"
             max="5000"
-            step="50"
+            step="1"
             inputMode="numeric"
             value={horizon}
             onChange={(event) => onChangeHorizon(event.target.value)}
@@ -106,7 +108,7 @@ export default function BanditView({
           >
             <Icon name="check" className="icon icon-inline" />
             <div style={{ display: "grid", gap: "6px" }}>
-              <strong>{t("results.bandit.convergesOn", { variant: bestVariant })}</strong>
+              <strong>{t("results.bandit.highestAssumedRate", { variants: new Intl.ListFormat(i18n.resolvedLanguage).format(bestVariants) })}</strong>
               <span>{t("results.bandit.probabilityBest", { percent: formatPercent(result.probability_best_arm) })}</span>
               {regretReduction !== null ? (
                 <span>{t("results.bandit.regretReduction", { percent: formatPercent(regretReduction) })}</span>
@@ -118,7 +120,7 @@ export default function BanditView({
             <ul style={{ listStyle: "none", padding: 0, margin: "var(--space-2) 0 0", display: "grid", gap: "6px" }}>
               {variantNames.map((name, index) => (
                 <li key={name} style={{ display: "flex", justifyContent: "space-between", gap: "var(--space-4)" }}>
-                  <span style={{ fontWeight: index === result.best_arm_index ? 700 : 400 }}>{name}</span>
+                  <span style={{ fontWeight: rates[index] === bestRate ? 700 : 400 }}>{name}</span>
                   <span>{formatPercent(result.arm_allocation[index] ?? 0)}</span>
                 </li>
               ))}

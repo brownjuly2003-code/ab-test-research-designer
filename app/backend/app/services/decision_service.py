@@ -32,6 +32,10 @@ Rule summary (thresholds in ``constants.py`` + policy ``practical_v1`` in
   the effect *size* read early is still winner's-curse-inflated even when its sign is certain.
   When the payload carries no planned size (older designs without sizing), the read is treated as
   the planned one — the pre-guard behavior.
+* **Unavailable sequential boundary**: a multi-look design whose boundary cannot be placed (live
+  stats report ``insufficient_data``, e.g. a stored plan outside the validated sizing domain) gives
+  no alpha guarantee at this read either, so the same anytime-valid rule applies; an unconfirmed
+  significant arm keeps running with a ``sequential_boundary_unavailable`` reason.
 * **Inconclusive** CI that still straddles 0: ``keep_running`` while information is still
   accruing, or ``no_ship`` once a sequential design has reached its planned size.
 
@@ -62,6 +66,13 @@ Confidence = str  # "high" | "medium" | "low"
 
 def _reason(code: str, **params: Any) -> dict[str, Any]:
     return {"code": code, "params": params}
+
+
+def _loss_reason(loss: dict[str, Any]) -> dict[str, Any]:
+    return _reason(
+        "significant_loss", arm=loss["arm"], effect_relative=loss["effect_relative"],
+        effect_absolute=loss["analysis"]["observed_effect"],
+    )
 
 
 def synthesize_decision(
@@ -111,98 +122,104 @@ def synthesize_decision(
         fixed_horizon_fraction is not None
         and fixed_horizon_fraction < DECISION_FIXED_HORIZON_READ_FRACTION
     )
+    # A multi-look design whose boundary could not be placed must not fall back to the plain
+    # z-test: the read's place in the look schedule is unknown, so only the anytime-valid view,
+    # valid under continuous monitoring, may confirm a win or a loss.
+    sequential_unavailable = (
+        sequential.get("status") == "insufficient_data" and int(sequential.get("n_looks") or 1) > 1
+    )
+    anytime_valid_only = early_fixed_horizon_read or sequential_unavailable
     sample_complete = sequential_complete or (
         sequential.get("status") == "fixed_horizon"
         and fixed_horizon_fraction is not None
         and fixed_horizon_fraction >= DECISION_FIXED_HORIZON_READ_FRACTION
     )
 
+    # Both calibrated subjects gate the whole decision at this read. In particular a
+    # significant raw or mSPRT result cannot promote a comparison with a blocked floor.
+    floor_blocked = False
+    for comparison in comparisons:
+        applicability = comparison.get("per_look_applicability") or {}
+        if applicability.get("action") == "block":
+            floor_blocked = True
+            for code in applicability["reason_codes"]:
+                reasons.append(_reason(code, arm=comparison["treatment_index"], floor=applicability["required_floor"]))
     statistical_wins, losses, inconclusive, evaluable = _classify(
-        comparisons, sequential_active, early_fixed_horizon_read
+        [] if floor_blocked else comparisons, sequential_active, anytime_valid_only
     )
-    practical_wins, practical_hold, practical_reject = _split_practical_wins(
-        statistical_wins, policy, sample_complete
-    )
+    decision_status = "evaluable" if evaluable else "not_evaluable"
 
-    # --- No usable data yet -------------------------------------------------------------------
-    if not evaluable:
+    # An unavailable primary has no verdict of its own. A guardrail can still
+    # measure harm on the same participants and must reach the veto below.
+    if not evaluable and not floor_blocked and not guardrail_breaches:
         if exposures_total == 0:
             reasons.append(_reason("no_exposures"))
         else:
             reasons.append(_reason("insufficient_per_arm"))
-        if not policy.get("require_practical_evidence"):
-            reasons.append(_reason("practical_threshold_unavailable"))
         # A blocker can technically co-exist (SRM needs exposures, so in practice it will not),
         # but if one is present it still dominates the verdict.
         verdict = "no_ship" if blockers else "keep_running"
         return _result(
-            experiment_id, verdict, "low", reasons, blockers, policy, practical_wins + practical_hold
+            experiment_id, verdict, "low", reasons, blockers, policy, [],
+            decision_status=decision_status,
         )
 
     # --- SRM blocker dominates a data-bearing readout too -------------------------------------
     if blockers and srm.get("is_srm"):
         reasons.append(_reason("blocked_untrustworthy"))
-        return _result(experiment_id, "no_ship", "low", reasons, blockers, policy, statistical_wins)
+        return _result(experiment_id, "no_ship", "low", reasons, blockers, policy, statistical_wins,
+                       decision_status=decision_status)
+
+    for win in statistical_wins:
+        win["practical"] = evaluate_practical_win(
+            policy=policy, analysis=win["analysis"], sample_complete=sample_complete
+        )
 
     # --- Guardrail breach vetoes a ship: the data is trustworthy, but the treatment significantly
     #     degrades a protected metric, so no positive primary result justifies shipping ----------
     if guardrail_breaches:
         for breach in guardrail_breaches:
-            blockers.append(_reason("guardrail_breach", metric=breach.get("name", "")))
+            blocker = _reason("guardrail_breach", metric=breach.get("name", ""))
+            breached_arms = [
+                comparison["treatment_index"] for comparison in breach.get("comparisons", [])
+                if comparison["status"] == "breached"
+            ]
+            if breached_arms:
+                blocker["params"]["arms"] = breached_arms
+            blockers.append(blocker)
         # A vetoed win is still worth surfacing so the operator sees what the guardrail overrode.
         for win in statistical_wins:
-            reasons.append(
-                _reason(
-                    "significant_win",
-                    arm=win["arm"],
-                    effect_relative=win["effect_relative"],
-                    p_value=win["p_value"],
-                )
-            )
-            _append_practical_reason(reasons, win)
+            _append_win_reasons(reasons, win)
         reasons.append(_reason("guardrail_vetoed"))
-        return _result(experiment_id, "no_ship", "high", reasons, blockers, policy, statistical_wins)
+        return _result(experiment_id, "no_ship", "high", reasons, blockers, policy, statistical_wins,
+                       decision_status=decision_status)
+
+    if floor_blocked:
+        return _result(experiment_id, "keep_running", "low", reasons, blockers, policy, [],
+                       decision_status="not_evaluable")
 
     # --- Ship: at least one boundary-confirmed positive win that clears practical MWE ---------
+    practical_wins, practical_hold, practical_reject = _split_practical_wins(statistical_wins)
     if practical_wins:
         strong = sequential_complete or any(
             win["prob"] is not None and win["prob"] >= DECISION_STRONG_PROBABILITY
             for win in practical_wins
         )
         for win in practical_wins:
-            reasons.append(
-                _reason(
-                    "significant_win",
-                    arm=win["arm"],
-                    effect_relative=win["effect_relative"],
-                    p_value=win["p_value"],
-                )
-            )
-            _append_practical_reason(reasons, win)
+            _append_win_reasons(reasons, win)
             if win["prob"] is not None:
                 reasons.append(_reason("bayesian_win", arm=win["arm"], probability=win["prob"]))
             if sequential_active:
                 reasons.append(_reason("sequential_crossed", arm=win["arm"]))
-            elif early_fixed_horizon_read:
+            elif anytime_valid_only:
                 reasons.append(_reason("anytime_valid_confirmed", arm=win["arm"]))
         # A losing arm alongside a winner is still worth surfacing.
-        for loss in losses:
-            reasons.append(
-                _reason("significant_loss", arm=loss["arm"], effect_relative=loss["effect_relative"])
-            )
+        reasons.extend(_loss_reason(loss) for loss in losses)
         # Surface statistical wins held back only by practical threshold for transparency.
         for held in practical_hold + practical_reject:
-            reasons.append(
-                _reason(
-                    "significant_win",
-                    arm=held["arm"],
-                    effect_relative=held["effect_relative"],
-                    p_value=held["p_value"],
-                )
-            )
-            _append_practical_reason(reasons, held)
+            _append_win_reasons(reasons, held)
         confidence = "high" if strong else "medium"
-        if early_fixed_horizon_read:
+        if anytime_valid_only:
             # Anytime-valid confirms the sign, but an effect size read this early is still
             # winner's-curse-inflated — never report an early ship as "high" confidence.
             confidence = "medium"
@@ -213,19 +230,8 @@ def synthesize_decision(
     # --- Statistical wins present but none clear practical MWE --------------------------------
     if practical_hold or practical_reject:
         for win in practical_hold + practical_reject:
-            reasons.append(
-                _reason(
-                    "significant_win",
-                    arm=win["arm"],
-                    effect_relative=win["effect_relative"],
-                    p_value=win["p_value"],
-                )
-            )
-            _append_practical_reason(reasons, win)
-        for loss in losses:
-            reasons.append(
-                _reason("significant_loss", arm=loss["arm"], effect_relative=loss["effect_relative"])
-            )
+            _append_win_reasons(reasons, win)
+        reasons.extend(_loss_reason(loss) for loss in losses)
         if practical_reject and not practical_hold:
             return _result(
                 experiment_id,
@@ -272,22 +278,19 @@ def synthesize_decision(
             for loss in losses
         )
         for loss in losses:
-            reasons.append(
-                _reason("significant_loss", arm=loss["arm"], effect_relative=loss["effect_relative"])
-            )
-            if early_fixed_horizon_read:
+            reasons.append(_loss_reason(loss))
+            if anytime_valid_only:
                 reasons.append(_reason("anytime_valid_confirmed", arm=loss["arm"]))
         confidence = "high" if strong else "medium"
-        if early_fixed_horizon_read:
+        if anytime_valid_only:
             confidence = "medium"
         return _result(experiment_id, "no_ship", confidence, reasons, blockers, policy, [])
 
     # --- Mixed losses + inconclusive, or purely inconclusive ----------------------------------
-    for loss in losses:
-        reasons.append(
-            _reason("significant_loss", arm=loss["arm"], effect_relative=loss["effect_relative"])
-        )
+    reasons.extend(_loss_reason(loss) for loss in losses)
     for item in inconclusive:
+        lower = item["analysis"].get("ci_lower")
+        upper = item["analysis"].get("ci_upper")
         if item["frequentist_significant"] and sequential_active and not item["sequential_significant"]:
             # Frequentist-significant but the sequential boundary is not crossed yet: the classic
             # "do not peek" case — keep running rather than acting on an unconfirmed crossing.
@@ -307,12 +310,27 @@ def synthesize_decision(
                     information_fraction=fixed_horizon_fraction,
                 )
             )
+        elif (
+            item["frequentist_significant"]
+            and sequential_unavailable
+            and item["always_valid_significant"] is not True
+        ):
+            reasons.append(_reason("sequential_boundary_unavailable", arm=item["arm"]))
+        elif item["bayesian_win_unconfirmed"]:
+            reasons.append(_reason(
+                "bayesian_probability_below_threshold", arm=item["arm"],
+                probability=item["prob"], probability_threshold=DECISION_SHIP_PROBABILITY,
+            ))
+        elif not item["frequentist_significant"] and (lower is None or upper is None or not lower <= 0 <= upper):
+            # The binary pooled z-test and Newcombe interval can disagree near the cutoff.
+            reasons.append(_reason("primary_not_significant", arm=item["arm"], p_value=item["p_value"]))
         else:
             reasons.append(_reason("inconclusive_ci", arm=item["arm"]))
 
     if sequential_complete:
-        # Ran the full planned course and still no detectable effect -> stop, do not ship.
-        reasons.append(_reason("info_fraction_complete_no_effect"))
+        # A significant loss or an unconfirmed signal is different from an undetected effect.
+        has_signal = bool(losses) or any(item["frequentist_significant"] for item in inconclusive)
+        reasons.append(_reason("info_fraction_complete_no_winner" if has_signal else "info_fraction_complete_no_effect"))
         return _result(experiment_id, "no_ship", "medium", reasons, blockers, policy, [])
 
     if sequential_active and info_fraction is not None:
@@ -326,31 +344,33 @@ def synthesize_decision(
 
 def _split_practical_wins(
     statistical_wins: list[dict[str, Any]],
-    policy: dict[str, Any],
-    sample_complete: bool,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Partition statistical wins into practical / uncertain / proven-below-MWE."""
     practical: list[dict[str, Any]] = []
     hold: list[dict[str, Any]] = []
     reject: list[dict[str, Any]] = []
     for win in statistical_wins:
-        analysis = win.get("analysis") or {}
-        evaluation = evaluate_practical_win(
-            policy=policy, analysis=analysis, sample_complete=sample_complete
-        )
-        enriched = {**win, "practical": evaluation}
-        status = evaluation["status"]
+        status = win["practical"]["status"]
         if status in {"met", "unavailable"}:
             # unavailable = no MWE configured → statistical win ships (compat path).
-            practical.append(enriched)
+            practical.append(win)
         elif status == "proven_below":
-            reject.append(enriched)
+            reject.append(win)
         else:
-            hold.append(enriched)
+            hold.append(win)
     return practical, hold, reject
 
 
-def _append_practical_reason(reasons: list[dict[str, Any]], win: dict[str, Any]) -> None:
+def _append_win_reasons(reasons: list[dict[str, Any]], win: dict[str, Any]) -> None:
+    reasons.append(
+        _reason(
+            "significant_win",
+            arm=win["arm"],
+            effect_relative=win["effect_relative"],
+            effect_absolute=win["analysis"]["observed_effect"],
+            p_value=win["p_value"],
+        )
+    )
     practical = win.get("practical") or {}
     status = practical.get("status")
     if status == "met":
@@ -381,15 +401,12 @@ def _append_practical_reason(reasons: list[dict[str, Any]], win: dict[str, Any])
                 ci_upper=practical.get("ci_upper"),
             )
         )
-    elif status == "unavailable" and win.get("practical") is not None:
-        # Only when policy itself has no MWE (compat); omit noise if never evaluated.
-        pass
 
 
 def _classify(
     comparisons: list[dict[str, Any]],
     sequential_active: bool,
-    early_fixed_horizon_read: bool,
+    anytime_valid_only: bool,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Bucket each control-vs-treatment comparison into win / loss / inconclusive.
 
@@ -417,7 +434,7 @@ def _classify(
         # monitoring — may confirm an early result.
         if sequential_active:
             boundary_ok = sequential_significant is True
-        elif early_fixed_horizon_read:
+        elif anytime_valid_only:
             boundary_ok = always_valid_significant is True
         else:
             boundary_ok = True
@@ -439,6 +456,7 @@ def _classify(
         elif significant and effect < 0 and boundary_ok:
             losses.append(record)
         else:
+            record["bayesian_win_unconfirmed"] = significant and effect > 0 and not bayesian_ok
             inconclusive.append(record)
 
     return wins, losses, inconclusive, evaluable
@@ -452,7 +470,11 @@ def _result(
     blockers: list[dict[str, Any]],
     policy: dict[str, Any],
     winning_arms: list[dict[str, Any]],
+    *,
+    decision_status: str = "evaluable",
 ) -> dict[str, Any]:
+    if not policy["require_practical_evidence"]:
+        reasons = [*reasons, _reason("practical_threshold_unavailable")]
     evidence = {
         "policy_version": policy.get("version"),
         "minimum_worthwhile_effect": policy.get("minimum_worthwhile_effect"),
@@ -474,6 +496,7 @@ def _result(
     return {
         "experiment_id": experiment_id,
         "verdict": verdict,
+        "decision_status": decision_status,
         "confidence": confidence,
         "reasons": reasons,
         "blockers": blockers,

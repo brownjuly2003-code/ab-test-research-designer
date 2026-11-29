@@ -41,6 +41,7 @@ export type AnalysisRunSummary = {
 export type ApiKeyCreateRequest = {
   name: string;
   scope: "read" | "write";
+  role?: string | null;
   rate_limit_requests?: number | null;
   rate_limit_window_seconds?: number | null;
 };
@@ -49,6 +50,7 @@ export type ApiKeyCreateResponse = {
   id: string;
   name: string;
   scope: "read" | "write";
+  role?: string | null;
   created_at: string;
   last_used_at?: string | null;
   revoked_at?: string | null;
@@ -71,6 +73,7 @@ export type ApiKeyRecord = {
   id: string;
   name: string;
   scope: "read" | "write";
+  role?: string | null;
   created_at: string;
   last_used_at?: string | null;
   revoked_at?: string | null;
@@ -196,6 +199,8 @@ export type CalculationResponse = {
   sequential_boundaries?: { [key: string]: unknown; }[] | null;
   sequential_inflation_factor?: number | null;
   sequential_adjusted_sample_size?: number | null;
+  sequential_total_sample_size?: number | null;
+  sequential_duration_days?: number | null;
   cuped_std?: number | null;
   cuped_sample_size_per_variant?: number | null;
   cuped_variance_reduction_pct?: number | null;
@@ -219,6 +224,7 @@ export type CalculationSummaryResponse = {
   mde_pct: number;
   mde_absolute: number;
   alpha: number;
+  adjusted_alpha?: number | null;
   power: number;
   planned_test?: string | null;
   equivalence_margin_pct?: number | null;
@@ -330,6 +336,7 @@ export type DecisionPolicySummary = {
 export type DecisionReadoutResponse = {
   experiment_id: string;
   verdict: "ship" | "no_ship" | "keep_running";
+  decision_status: "evaluable" | "not_evaluable";
   confidence: "high" | "medium" | "low";
   reasons?: DecisionReason[];
   blockers?: DecisionReason[];
@@ -340,6 +347,28 @@ export type DecisionReadoutResponse = {
 export type DecisionReason = {
   code: string;
   params?: { [key: string]: unknown; };
+};
+
+export type DescriptiveTrimmedResult = {
+  metric_type: string;
+  observed_effect: number;
+  observed_effect_relative: number | null;
+  control_rate?: number | null;
+  treatment_rate?: number | null;
+  ci_level: number;
+  verdict: string;
+  interpretation: string;
+  lineage?: ResultsLineageDisclosure;
+  effect_size?: number | null;
+  effect_size_label?: string | null;
+  effect_size_ci_lower?: number | null;
+  effect_size_ci_upper?: number | null;
+  ci_lower: null;
+  ci_upper: null;
+  p_value: null;
+  test_statistic: null;
+  is_significant: null;
+  power_achieved: null;
 };
 
 export type DiagnosticsAuthSummary = {
@@ -732,6 +761,7 @@ export type LiveComparison = {
   analysis?: ResultsResponse | null;
   probability_treatment_beats_control?: number | null;
   sequential_significant?: boolean | null;
+  per_look_applicability?: PerLookApplicability | null;
   always_valid?: LiveAlwaysValidBlock | null;
   note?: string | null;
 };
@@ -876,6 +906,7 @@ export type LiveSequentialBlock = {
   total_exposed?: number;
   information_fraction?: number | null;
   current_boundary_z?: number | null;
+  plan_stored?: boolean | null;
   note: string;
 };
 
@@ -1145,6 +1176,83 @@ export type PairedResultsResponse = {
   interpretation: string;
 };
 
+export type PerLookApplicability = {
+  subject: "fixed_horizon" | "obf";
+  status: "within_range" | "below_floor" | "unverified" | "unsupported";
+  action: "allow" | "warn" | "block";
+  reason_codes: ("PER_LOOK_N_BELOW_FLOOR" | "PER_LOOK_EXPECTED_EVENTS_BELOW_FLOOR" | "OUTCOME_CLASS_UNVERIFIED" | "PER_LOOK_DOMAIN_UNSUPPORTED" | "PER_LOOK_FLOOR_UNCONFIRMED")[];
+  domain: string;
+  report_sha256: string;
+  domain_issues: string[];
+  outcome_class: string | null;
+  class_provenance: string;
+  baseline: number | null;
+  baseline_source: "design" | "unavailable";
+  band: ("balanced" | "unequal") | null;
+  allocation_band_assumption: boolean;
+  planned_shares: number[] | null;
+  planned_counts: number[] | null;
+  achieved_counts: number[] | null;
+  required_floor: number | null;
+  required_events_per_arm: PerLookEvents | null;
+  expected_events: PerLookEvents[] | null;
+  actual_events: PerLookEvents[] | null;
+};
+
+export type PerLookEvents = {
+  successes: number;
+  failures: number;
+};
+
+export type PersistedBundleView = {
+  bundle_id: string;
+  verdicts: { [key: string]: string; };
+};
+
+export type PersistedDecisionRequest = {
+  verdict: "ship" | "hold" | "stop";
+  rationale: string;
+};
+
+export type PersistedOverrideRequest = {
+  reason: string;
+};
+
+export type PersistedRunPortfolio = {
+  runs: PersistedRunSummary[];
+};
+
+export type PersistedRunSummary = {
+  run_id: string;
+  protocol_revision_id: string;
+  kind: string;
+  status: string;
+  started_at: string;
+  completed_at: string;
+  sealed_at: string;
+  bundle_id: string;
+  verdicts: { [key: string]: string; };
+};
+
+export type PersistedRunView = {
+  run_id: string;
+  protocol_revision_id: string;
+  kind: string;
+  status: string;
+  started_at: string;
+  completed_at: string;
+  sealed_at: string;
+  protocol: { [key: string]: unknown; };
+  run: { [key: string]: unknown; };
+  sources: { [key: string]: unknown; }[];
+  metrics: { [key: string]: unknown; }[];
+  findings: { [key: string]: unknown; }[];
+  estimates: { [key: string]: unknown; }[];
+  decisions: { [key: string]: unknown; }[];
+  report_available: boolean;
+  bundle: PersistedBundleView;
+};
+
 export type PrePeriodEvent = {
   user_id: string;
   value: number;
@@ -1189,7 +1297,7 @@ export type ProjectComparisonItem = {
   warning_severity: string;
   recommendation_highlights: string[];
   sensitivity?: SensitivityResponse | null;
-  observed_results?: ResultsResponse | null;
+  observed_results?: ResultsResponse | DescriptiveTrimmedResult | null;
 };
 
 export type ProjectComparisonResponse = {
@@ -1328,12 +1436,21 @@ export type ReadinessResponse = {
   status: string;
   generated_at: string;
   checks: ReadinessCheck[];
+  auth_mode: string;
 };
 
 export type RecommendationsSection = {
   before_launch: string[];
   during_test: string[];
   after_test: string[];
+};
+
+export type ResultsLineageDisclosure = {
+  status?: string;
+  origin?: string;
+  is_verifiable_evidence?: boolean;
+  available_references?: ("protocol" | "metric" | "query" | "source" | "runner")[];
+  missing_references?: ("protocol" | "metric" | "query" | "source" | "runner")[];
 };
 
 export type ResultsRequest = {
@@ -1347,22 +1464,23 @@ export type ResultsRequest = {
 export type ResultsResponse = {
   metric_type: string;
   observed_effect: number;
-  observed_effect_relative: number;
+  observed_effect_relative: number | null;
   control_rate?: number | null;
   treatment_rate?: number | null;
-  ci_lower: number;
-  ci_upper: number;
   ci_level: number;
-  p_value: number;
-  test_statistic: number;
-  is_significant: boolean;
-  power_achieved: number;
   verdict: string;
   interpretation: string;
+  lineage?: ResultsLineageDisclosure;
   effect_size?: number | null;
   effect_size_label?: string | null;
   effect_size_ci_lower?: number | null;
   effect_size_ci_upper?: number | null;
+  ci_lower: number;
+  ci_upper: number;
+  p_value: number;
+  test_statistic: number;
+  is_significant: boolean;
+  power_achieved: number;
 };
 
 export type RetentionPurgeRequest = {
@@ -1382,7 +1500,7 @@ export type RisksSection = {
 
 export type SavedObservedResults = {
   request: ResultsRequest;
-  analysis: ResultsResponse;
+  analysis: ResultsResponse | DescriptiveTrimmedResult;
   saved_at?: string | null;
 };
 
@@ -1479,6 +1597,7 @@ export type SurvivalResultsRequest = {
 
 export type SurvivalResultsResponse = {
   chi_square: number;
+  chi_square_unrounded?: number | null;
   degrees_of_freedom: number;
   p_value: number;
   is_significant: boolean;

@@ -31,7 +31,7 @@ import { useAnalysisStore } from "../stores/analysisStore";
 import { useDraftStore } from "../stores/draftStore";
 import { useProjectStore } from "../stores/projectStore";
 import { useWizardStore } from "../stores/wizardStore";
-import { click, findButton, flushEffects, renderIntoDocument } from "../test/dom";
+import { click, findButton, flushEffects, renderIntoDocument, waitForSelector } from "../test/dom";
 import WizardPanel from "./WizardPanel";
 import WizardReviewStep from "./WizardReviewStep";
 
@@ -249,13 +249,8 @@ describe("Wizard snapshots", () => {
       await flushEffects();
       await click(findButton(view.container, "Start from template"));
       await flushEffects();
-      // Lazy-loaded gallery: poll until the dynamic chunk resolves and mounts.
-      for (let attempt = 0; attempt < 50 && !document.querySelector('[role="dialog"]'); attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-        await flushEffects();
-      }
-
-      const dialog = document.querySelector('[role="dialog"]');
+      // Lazy-loaded gallery: wait until the dynamic chunk resolves and mounts.
+      const dialog = await waitForSelector('[role="dialog"]');
       if (!(dialog instanceof HTMLDivElement)) {
         throw new Error("Template gallery dialog was not rendered");
       }

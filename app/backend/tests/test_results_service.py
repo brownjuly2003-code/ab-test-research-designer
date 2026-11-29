@@ -1,12 +1,14 @@
-from pathlib import Path
+import math
 import sys
+from pathlib import Path
 
-from fastapi.testclient import TestClient
 import pytest
+from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from app.backend.app.main import create_app
+from app.backend.app.schemas.api._results import ResultsLineageDisclosure
 
 
 def _project_payload(name: str) -> dict:
@@ -87,6 +89,27 @@ def test_results_endpoint_binary_significant() -> None:
     assert payload["is_significant"] is True
     assert payload["p_value"] < 0.05
     assert payload["observed_effect"] == pytest.approx(0.5, abs=0.01)
+    assert payload["lineage"] == {
+        "status": "partial",
+        "origin": "legacy_results",
+        "is_verifiable_evidence": False,
+        "available_references": [],
+        "missing_references": ["protocol", "metric", "query", "source", "runner"],
+    }
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"available_references": ("runner",)},
+        {"missing_references": ("protocol", "metric", "query", "source")},
+    ],
+)
+def test_legacy_results_lineage_rejects_claims_beyond_available_provenance(
+    override: dict[str, tuple[str, ...]],
+) -> None:
+    with pytest.raises(ValueError):
+        ResultsLineageDisclosure(**override)
 
 
 def test_results_endpoint_binary_interpretation_reflects_custom_alpha() -> None:
@@ -111,6 +134,37 @@ def test_results_endpoint_binary_interpretation_reflects_custom_alpha() -> None:
     assert payload["ci_level"] == pytest.approx(0.99)
     assert "99.0% CI" in payload["interpretation"]
     assert "95.0% CI" not in payload["interpretation"]
+
+
+_EVENT_ARM = {"durations": [1], "events_observed": [True]}
+_CENSORED_ARM = {"durations": [2], "events_observed": [False]}
+
+
+@pytest.mark.parametrize(
+    "endpoint,payload,expected_p",
+    [
+        # Both categorical statistics have 2 df: Pearson's X² = 20 and G = 40 log(2).
+        ("categorical", {"test_type": "chi_square", "table": [[0, 5, 10], [10, 5, 0]]}, math.exp(-10)),
+        ("categorical", {"test_type": "g_test", "table": [[0, 5, 10], [10, 5, 0]]}, 2**-20),
+        # Welch's F(2, 4) = 18/7 has upper-tail probability (7/16)².
+        ("omnibus", {"test_type": "welch_anova", "groups": [[1, 2, 3], [2, 3, 4], [3, 4, 5]]}, (7 / 16) ** 2),
+        # A single event across two or three equal risk sets gives χ² = 1 or 2 respectively.
+        ("survival", {"control_arm": _EVENT_ARM, "treatment_arm": _CENSORED_ARM}, math.erfc(math.sqrt(0.5))),
+        ("survival", {"test_type": "fleming_harrington", "control_arm": _EVENT_ARM, "treatment_arm": _CENSORED_ARM,
+                      "additional_arms": [_CENSORED_ARM]}, math.exp(-1)),
+    ],
+)
+def test_results_endpoint_localizes_upper_tail_p_value(endpoint, payload, expected_p) -> None:
+    client = TestClient(create_app())
+    for language, tail in {
+        "en": "upper-tail", "ru": "правому хвосту", "de": "rechtsseitig",
+        "es": "cola derecha", "fr": "queue droite", "zh": "右尾", "ar": "الذيل الأيمن",
+    }.items():
+        response = client.post(f"/api/v1/results/{endpoint}", json=payload, headers={"Accept-Language": language})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["p_value"] == pytest.approx(expected_p, rel=1e-8)
+        assert tail in result["interpretation"].casefold(), language
 
 
 def test_results_endpoint_localizes_verdict_via_accept_language() -> None:
@@ -194,6 +248,130 @@ def test_results_endpoint_binary_reports_newcombe_interval() -> None:
     assert payload["ci_upper"] == pytest.approx(5.8070, abs=1e-3)
     # The Wald interval would put the lower limit at ~0.2067 pp (0.03 ± z·SE); Newcombe's 0.2002 pp is
     # distinct, confirming the score construction is the one wired through, not the normal approximation.
+
+
+@pytest.mark.parametrize("conversions", (0, 100))
+def test_results_endpoint_binary_degenerate_reports_newcombe_interval(
+    conversions: int,
+) -> None:
+    client = TestClient(create_app())
+
+    response = client.post(
+        "/api/v1/results",
+        json={
+            "metric_type": "binary",
+            "binary": {
+                "control_conversions": conversions,
+                "control_users": 100,
+                "treatment_conversions": conversions,
+                "treatment_users": 100,
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["observed_effect"] == 0.0
+    if conversions == 0:
+        assert payload["observed_effect_relative"] is None
+    else:
+        assert payload["observed_effect_relative"] == 0.0
+    assert payload["ci_lower"] == pytest.approx(-3.6993, abs=1e-4)
+    assert payload["ci_upper"] == pytest.approx(3.6993, abs=1e-4)
+    assert payload["p_value"] == 1.0
+    assert payload["test_statistic"] == 0.0
+    assert payload["is_significant"] is False
+
+
+def test_results_endpoint_binary_zero_control_reports_undefined_relative_lift() -> None:
+    client = TestClient(create_app())
+
+    response = client.post(
+        "/api/v1/results",
+        json={
+            "metric_type": "binary",
+            "binary": {
+                "control_conversions": 0,
+                "control_users": 1000,
+                "treatment_conversions": 10,
+                "treatment_users": 1000,
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["observed_effect"] == pytest.approx(1.0, abs=1e-4)
+    assert payload["observed_effect_relative"] is None
+    assert payload["ci_lower"] == pytest.approx(0.4048, abs=1e-4)
+    assert payload["ci_upper"] == pytest.approx(1.8309, abs=1e-4)
+
+
+@pytest.fixture(scope="module")
+def results_client() -> TestClient:
+    return TestClient(create_app())
+
+
+@pytest.mark.parametrize("metric_type", ["continuous", "equivalence", "mann_whitney", "bootstrap", "quantile", "trimmed_t"])
+@pytest.mark.parametrize("control,shift,relative", [(0, 3, None), (0, -3, None), (4, 0, 0.0), (-4, 3, -75.0)])
+def test_location_relative_change(results_client: TestClient, metric_type: str, control: int, shift: int, relative: float | None) -> None:
+    if metric_type in {"continuous", "equivalence"}:
+        observations = {"continuous": {
+            "control_mean": control, "control_std": 1, "control_n": 20,
+            "treatment_mean": control + shift, "treatment_std": 1, "treatment_n": 20,
+            "equivalence_margin": 1,
+        }}
+    else:
+        values = list(range(control - 2, control + 3))
+        observations = {"ranked": {"control_values": values, "treatment_values": [v + shift for v in values]}}
+    response = results_client.post("/api/v1/results", json={"metric_type": metric_type, **observations})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["observed_effect"] == pytest.approx(shift)
+    assert result["observed_effect_relative"] == relative
+
+
+@pytest.mark.parametrize("metric_type", ["mann_whitney", "trimmed_t"])
+@pytest.mark.parametrize("constant,relative", [(0, None), (5, 0.0)])
+def test_tied_location_relative_change(results_client: TestClient, metric_type: str, constant: int, relative: float | None) -> None:
+    response = results_client.post("/api/v1/results", json={
+        "metric_type": metric_type, "ranked": {"control_values": [constant] * 5, "treatment_values": [constant] * 5},
+    })
+    assert response.status_code == 200
+    assert response.json()["observed_effect_relative"] == relative
+
+
+def test_trimmed_relative_change_when_only_outliers_differ(results_client: TestClient) -> None:
+    response = results_client.post("/api/v1/results", json={
+        "metric_type": "trimmed_t",
+        "ranked": {"control_values": [-20, 5, 5, 5, 20], "treatment_values": [-10, 5, 5, 5, 10]},
+    })
+    assert response.status_code == 200
+    assert response.json()["observed_effect_relative"] == 0.0
+
+
+@pytest.mark.parametrize(("control", "treatment", "trim", "effect", "relative"), [
+    ([5] * 5, [8] * 5, 0.2, 3, 60),
+    ([0] * 5, [3] * 5, 0.2, 3, None),
+    ([-90, 5, 5, 5, 99], [-9, 3, 3, 3, 40], 0.2, -2, -40),
+    ([0.1] * 3, [0.2] * 3, 0.2, 0.1, 100),
+    pytest.param([123456789012345.1] * 3, [123456789012345.1] * 2, 0, 0, 0, id="equal-large-means"),
+    ([1, 5, 20], [0, 7, 9, 15], 0.4, 3, 60),
+])
+def test_trimmed_effect_without_inference(
+    results_client: TestClient, control: list[float], treatment: list[float],
+    trim: float, effect: float, relative: float | None,
+) -> None:
+    response = results_client.post("/api/v1/results", json={
+        "metric_type": "trimmed_t",
+        "ranked": {"control_values": control, "treatment_values": treatment, "trim": trim},
+    })
+    assert response.status_code == 200
+    analysis = response.json()
+    assert analysis["observed_effect"] == pytest.approx(effect)
+    assert analysis["observed_effect_relative"] == relative
+    for field in ("ci_lower", "ci_upper", "p_value", "test_statistic", "power_achieved", "is_significant"):
+        assert analysis[field] is None, field
 
 
 def test_results_endpoint_continuous_significant() -> None:
@@ -298,10 +476,13 @@ def test_project_update_can_persist_saved_observed_results() -> None:
 
     assert results_response.status_code == 200
 
+    legacy_analysis = results_response.json()
+    legacy_analysis.pop("lineage")
+
     updated_payload = _project_payload("Observed results")
     updated_payload["additional_context"]["observed_results"] = {
         "request": results_request,
-        "analysis": results_response.json(),
+        "analysis": legacy_analysis,
     }
 
     update_response = client.put(f"/api/v1/projects/{project_id}", json=updated_payload)
@@ -313,6 +494,14 @@ def test_project_update_can_persist_saved_observed_results() -> None:
 
     assert get_response.status_code == 200
     assert get_response.json()["payload"]["additional_context"]["observed_results"]["request"]["metric_type"] == "binary"
+    restored_analysis = get_response.json()["payload"]["additional_context"]["observed_results"]["analysis"]
+    assert restored_analysis["lineage"] == {
+        "status": "partial",
+        "origin": "legacy_results",
+        "is_verifiable_evidence": False,
+        "available_references": [],
+        "missing_references": ["protocol", "metric", "query", "source", "runner"],
+    }
 
 
 # --- Mann–Whitney (non-parametric, raw-sample) endpoint --------------------------------------
@@ -845,6 +1034,20 @@ def test_results_endpoint_fisher_exact_significant() -> None:
     assert "mid-p" in payload["interpretation"]
 
 
+@pytest.mark.parametrize("metric_type", ["fisher_exact", "barnard_exact", "boschloo_exact"])
+@pytest.mark.parametrize("control,treatment,relative", [(0, 8, None), (0, 0, None), (8, 8, 0.0), (4, 8, 100.0)])
+def test_exact_binary_relative_effect(metric_type: str, control: int, treatment: int, relative: float | None) -> None:
+    response = TestClient(create_app()).post("/api/v1/results", json={
+        "metric_type": metric_type,
+        "binary": {"control_conversions": control, "control_users": 20,
+                   "treatment_conversions": treatment, "treatment_users": 20},
+    })
+    assert response.status_code == 200
+    result = response.json()
+    assert result["observed_effect"] == pytest.approx(100 * (treatment - control) / 20)
+    assert result["observed_effect_relative"] == relative
+
+
 def test_results_endpoint_fisher_exact_localizes_via_accept_language() -> None:
     client = TestClient(create_app())
 
@@ -1130,6 +1333,18 @@ def test_results_endpoint_barnard_exact_rejects_oversized_table() -> None:
 
     # Barnard shares MAX_UNCONDITIONAL_EXACT_TOTAL with Boschloo — same 400 redirect above the cap.
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize("control,treatment,relative", [(0, 0, None), (0, 5, None), (5, 5, 0.0), (5, 10, 100.0)])
+def test_count_relative_change(results_client: TestClient, control: int, treatment: int, relative: float | None) -> None:
+    response = results_client.post("/api/v1/results", json={
+        "metric_type": "count", "count": {"control_events": control, "control_exposure": 10,
+                                         "treatment_events": treatment, "treatment_exposure": 10},
+    })
+    assert response.status_code == 200
+    result = response.json()
+    assert result["observed_effect"] == pytest.approx((treatment - control) / 10)
+    assert result["observed_effect_relative"] == relative
 
 
 def test_results_endpoint_count_significant() -> None:

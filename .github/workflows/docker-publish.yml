@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+      - 'trialmark-preview-2026-11-29.1'
   workflow_dispatch:
     inputs:
       tag:
@@ -19,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -70,8 +71,8 @@ jobs:
           images: ghcr.io/brownjuly2003-code/ab-test-research-designer
           tags: |
             type=raw,value=${{ steps.version.outputs.version }}
-            type=raw,value=${{ steps.semver.outputs.clean }}
-            type=raw,value=latest
+            type=raw,value=${{ steps.semver.outputs.clean }},enable=${{ startsWith(steps.version.outputs.version, 'v') }}
+            type=raw,value=latest,enable=${{ startsWith(steps.version.outputs.version, 'v') }}
             type=sha,prefix=sha-
           labels: |
             org.opencontainers.image.title=AB Test Research Designer

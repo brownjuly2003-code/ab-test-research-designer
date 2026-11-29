@@ -1,47 +1,34 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { apiUrl } from "../../lib/experiment";
 import type { CategoricalResultsResponse } from "../../lib/generated/api-contract";
-import { formatPValue, formatStat } from "../../lib/formatNumber";
+import { formatPValueAtAlpha, formatStat } from "../../lib/formatNumber";
 import Icon from "../Icon";
-import { buildApiRequestHeaders } from "./resultsShared";
+import { isCategoricalAnalysis } from "./experimentResultValidation";
+import { parseNumericCells } from "./observedResultsShared";
+import { useResultsRequest } from "./useResultsRequest";
 
 /**
  * Parse a pasted contingency table: one group per line (rows), counts per outcome level separated by
- * commas / spaces / semicolons (columns). Returns ``null`` when the shape is unusable (fewer than two
- * rows or columns, ragged rows, or a non-integer / negative cell) so the caller can show a hint; the
+ * commas, whitespace or semicolons. Returns ``null`` for fewer than two rows or columns, ragged rows,
+ * or a missing, non-integer or negative count so the caller can show a hint. The
  * server re-validates and owns the statistical degeneracy checks (empty row/column, cap).
  */
 export function parseContingencyTable(raw: string): number[][] | null {
-  const rows = raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-    .map((line) =>
-      line
-        .split(/[\s,;]+/)
-        .filter((token) => token.length > 0)
-        .map((token) => Number(token))
-    );
-  if (rows.length < 2) {
-    return null;
-  }
-  const cols = rows[0].length;
-  if (cols < 2) {
-    return null;
-  }
-  for (const row of rows) {
-    if (row.length !== cols) {
+  const rows: number[][] = [];
+  for (const line of raw.split(/\r\n|[\r\n]/)) {
+    // Ignore blank lines, but keep tabs: a tab-only line contains empty spreadsheet cells.
+    if (line.trim() === "" && !line.includes("\t")) continue;
+    const row = parseNumericCells(line);
+    if (!row || row.some(value => !Number.isInteger(value) || value < 0)) {
       return null;
     }
-    for (const value of row) {
-      if (!Number.isInteger(value) || value < 0) {
-        return null;
-      }
+    if (rows.length > 0 && row.length !== rows[0].length) {
+      return null;
     }
+    rows.push(row);
   }
-  return rows;
+  return rows.length >= 2 ? rows : null;
 }
 
 /**
@@ -78,59 +65,40 @@ export default function CategoricalResultsSection() {
   const [testType, setTestType] = useState<CategoricalTestType>("chi_square");
   const [tableText, setTableText] = useState("");
   const [alpha, setAlpha] = useState("0.05");
-  const [analysis, setAnalysis] = useState<CategoricalResultsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const { analysis, loading, error, resetAnalysis, submitAnalysis } = useResultsRequest<CategoricalResultsResponse>(
+    "/api/v1/results/categorical", t("results.categoricalResults.validation.analysisUnavailable"),
+    { isAnalysis: value => isCategoricalAnalysis(value, testType) }
+  );
 
-  async function runAnalysis() {
+  function runAnalysis() {
     if (tableText.trim().length === 0) {
-      setError(t("results.categoricalResults.validation.empty"));
-      setAnalysis(null);
+      resetAnalysis(t("results.categoricalResults.validation.empty"));
       return;
     }
     const table = parseContingencyTable(tableText);
     if (!table) {
-      setError(t("results.categoricalResults.validation.parseError"));
-      setAnalysis(null);
+      resetAnalysis(t("results.categoricalResults.validation.parseError"));
       return;
     }
     const alphaValue = Number(alpha);
-    setLoading(true);
-    setError("");
-    try {
-      const response = await fetch(apiUrl("/api/v1/results/categorical"), {
-        method: "POST",
-        headers: buildApiRequestHeaders(),
-        body: JSON.stringify({ table, alpha: Number.isFinite(alphaValue) ? alphaValue : 0.05, test_type: testType })
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(typeof body.detail === "string" ? body.detail : t("results.categoricalResults.validation.analysisUnavailable"));
-      }
-      setAnalysis(body as CategoricalResultsResponse);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : t("results.categoricalResults.validation.analysisUnavailable"));
-      setAnalysis(null);
-    } finally {
-      setLoading(false);
-    }
+    return submitAnalysis({
+      table,
+      test_type: testType,
+      alpha: Number.isFinite(alphaValue) ? alphaValue : 0.05
+    });
   }
 
   return (
     <div className="card">
       <h3>{t("results.categoricalResults.title")}</h3>
       <p className="muted">{t("results.categoricalResults.description")}</p>
-      <div style={{ display: "grid", gap: "var(--space-3)", marginTop: "var(--space-4)" }}>
+      <div onChange={() => resetAnalysis()} style={{ display: "grid", gap: "var(--space-3)", marginTop: "var(--space-4)" }}>
         <div className="field" style={{ maxWidth: "320px" }}>
           <label htmlFor="categorical-test-type">{t("results.categoricalResults.testTypeLabel")}</label>
           <select
             id="categorical-test-type"
             value={testType}
-            onChange={(event) => {
-              setTestType(event.target.value as CategoricalTestType);
-              setAnalysis(null);
-              setError("");
-            }}
+            onChange={(event) => setTestType(event.target.value as CategoricalTestType)}
           >
             {CATEGORICAL_TEST_TYPES.map((value) => (
               <option key={value} value={value}>
@@ -170,7 +138,7 @@ export default function CategoricalResultsSection() {
           <div style={{ display: "grid", gap: "var(--space-3)", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))" }}>
             <div className="card"><strong>{t(`results.categoricalResults.statistic.${analysis.test_type}`)}</strong><div style={{ marginTop: "8px" }}>{formatStat(analysis.chi_square)}</div></div>
             <div className="card"><strong>{t("results.categoricalResults.results.degreesOfFreedom")}</strong><div style={{ marginTop: "8px" }}>{analysis.degrees_of_freedom}</div></div>
-            <div className="card"><strong>{t("results.categoricalResults.results.pValue")}</strong><div style={{ marginTop: "8px" }}>{formatPValue(analysis.p_value)}</div></div>
+            <div className="card"><strong>{t("results.categoricalResults.results.pValue")}</strong><div style={{ marginTop: "8px" }}>{formatPValueAtAlpha(analysis.p_value, Number(alpha), analysis.is_significant)}</div></div>
             <div className="card"><strong>{t("results.categoricalResults.results.cramersV")}</strong><div style={{ marginTop: "8px" }}>{formatStat(analysis.cramers_v)} <span className="muted">· {t(`results.categoricalResults.magnitude.${cramersVMagnitude(analysis.cramers_v, analysis.num_rows, analysis.num_cols)}`)}</span></div></div>
             <div className="card"><strong>{t("results.categoricalResults.results.sampleSize")}</strong><div style={{ marginTop: "8px" }}>{analysis.n_total}</div></div>
             <div className="card"><strong>{t("results.categoricalResults.results.shape")}</strong><div style={{ marginTop: "8px" }}>{analysis.num_rows}×{analysis.num_cols}</div></div>

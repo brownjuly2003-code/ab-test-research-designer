@@ -13,6 +13,7 @@ import type {
   ProjectHistory,
   ProjectRevisionHistory,
   MultiProjectComparison,
+  SavedObservedResults,
   SavedProject
 } from "../../lib/experiment";
 
@@ -107,6 +108,7 @@ export type ProjectStoreActions = {
   loadMoreAnalysisHistory: (projectId: string) => Promise<boolean>;
   loadMoreExportHistory: (projectId: string) => Promise<boolean>;
   loadMoreProjectRevisions: (projectId: string) => Promise<boolean>;
+  saveObservedResults: (projectId: string, results: SavedObservedResults) => Promise<ProjectRecordResponse | null>;
   saveProject: (
     draft: FullPayload,
     persistedAnalysis: AnalysisResponsePayload | null,
@@ -165,7 +167,8 @@ export type ApplyStoreUpdate = (
 
 export type SyncPersistedProject = (
   record: ProjectRecordResponse,
-  serializedPayloadFallback: string
+  serializedPayloadFallback: string,
+  dirtyState?: ProjectDirtyState
 ) => { savedProjectId: string | null; savedProject: SavedProject | null };
 
 export type ProjectStoreGet = () => ProjectStoreState;

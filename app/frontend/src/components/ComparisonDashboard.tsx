@@ -7,6 +7,7 @@ import type { MultiProjectComparison } from "../lib/experiment";
 import DistributionView from "./ComparisonDashboard/DistributionView";
 import ForestPlot from "./ForestPlot";
 import PowerCurveChart from "./PowerCurveChart";
+import { observedEffectUsesPercentagePoints } from "./results/observedResultsShared";
 import SensitivityTable from "./SensitivityTable";
 
 type ComparisonDashboardProps = {
@@ -38,6 +39,10 @@ function severityColor(severity: string): string {
   return "var(--color-text-secondary)";
 }
 
+function sensitivityMetricType(metricType: string): "continuous" | "binary" {
+  return metricType === "continuous" || metricType === "ratio" ? "continuous" : "binary";
+}
+
 export default function ComparisonDashboard({ comparison, onClose }: ComparisonDashboardProps) {
   const { t } = useTranslation();
   const headingRef = useRef<HTMLHeadingElement | null>(null);
@@ -51,9 +56,8 @@ export default function ComparisonDashboard({ comparison, onClose }: ComparisonD
       label: project.project_name,
       cells: project.sensitivity?.cells ?? [],
       currentPower: project.sensitivity?.current_power ?? 0.8,
-      metricType: (project.metric_type === "continuous" ? "continuous" : "binary") as "binary" | "continuous"
+      metricType: sensitivityMetricType(project.metric_type)
     }));
-  const observedProjects = comparison.projects.filter((project) => project.observed_results);
 
   useEffect(() => {
     headingRef.current?.focus();
@@ -185,7 +189,7 @@ export default function ComparisonDashboard({ comparison, onClose }: ComparisonD
                   cells={project.sensitivity.cells}
                   currentMde={project.sensitivity.current_mde ?? 0}
                   currentPower={project.sensitivity.current_power ?? 0.8}
-                  metricType={project.metric_type === "continuous" ? "continuous" : "binary"}
+                  metricType={sensitivityMetricType(project.metric_type)}
                 />
               ) : (
                 <span className="muted">{t("results.comparison.dashboard.sensitivityUnavailable")}</span>
@@ -201,17 +205,25 @@ export default function ComparisonDashboard({ comparison, onClose }: ComparisonD
           <p className="muted">{t("results.comparison.dashboard.observedEffectsSubtitle")}</p>
         </div>
         <div style={{ display: "grid", gap: 12 }}>
-          {observedProjects.map((project) => (
-            <article key={project.id} data-testid="forest-plot-row" className="card" style={{ display: "grid", gap: 8 }}>
-              <strong>{project.project_name}</strong>
-              <ForestPlot
-                effect={project.observed_results?.observed_effect ?? 0}
-                ciLower={project.observed_results?.ci_lower ?? 0}
-                ciUpper={project.observed_results?.ci_upper ?? 0}
-                metricType={project.metric_type === "continuous" ? "continuous" : "binary"}
-              />
-            </article>
-          ))}
+          {comparison.projects.map((project) => {
+            const observed = project.observed_results;
+            if (!observed) return null;
+            return (
+              <article key={project.id} data-testid="forest-plot-row" className="card" style={{ display: "grid", gap: 8 }}>
+                <strong>{project.project_name}</strong>
+                {observed.ci_lower != null && observed.ci_upper != null ? (
+                  <ForestPlot
+                    effect={observed.observed_effect}
+                    ciLower={observed.ci_lower}
+                    ciUpper={observed.ci_upper}
+                    metricType={observedEffectUsesPercentagePoints(observed.metric_type) ? "binary" : "continuous"}
+                  />
+                ) : (
+                  <div>{t("results.observedResults.cards.effect")}: {observed.observed_effect} · {observed.verdict}</div>
+                )}
+              </article>
+            );
+          })}
         </div>
       </section>
 

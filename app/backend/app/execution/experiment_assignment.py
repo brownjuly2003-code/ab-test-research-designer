@@ -74,9 +74,9 @@ def build_experiment_assignment(
     own fallback semantics.
 
     Sticky bucketing: when ``sticky_variation_index`` is supplied (the caller found a
-    previously recorded exposure for this user), that stored variation is honoured instead
-    of the fresh hash, so a user keeps their variation even if weights/coverage have since
-    changed. The hash is still computed for transparency in the response.
+    previously recorded exposure for this user), the stored variation or holdout takes
+    precedence over the fresh hash, even if weights or coverage have changed. The hash
+    is still computed for transparency in the response.
 
     Mutual exclusion: when ``setup.namespace`` is set and the user falls outside this
     experiment's namespace slot, they are not in the experiment (``namespace_excluded``).
@@ -108,9 +108,8 @@ def build_experiment_assignment(
     namespace_excluded = False
     targeting_excluded = False
     if sticky_variation_index is not None:
-        # A recorded exposure means the user was in the experiment at this variation.
         variation_index = int(sticky_variation_index)
-        in_experiment = True
+        in_experiment = variation_index >= 0
         sticky = True
     elif targeting_rules and not evaluate_targeting(targeting_rules, attributes):
         # Fails attribute-based eligibility -> not in the experiment.

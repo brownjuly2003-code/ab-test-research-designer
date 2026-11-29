@@ -1,13 +1,14 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useTranslation } from "react-i18next";
 
-import { t } from "../../i18n";
-import type { ExperimentAssignmentResponse } from "../../lib/api";
-import { apiUrl } from "../../lib/experiment";
+import type { ExperimentAssignmentRequest } from "../../lib/generated/api-contract";
 import { formatStat } from "../../lib/formatNumber";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { useProjectStore } from "../../stores/projectStore";
 import Icon from "../Icon";
-import { buildApiRequestHeaders, getDisplayedAnalysis } from "./resultsShared";
+import { isAssignmentResult, type AssignmentResult } from "./experimentResultValidation";
+import { getDisplayedAnalysis } from "./resultsShared";
+import { useResultsRequest } from "./useResultsRequest";
 
 export default function AssignmentSection() {
   const analysisResult = useAnalysisStore((state) => state.analysisResult);
@@ -18,30 +19,29 @@ export default function AssignmentSection() {
 
   const displayedAnalysis = getDisplayedAnalysis(selectedHistoryAnalysis, analysisResult);
   const experimentId = selectedHistoryProjectId ?? resultsProjectId ?? activeProjectId;
-  const variantNames = displayedAnalysis?.report?.experiment_design?.variants.map((variant) => variant.name) ?? [];
-
   const [userId, setUserId] = useState("");
-  const [attributesText, setAttributesText] = useState("");
-  const [result, setResult] = useState<ExperimentAssignmentResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  if (!displayedAnalysis?.report) return null;
+  const variantNames = displayedAnalysis.report.experiment_design?.variants.map((variant) => variant.name) ?? [];
+  return <AssignmentCard key={experimentId} experimentId={experimentId} variantNames={variantNames} userId={userId} setUserId={setUserId} />;
+}
 
-  useEffect(() => {
-    setResult(null);
-    setError("");
-    setLoading(false);
-    setAttributesText("");
-  }, [experimentId]);
+function AssignmentCard({ experimentId, variantNames, userId, setUserId }: {
+  experimentId: string | null; variantNames: string[]; userId: string; setUserId: (value: string) => void;
+}) {
+  const { t } = useTranslation();
+  const [attributesText, setAttributesText] = useState("");
+  const { analysis: result, loading, error, resetAnalysis, submitAnalysis } = useResultsRequest<AssignmentResult, ExperimentAssignmentRequest>(
+    `/api/v1/experiments/${encodeURIComponent(experimentId ?? "")}/assign`, t("results.assignment.serviceUnavailable"),
+    { isAnalysis: (value, body) => isAssignmentResult(value, experimentId, body.user_id) }
+  );
 
   const canAssign = Boolean(experimentId) && userId.trim() !== "" && !loading;
 
   async function assignUser(): Promise<void> {
-    if (!experimentId || userId.trim() === "") {
+    if (!canAssign) {
       return;
     }
-    setResult(null);
-    setError("");
-    const requestBody: { user_id: string; attributes?: Record<string, unknown> } = { user_id: userId.trim() };
+    const requestBody: ExperimentAssignmentRequest = { user_id: userId.trim() };
     if (attributesText.trim() !== "") {
       try {
         const parsed = JSON.parse(attributesText);
@@ -50,32 +50,11 @@ export default function AssignmentSection() {
         }
         requestBody.attributes = parsed as Record<string, unknown>;
       } catch {
-        setError(t("results.assignment.attributesInvalid"));
+        resetAnalysis(t("results.assignment.attributesInvalid"));
         return;
       }
     }
-    setLoading(true);
-    try {
-      const response = await fetch(apiUrl(`/api/v1/experiments/${encodeURIComponent(experimentId)}/assign`), {
-        method: "POST",
-        headers: buildApiRequestHeaders(),
-        body: JSON.stringify(requestBody)
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        const detail = typeof body.detail === "string" ? body.detail : t("results.assignment.serviceUnavailable");
-        throw new Error(detail);
-      }
-      setResult(body);
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : t("results.assignment.serviceUnavailable"));
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  if (!displayedAnalysis?.report) {
-    return null;
+    await submitAnalysis(requestBody);
   }
 
   const assignedVariantName =
@@ -98,7 +77,10 @@ export default function AssignmentSection() {
               autoComplete="off"
               placeholder={t("results.assignment.userIdPlaceholder")}
               value={userId}
-              onChange={(event) => setUserId(event.target.value)}
+              onChange={(event) => {
+                setUserId(event.target.value);
+                resetAnalysis();
+              }}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && canAssign) {
                   void assignUser();
@@ -114,7 +96,10 @@ export default function AssignmentSection() {
               autoComplete="off"
               placeholder={t("results.assignment.attributesPlaceholder")}
               value={attributesText}
-              onChange={(event) => setAttributesText(event.target.value)}
+              onChange={(event) => {
+                setAttributesText(event.target.value);
+                resetAnalysis();
+              }}
             />
           </div>
           <div className="actions">
@@ -130,9 +115,9 @@ export default function AssignmentSection() {
         </div>
       )}
 
-      {error ? <div className="error">{error}</div> : null}
+      {error ? <div className="error" role="alert">{error}</div> : null}
 
-      {result ? (
+      {result && !loading ? (
         <div
           className="callout"
           style={{
@@ -150,7 +135,7 @@ export default function AssignmentSection() {
             ) : result.namespace_excluded ? (
               <strong>{t("results.assignment.namespaceExcluded")}</strong>
             ) : (
-              <strong>{t("results.assignment.holdout")}</strong>
+              <strong>{t(result.sticky ? "results.assignment.recordedHoldout" : "results.assignment.holdout")}</strong>
             )}
             <span className="muted">
               {t("results.assignment.bucketLine", {
@@ -158,7 +143,7 @@ export default function AssignmentSection() {
                 bucket: result.hash != null ? formatStat(result.hash, 4) : "—"
               })}
             </span>
-            {result.sticky ? <span className="muted">{t("results.assignment.stickyNote")}</span> : null}
+            {result.sticky && result.in_experiment ? <span className="muted">{t("results.assignment.stickyNote")}</span> : null}
             <span className="muted">{t("results.assignment.growthbookNote")}</span>
           </div>
         </div>

@@ -11,6 +11,7 @@ import type {
   HydratableExperimentInput,
   LoadedPayload
 } from "./types";
+import { LEGACY_RESULTS_LINEAGE_DISCLOSURE } from "./types";
 
 export const browserDraftStorageKey = "ab-test-research-designer:draft:v1";
 
@@ -408,16 +409,14 @@ export function hydrateLoadedPayload(
   payload: LoadedPayload | HydratableExperimentInput
 ): FullPayload {
   const observedResults = payload.additional_context?.observed_results;
-  const normalizedObservedResults: AdditionalContextSection["observed_results"] = observedResults
+  const normalizedObservedResults: AdditionalContextSection["observed_results"] =
+    observedResults?.request?.metric_type && observedResults.analysis?.metric_type === observedResults.request.metric_type
     ? {
         ...observedResults,
-        request: {
-          ...observedResults.request,
-          metric_type: observedResults.request.metric_type === "continuous" ? "continuous" : "binary"
-        },
         analysis: {
           ...observedResults.analysis,
-          metric_type: observedResults.analysis.metric_type === "continuous" ? "continuous" : "binary"
+          metric_type: observedResults.request.metric_type,
+          lineage: LEGACY_RESULTS_LINEAGE_DISCLOSURE
         }
       }
     : undefined;

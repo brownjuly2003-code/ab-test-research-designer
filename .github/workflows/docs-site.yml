@@ -32,12 +32,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: '26'
+          node-version: '24'
           cache: npm
           cache-dependency-path: docs-site/package-lock.json
 
@@ -46,12 +46,13 @@ jobs:
         run: npm ci
 
       # This workflow is the only one that publishes the docs, and it can be dispatched
-      # manually against any ref, so the dependency gate is repeated here rather than left
-      # solely to the `dependency-audit` job in test.yml: a known-vulnerable tree must not
-      # reach Pages. Same threshold as test.yml — high/critical fails, lower severities report.
+      # manually against any ref, so use the same Node-only gate as test.yml here.
+      # High and critical advisories block unless listed in scripts/npm_audit_exceptions.json.
+      # The gate reports lower severities.
+      # Expired/stale entries, a published unaffected version, or unreadable data fail closed.
       - name: Audit npm dependencies for known CVEs
         working-directory: docs-site
-        run: npm audit --audit-level=high
+        run: node ../scripts/npm_audit_gate.mjs .
 
       # The generator scripts (sync-docs/gen-routes/gen-experiments/gen-config) run as a
       # prebuild hook and rewrite the docs content; their unit tests gate that rewriting
@@ -72,6 +73,7 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    if: github.repository == 'brownjuly2003-code/ab-test-research-designer'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

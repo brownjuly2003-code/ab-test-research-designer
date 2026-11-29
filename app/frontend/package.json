@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "generate:types": "python ../../scripts/generate_frontend_api_types.py",
+    "typecheck": "tsc --noEmit -p .",
     "build": "vite build",
     "preview": "vite preview",
     "test": "vitest run",
@@ -34,12 +35,12 @@
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "6.0.4",
-    "@vitest/coverage-v8": "^4.1.10",
+    "@vitest/coverage-v8": "^4.1.12",
     "axe-core": "^4.12.1",
     "jsdom": "^29.1.1",
     "typescript": "^7.0.2",
-    "vite": "8.1.5",
-    "vitest": "4.1.10",
+    "vite": "8.1.7",
+    "vitest": "4.1.12",
     "vitest-axe": "^0.1.0"
   }
 }

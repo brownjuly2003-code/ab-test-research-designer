@@ -5,7 +5,7 @@ from collections.abc import Callable
 from typing import Final
 
 from app.backend.app.metric_capabilities import RESULTS_ANALYZER_TYPES
-from app.backend.app.schemas.api import ResultsRequest, ResultsResponse
+from app.backend.app.schemas.api import ObservedResultsResponse, ResultsRequest
 
 from .binary import _analyze_binary
 from .continuous import (
@@ -23,7 +23,7 @@ from .exact import (
     _analyze_fisher_exact,
 )
 
-_Analyzer = Callable[[ResultsRequest], ResultsResponse]
+_Analyzer = Callable[[ResultsRequest], ObservedResultsResponse]
 
 # Handlers are keyed by the capability registry ids so a new analyzer is added
 # once in metric_capabilities.RESULTS_ANALYZERS and once here — not as a third
@@ -55,7 +55,7 @@ def _assert_handlers_cover_registry() -> None:
 _assert_handlers_cover_registry()
 
 
-def analyze_results(request: ResultsRequest) -> ResultsResponse:
+def analyze_results(request: ResultsRequest) -> ObservedResultsResponse:
     handler = _RESULTS_HANDLERS.get(request.metric_type)
     if handler is None:
         # Pydantic Literal should make this unreachable; fall back keeps a clear error.

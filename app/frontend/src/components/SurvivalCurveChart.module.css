@@ -1,0 +1,21 @@
+.figure {
+  margin: 0;
+}
+
+/* Recharts hides inactive and Escape-dismissed tooltips with inline visibility. */
+.tooltipSlot > [style*="visibility: hidden"] {
+  display: none;
+}
+
+/* Recharts gives each list item the stroke color of its curve. */
+.tooltip li > span {
+  color: var(--color-text);
+  color: color-mix(in srgb, currentColor 60%, var(--color-text));
+}
+
+/* Keep touch-generated clicks at the tapped time instead of snapping to nearby SVG marks. */
+@media (any-pointer: coarse) {
+  .plot svg * {
+    pointer-events: none;
+  }
+}

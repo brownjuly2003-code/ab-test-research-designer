@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { t } from "../../i18n";
 import type {
@@ -18,11 +18,12 @@ import type {
   LiveStratifiedBlock,
   LiveStratifiedComparison
 } from "../../lib/api";
-import { apiUrl } from "../../lib/experiment";
+import { formatPValue } from "../../lib/formatNumber";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { useProjectStore } from "../../stores/projectStore";
 import Icon from "../Icon";
-import { buildApiRequestHeaders, formatCappedProbabilityPercent, getDisplayedAnalysis } from "./resultsShared";
+import { formatEffect } from "./formatEffect";
+import { fetchExperimentResult, formatCappedProbabilityPercent, formatSampleProgress, getDisplayedAnalysis } from "./resultsShared";
 
 function formatPercent(fraction: number | null | undefined): string {
   if (fraction == null) {
@@ -70,6 +71,8 @@ function ComparisonCard({
 }) {
   const controlName = variantNames[comparison.control.variation_index] ?? `#${comparison.control.variation_index + 1}`;
   const treatmentName = variantNames[comparison.treatment_index] ?? `#${comparison.treatment_index + 1}`;
+  const applicability = comparison.per_look_applicability;
+  const blocked = applicability?.action === "block";
 
   return (
     <div
@@ -85,30 +88,37 @@ function ComparisonCard({
       <strong>{t("results.liveStats.comparisonTitle", { treatment: treatmentName, control: controlName })}</strong>
       <span className="muted">{controlName}: {armLine(comparison.control, metricType)}</span>
       <span className="muted">{treatmentName}: {armLine(comparison.treatment, metricType)}</span>
+      {applicability?.reason_codes.map(code => (
+        <span className="muted" key={code}>
+          {t(`results.decision.reason.${code}`, { floor: applicability.required_floor ?? "" })}
+        </span>
+      ))}
 
       {comparison.status === "insufficient_data" || !comparison.analysis ? (
         <span className="muted">{comparison.note ?? t("results.liveStats.comparisonPending")}</span>
       ) : (
         <>
           <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", marginTop: "2px" }}>
-            <span className={`pill ${comparison.analysis.is_significant ? "accent" : ""}`}>
-              {comparison.analysis.is_significant
-                ? t("results.liveStats.significant")
-                : t("results.liveStats.notSignificant")}
-            </span>
+            {!blocked && (
+              <span className={`pill ${comparison.analysis.is_significant ? "accent" : ""}`}>
+                {comparison.analysis.is_significant
+                  ? t("results.liveStats.significant")
+                  : t("results.liveStats.notSignificant")}
+              </span>
+            )}
             <span className="muted">
               {t("results.liveStats.effectLine", {
-                effect: formatNumber(comparison.analysis.observed_effect, 4),
-                lower: formatNumber(comparison.analysis.ci_lower, 4),
-                upper: formatNumber(comparison.analysis.ci_upper, 4),
-                p: formatNumber(comparison.analysis.p_value, 4)
+                effect: formatEffect(comparison.analysis.observed_effect, metricType, "percentagePoints"),
+                lower: formatEffect(comparison.analysis.ci_lower, metricType, "percentagePoints"),
+                upper: formatEffect(comparison.analysis.ci_upper, metricType, "percentagePoints"),
+                p: formatPValue(comparison.analysis.p_value, "comparison")
               })}
             </span>
           </div>
           {comparison.probability_treatment_beats_control != null ? (
             <span className="muted">
               {t("results.liveStats.bayesianLine", {
-                prob: formatCappedProbabilityPercent(comparison.probability_treatment_beats_control)
+                prob: formatCappedProbabilityPercent(comparison.probability_treatment_beats_control, "comparison")
               })}
             </span>
           ) : null}
@@ -123,23 +133,27 @@ function ComparisonCard({
             <div style={{ display: "grid", gap: "4px", marginTop: "2px" }}>
               <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
                 <span className="pill">{t("results.liveStats.alwaysValidLabel")}</span>
-                <span className={`pill ${comparison.always_valid.is_significant ? "accent" : ""}`}>
-                  {comparison.always_valid.is_significant
-                    ? t("results.liveStats.alwaysValidSignificant")
-                    : t("results.liveStats.alwaysValidNotSignificant")}
-                </span>
+                {!blocked && (
+                  <span className={`pill ${comparison.always_valid.is_significant ? "accent" : ""}`}>
+                    {comparison.always_valid.is_significant
+                      ? t("results.liveStats.alwaysValidSignificant")
+                      : t("results.liveStats.alwaysValidNotSignificant")}
+                  </span>
+                )}
               </div>
               <span className="muted">
                 {t("results.liveStats.alwaysValidLine", {
-                  p: formatNumber(comparison.always_valid.always_valid_p_value, 4),
+                  p: formatPValue(comparison.always_valid.always_valid_p_value, "comparison"),
                   level: formatPercent(comparison.always_valid.confidence_level),
-                  lower: formatNumber(comparison.always_valid.ci_sequence_lower, 4),
-                  upper: formatNumber(comparison.always_valid.ci_sequence_upper, 4)
+                  lower: formatEffect(comparison.always_valid.ci_sequence_lower, metricType, "proportion"),
+                  upper: formatEffect(comparison.always_valid.ci_sequence_upper, metricType, "proportion")
                 })}
               </span>
-              <span className="muted" style={{ fontSize: "0.85em" }}>
-                {t("results.liveStats.alwaysValidHint")}
-              </span>
+              {!blocked && (
+                <span className="muted" style={{ fontSize: "0.85em" }}>
+                  {t("results.liveStats.alwaysValidHint")}
+                </span>
+              )}
             </div>
           ) : null}
         </>
@@ -150,10 +164,12 @@ function ComparisonCard({
 
 function CupedComparisonCard({
   comparison,
-  variantNames
+  variantNames,
+  blocked
 }: {
   comparison: LiveCupedComparison;
   variantNames: string[];
+  blocked: boolean;
 }) {
   const controlName =
     variantNames[comparison.control.variation_index] ?? `#${comparison.control.variation_index + 1}`;
@@ -179,17 +195,19 @@ function CupedComparisonCard({
         <span className="muted">{comparison.note ?? t("results.liveStats.cupedComparisonPending")}</span>
       ) : (
         <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
-          <span className={`pill ${comparison.analysis.is_significant ? "accent" : ""}`}>
-            {comparison.analysis.is_significant
-              ? t("results.liveStats.significant")
-              : t("results.liveStats.notSignificant")}
-          </span>
+          {!blocked && (
+            <span className={`pill ${comparison.analysis.is_significant ? "accent" : ""}`}>
+              {comparison.analysis.is_significant
+                ? t("results.liveStats.significant")
+                : t("results.liveStats.notSignificant")}
+            </span>
+          )}
           <span className="muted">
             {t("results.liveStats.cupedAdjustedEffect", {
               effect: formatNumber(comparison.analysis.observed_effect, 4),
               lower: formatNumber(comparison.analysis.ci_lower, 4),
               upper: formatNumber(comparison.analysis.ci_upper, 4),
-              p: formatNumber(comparison.analysis.p_value, 4)
+              p: formatPValue(comparison.analysis.p_value, "comparison")
             })}
           </span>
         </div>
@@ -198,7 +216,11 @@ function CupedComparisonCard({
   );
 }
 
-function CupedBlock({ cuped, variantNames }: { cuped: LiveCupedBlock; variantNames: string[] }) {
+function CupedBlock({ cuped, variantNames, blockedArms }: {
+  cuped: LiveCupedBlock;
+  variantNames: string[];
+  blockedArms: ReadonlySet<number>;
+}) {
   return (
     <div className="callout" style={{ display: "grid", gap: "6px" }}>
       <strong>{t("results.liveStats.cupedTitle")}</strong>
@@ -242,6 +264,7 @@ function CupedBlock({ cuped, variantNames }: { cuped: LiveCupedBlock; variantNam
               key={comparison.treatment_index}
               comparison={comparison}
               variantNames={variantNames}
+              blocked={blockedArms.has(comparison.treatment_index)}
             />
           ))}
         </>
@@ -254,10 +277,14 @@ function CupedBlock({ cuped, variantNames }: { cuped: LiveCupedBlock; variantNam
 
 function StratifiedComparisonCard({
   comparison,
-  variantNames
+  metricType,
+  variantNames,
+  blocked
 }: {
   comparison: LiveStratifiedComparison;
+  metricType: string;
   variantNames: string[];
+  blocked: boolean;
 }) {
   const controlName = variantNames[0] ?? "#1";
   const treatmentName = variantNames[comparison.treatment_index] ?? `#${comparison.treatment_index + 1}`;
@@ -272,17 +299,19 @@ function StratifiedComparisonCard({
       ) : (
         <>
           <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
-            <span className={`pill ${comparison.is_significant ? "accent" : ""}`}>
-              {comparison.is_significant
-                ? t("results.liveStats.significant")
-                : t("results.liveStats.notSignificant")}
-            </span>
+            {!blocked && (
+              <span className={`pill ${comparison.is_significant ? "accent" : ""}`}>
+                {comparison.is_significant
+                  ? t("results.liveStats.significant")
+                  : t("results.liveStats.notSignificant")}
+              </span>
+            )}
             <span className="muted">
               {t("results.liveStats.stratifiedEffect", {
-                effect: formatNumber(comparison.effect, 4),
-                lower: formatNumber(comparison.ci_lower, 4),
-                upper: formatNumber(comparison.ci_upper, 4),
-                p: formatNumber(comparison.p_value, 4)
+                effect: formatEffect(comparison.effect, metricType, "proportion"),
+                lower: formatEffect(comparison.ci_lower, metricType, "proportion"),
+                upper: formatEffect(comparison.ci_upper, metricType, "proportion"),
+                p: formatPValue(comparison.p_value, "comparison")
               })}
             </span>
           </div>
@@ -298,7 +327,7 @@ function StratifiedComparisonCard({
                 {t("results.liveStats.stratifiedStratumLine", {
                   stratum: stratum.stratum,
                   users: stratum.users,
-                  effect: stratum.effect == null ? "—" : formatNumber(stratum.effect, 4)
+                  effect: formatEffect(stratum.effect, metricType, "proportion")
                 })}
               </li>
             ))}
@@ -311,10 +340,14 @@ function StratifiedComparisonCard({
 
 function StratifiedBlock({
   stratified,
-  variantNames
+  metricType,
+  variantNames,
+  blockedArms
 }: {
   stratified: LiveStratifiedBlock;
+  metricType: string;
   variantNames: string[];
+  blockedArms: ReadonlySet<number>;
 }) {
   return (
     <div className="callout" style={{ display: "grid", gap: "6px" }}>
@@ -332,7 +365,9 @@ function StratifiedBlock({
             <StratifiedComparisonCard
               key={comparison.treatment_index}
               comparison={comparison}
+              metricType={metricType}
               variantNames={variantNames}
+              blocked={blockedArms.has(comparison.treatment_index)}
             />
           ))}
         </>
@@ -411,9 +446,9 @@ function GuardrailComparisonLine({
           </span>
           <span className="muted">
             {t("results.liveStats.guardrailEffectLine", {
-              harm: formatNumber(comparison.harm, 4),
-              lower: formatNumber(comparison.harm_lower_bound, 4),
-              p: formatNumber(comparison.p_value, 4)
+              harm: formatEffect(comparison.harm, metricType, "proportion"),
+              lower: formatEffect(comparison.harm_lower_bound, metricType, "proportion"),
+              p: formatPValue(comparison.p_value, "comparison")
             })}
           </span>
         </div>
@@ -524,27 +559,27 @@ function HoldoutBlock({ holdout, metricType }: { holdout: LiveHoldoutBlock | und
             </span>
             <span className="muted">
               {t("results.liveStats.holdoutEffectLine", {
-                effect: formatNumber(holdout.analysis.observed_effect, 4),
-                lower: formatNumber(holdout.analysis.ci_lower, 4),
-                upper: formatNumber(holdout.analysis.ci_upper, 4),
-                p: formatNumber(holdout.analysis.p_value, 4)
+                effect: formatEffect(holdout.analysis.observed_effect, metricType, "percentagePoints"),
+                lower: formatEffect(holdout.analysis.ci_lower, metricType, "percentagePoints"),
+                upper: formatEffect(holdout.analysis.ci_upper, metricType, "percentagePoints"),
+                p: formatPValue(holdout.analysis.p_value, "comparison")
               })}
             </span>
           </div>
           {holdout.probability_treated_beats_holdout != null ? (
             <span className="muted">
               {t("results.liveStats.holdoutBayesianLine", {
-                prob: formatCappedProbabilityPercent(holdout.probability_treated_beats_holdout)
+                prob: formatCappedProbabilityPercent(holdout.probability_treated_beats_holdout, "comparison")
               })}
             </span>
           ) : null}
           {holdout.always_valid?.status === "ok" ? (
             <span className="muted">
               {t("results.liveStats.alwaysValidLine", {
-                p: formatNumber(holdout.always_valid.always_valid_p_value, 4),
+                p: formatPValue(holdout.always_valid.always_valid_p_value, "comparison"),
                 level: formatPercent(holdout.always_valid.confidence_level),
-                lower: formatNumber(holdout.always_valid.ci_sequence_lower, 4),
-                upper: formatNumber(holdout.always_valid.ci_sequence_upper, 4)
+                lower: formatEffect(holdout.always_valid.ci_sequence_lower, metricType, "proportion"),
+                upper: formatEffect(holdout.always_valid.ci_sequence_upper, metricType, "proportion")
               })}
             </span>
           ) : null}
@@ -642,18 +677,18 @@ export default function LiveStatsSection() {
   const activeProjectId = useProjectStore((state) => state.activeProjectId);
 
   const displayedAnalysis = getDisplayedAnalysis(selectedHistoryAnalysis, analysisResult);
+  if (!displayedAnalysis?.report) {
+    return null;
+  }
   const experimentId = selectedHistoryProjectId ?? resultsProjectId ?? activeProjectId;
-  const variantNames = displayedAnalysis?.report?.experiment_design?.variants.map((variant) => variant.name) ?? [];
+  const variantNames = displayedAnalysis.report.experiment_design?.variants.map((variant) => variant.name) ?? [];
+  return <LiveStatsCard key={experimentId ?? undefined} experimentId={experimentId} variantNames={variantNames} />;
+}
 
+function LiveStatsCard({ experimentId, variantNames }: { experimentId: string | null; variantNames: string[] }) {
   const [stats, setStats] = useState<LiveStatsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-
-  useEffect(() => {
-    setStats(null);
-    setError("");
-    setLoading(false);
-  }, [experimentId]);
 
   async function refresh(): Promise<void> {
     if (!experimentId) {
@@ -662,16 +697,7 @@ export default function LiveStatsSection() {
     setLoading(true);
     setError("");
     try {
-      const response = await fetch(apiUrl(`/api/v1/experiments/${encodeURIComponent(experimentId)}/live-stats`), {
-        method: "GET",
-        headers: buildApiRequestHeaders()
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        const detail = typeof body.detail === "string" ? body.detail : t("results.liveStats.serviceUnavailable");
-        throw new Error(detail);
-      }
-      setStats(body as LiveStatsResponse);
+      setStats(await fetchExperimentResult(experimentId, "live-stats", t("results.liveStats.serviceUnavailable")));
     } catch (requestError) {
       setStats(null);
       setError(requestError instanceof Error ? requestError.message : t("results.liveStats.serviceUnavailable"));
@@ -680,12 +706,11 @@ export default function LiveStatsSection() {
     }
   }
 
-  if (!displayedAnalysis?.report) {
-    return null;
-  }
-
   const srmPillClass =
     stats?.srm.status === "srm_detected" ? "pill warn" : stats?.srm.status === "ok" ? "pill accent" : "pill";
+  const blockedArms = new Set(stats?.comparisons
+    .filter(comparison => comparison.per_look_applicability?.action === "block")
+    .map(comparison => comparison.treatment_index));
 
   return (
     <div className="card">
@@ -752,7 +777,7 @@ export default function LiveStatsSection() {
                 {stats.sequential.status === "active" ? (
                   <span className="muted">
                     {t("results.liveStats.sequentialActive", {
-                      fraction: formatPercent(stats.sequential.information_fraction),
+                      fraction: formatSampleProgress(stats.sequential.information_fraction),
                       boundary: formatNumber(stats.sequential.current_boundary_z),
                       planned: stats.sequential.planned_sample_size_per_variant ?? "—"
                     })}
@@ -762,7 +787,7 @@ export default function LiveStatsSection() {
                     {stats.sequential.status === "fixed_horizon" && stats.sequential.information_fraction != null ? (
                       <span className="muted">
                         {t("results.liveStats.fixedHorizonProgress", {
-                          fraction: formatPercent(stats.sequential.information_fraction),
+                          fraction: formatSampleProgress(stats.sequential.information_fraction),
                           planned: stats.sequential.planned_sample_size_per_variant ?? "—"
                         })}
                       </span>
@@ -770,11 +795,16 @@ export default function LiveStatsSection() {
                     <span className="muted">{stats.sequential.note}</span>
                   </>
                 )}
+                {stats.sequential.plan_stored === false &&
+                stats.sequential.planned_sample_size_per_variant != null &&
+                stats.exposures_total > 0 ? (
+                  <span className="muted">{t("results.liveStats.planNotStored")}</span>
+                ) : null}
               </div>
 
-              <CupedBlock cuped={stats.cuped} variantNames={variantNames} />
+              <CupedBlock cuped={stats.cuped} variantNames={variantNames} blockedArms={blockedArms} />
 
-              <StratifiedBlock stratified={stats.stratified} variantNames={variantNames} />
+              <StratifiedBlock stratified={stats.stratified} metricType={stats.metric_type} variantNames={variantNames} blockedArms={blockedArms} />
 
               <GuardrailBlock guardrail={stats.guardrail} variantNames={variantNames} />
 

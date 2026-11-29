@@ -361,6 +361,7 @@
     }
   },
   "results": {
+    "connectionError": "无法连接到服务器。请检查网络连接后重试。",
     "sample_size_per_variant": "用户/变体",
     "duration_days": "预计天数",
     "total_sample_size": "样本总数",
@@ -423,7 +424,7 @@
         "powerCurvesTitle": "功率曲线",
         "powerCurvesSubtitle": "每条线显示项目配置功率下 MDE 点上每个变体的样本大小。",
         "sensitivityTitle": "灵敏度网格",
-        "sensitivitySubtitle": "MDE 和功率组合的每个项目持续时间矩阵。",
+        "sensitivitySubtitle": "MDE 和功率组合的每个项目持续时间矩阵，按无期中分析（固定样本量）计算。",
         "sensitivityUnavailable": "敏感性数据不可用。",
         "observedEffectsTitle": "观察到的效果",
         "observedEffectsSubtitle": "保存的观察结果显示为每个项目的一个林地行。",
@@ -522,6 +523,8 @@
       "title": "组序贯设计（O'Brien-Fleming）",
       "adjustedSampleSize": "调整后的样本量：",
       "perVariant": "每个变体",
+      "maximumLabel": "序贯设计最大值",
+      "fixedHorizonCompanion": "按无期中分析（固定样本量）计算；上方的计划为序贯设计的最大值。",
       "moreThanFixedHorizon": "超过固定的地平线",
       "columns": {
         "look": "看",
@@ -541,7 +544,7 @@
       "detected": "检测到 SRM",
       "notDetected": "未检测到 SRM",
       "serviceUnavailable": "SRM 检查不可用。",
-      "chiSquare": "卡方 = {{chiSquare}}，p = {{pValue}}",
+      "chiSquare": "卡方 = {{chiSquare}}，p {{pValue}}",
       "expectedObserved": "预期：[{{expected}}] |观察到：[{{observed}}]"
     },
     "multipleTesting": {
@@ -551,6 +554,7 @@
       "pValuePlaceholder": "例如 0.012",
       "addMetric": "添加指标",
       "removeMetric": "删除指标",
+      "controlInRow": "第 {{row}} 行，{{control}}",
       "methodLabel": "校正方法",
       "method": {
         "bh": "Benjamini-Hochberg (FDR)",
@@ -560,7 +564,12 @@
       "levelLabelFwer": "显著性水平 (alpha)",
       "runButton": "应用校正",
       "running": "校正中...",
-      "needMetrics": "请至少添加一个 p-value 在 0 到 1 之间的指标。",
+      "needMetrics": "请至少添加一个指标。每个使用的行都须填写指标名称和 p 值，p 值范围为 0 到 1（含两端）。",
+      "missingName": "请在第 {{row}} 行填写指标名称。",
+      "invalidPValue": "请在第 {{row}} 行输入 0 到 1 之间的 p 值（含 0 和 1）。",
+      "invalidLevel": "请输入大于 0 且小于 1 的显著性水平。",
+      "nameTooLong": "请将第 {{row}} 行的指标名称缩短至 {{limit}} 个字符以内。",
+      "metricLimit": "最多可添加 {{limit}} 个指标。",
       "serviceUnavailable": "多重检验校正不可用。",
       "summary": "在水平 {{level}} 下，{{total}} 个指标中有 {{rejected}} 个仍然显著。",
       "criticalValue": "拒绝所有 p-value 不超过 {{value}} 的指标。",
@@ -586,6 +595,19 @@
       "yes": "是的",
       "no": "不",
       "ratioDisclaimer": "该计划的指标是比率。请在下方专门的「比率指标（Delta 方法）」板块中进行事后分析——在那里粘贴每位用户的原始分子值和分母值；它与实时路径使用相同的 Delta 方法 z 检验。本表单中只能选择有意识的近似：对预先计算的每用户比率值做连续检验，或对原始分子事件相对分母曝光量做泊松率检验。",
+      "lineage": {
+        "title": "部分证据血缘",
+        "summary": "{{total}} 个必需引用中有 {{available}} 个可用。",
+        "missing": "缺失的引用",
+        "notEvidence": "此旧版统计读数不是可验证的 Trialmark 证据。",
+        "references": {
+          "protocol": "协议",
+          "metric": "指标",
+          "query": "查询",
+          "source": "来源",
+          "runner": "运行器"
+        }
+      },
       "fields": {
         "controlConversions": "对照组转化数",
         "controlUsers": "对照组用户数",
@@ -892,15 +914,15 @@
     },
     "bandit": {
       "title": "老虎机 vs 固定分流",
-      "description": "模拟 Thompson 采样老虎机如何随时间将流量转向最佳变体，以及相比均匀分流节省的 regret。仅用于规划，不进行实时分配。",
+      "description": "比较汤普森采样与均匀分流下的流量分配和预计损失的转化数。此规划模拟使用你输入的转化率。",
       "binaryOnly": "老虎机模拟仅适用于二元（转化）指标。",
       "rateLabel": "{{variant}} 转化率 (%)",
       "ratePlaceholder": "假设转化率",
       "horizonLabel": "规划周期（访客数）",
       "simulateButton": "模拟老虎机",
       "simulating": "模拟中...",
-      "convergesOn": "老虎机将流量集中到 {{variant}}",
-      "probabilityBest": "在 {{percent}} 的情况下选中最佳变体",
+      "highestAssumedRate": "假设转化率最高的版本：{{variants}}",
+      "probabilityBest": "推荐假设转化率最高的版本的概率为 {{percent}}。模拟推荐访问次数最多的版本。若多个版本并列第一，它们被推荐的概率相同。",
       "regretReduction": "相比均匀分流，regret 减少 {{percent}}",
       "allocationTitle": "预期流量分配",
       "regretTitle": "累积 regret：老虎机 vs 均匀分流",
@@ -922,6 +944,7 @@
       "bucketLine": "{{user}} · 分桶 {{bucket}}",
       "growthbookNote": "兼容 GrowthBook SDK——在客户端复用相同的 key、seed 和哈希版本。",
       "serviceUnavailable": "分配不可用。",
+      "recordedHoldout": "该用户已被分入留出组，仍不参与实验。",
       "stickyNote": "粘性：该用户已有记录的曝光，因此即使流量分配发生变化，也会保留此变体。",
       "namespaceExcluded": "互斥排除——该用户落在此实验的命名空间槽位之外（与保留组不同）。",
       "attributesLabel": "属性（JSON，可选）",
@@ -950,17 +973,19 @@
       "significant": "显著",
       "notSignificant": "不显著",
       "effectLine": "效应 {{effect}} · 置信区间 [{{lower}}, {{upper}}] · p {{p}}",
-      "bayesianLine": "P(实验组优于对照组) = {{prob}}",
+      "percentagePoints": "{{value}} 个百分点",
+      "bayesianLine": "P(实验组优于对照组) {{prob}}",
       "sequentialCrossed": "越过序贯边界——可安全提前停止。",
       "sequentialNotCrossed": "低于序贯边界——继续收集数据。",
       "alwaysValidLabel": "Anytime-valid",
       "alwaysValidSignificant": "任意时刻均显著",
       "alwaysValidNotSignificant": "尚不显著",
-      "alwaysValidLine": "always-valid p = {{p}} · {{level}} 置信序列 [{{lower}}, {{upper}}]",
+      "alwaysValidLine": "always-valid p {{p}} · {{level}} 置信序列 [{{lower}}, {{upper}}]",
       "alwaysValidHint": "在持续监测下保持有效（mSPRT）——可随时查看，一旦序列不再包含 0 即可停止。",
       "sequentialTitle": "序贯监测",
       "sequentialActive": "信息量为计划的 {{fraction}} · 边界 z {{boundary}} · 计划 {{planned}}/变体",
       "fixedHorizonProgress": "固定样本量计划：已收集计划样本的 {{fraction}}（每个变体 {{planned}}）。",
+      "planNotStored": "监控计划尚未固定：每次读取时都会根据当前设计重新计算，并将在下次上传曝光数据时保存。",
       "cupedTitle": "CUPED",
       "cupedReduction": "θ {{theta}} · 方差缩减 {{reduction}}%",
       "cupedReductionMulti": "{{n}} 个协变量 · 方差缩减 {{reduction}}%",
@@ -988,7 +1013,7 @@
       "holdoutTreated": "实验组（已发布）",
       "holdoutHeldBack": "Holdout（保留组）",
       "holdoutEffectLine": "累积效应 {{effect}} · 置信区间 [{{lower}}, {{upper}}] · p {{p}}",
-      "holdoutBayesianLine": "P(实验组优于 Holdout) = {{prob}}",
+      "holdoutBayesianLine": "P(实验组优于 Holdout) {{prob}}",
       "eventTimingTitle": "事件时序",
       "eventTimingSummary": "{{total}} 次转化中 {{late}} 次迟到 · {{outOfOrder}} 次乱序（归因窗口 {{horizon}} 天）",
       "eventTimingHint": "按事件时间统计：晚于归因窗口（迟到）或早于曝光（乱序）的转化——数据质量信号，不影响结果。",
@@ -1001,7 +1026,7 @@
     },
     "decision": {
       "title": "决策摘要",
-      "description": "One synthesized verdict — ship, don't ship, or keep running — assembled from the live SRM, frequentist, Bayesian, and sequential signals, then gated by the design minimum worthwhile effect (practical significance). No new statistics. Observed post-hoc power is not used for this verdict.",
+      "description": "是否上线、放弃上线或继续实验，取决于样本比例失衡（SRM）检查、频率学派、贝叶斯和序贯分析的结果，以及实验设计中设定的最小有实际意义的效应。决策使用已有分析结果，不采用根据观测效应事后计算的统计功效。",
       "refresh": "生成决策",
       "refreshing": "生成中...",
       "saveFirst": "请先保存此实验以生成决策。",
@@ -1012,9 +1037,10 @@
         "no_ship": "不发布",
         "keep_running": "继续运行"
       },
+      "notEvaluable": "本次分析尚无法评估对主要指标的影响。",
       "verdictHint": {
         "ship": "某个实验组相对对照组显示出已确认的正向胜出。",
-        "no_ship": "没有任何实验组相对对照组是可信的改进。",
+        "no_ship": "实验未达到推广条件。",
         "keep_running": "结果尚不确定——在决策前请收集更多数据。"
       },
       "confidence": {
@@ -1029,39 +1055,56 @@
       "export": {
         "copy": "复制为 Markdown",
         "copied": "已复制",
+        "copyFailed": "复制失败。可以下载 .md 文件。",
         "download": "下载 .md"
       },
       "reason": {
+        "PER_LOOK_N_BELOW_FLOOR": "做出此决策需要每组至少有 {{floor}} 名用户。",
+        "PER_LOOK_EXPECTED_EVENTS_BELOW_FLOOR": "按实验设计的基线计算，预期事件数低于本次分析所需的最低值。",
+        "OUTCOME_CLASS_UNVERIFIED": "实验设计中缺少经验证的结局类别。有可用阈值时，此项检查采用保守值。",
+        "PER_LOOK_DOMAIN_UNSUPPORTED": "本次分析超出校准范围，采用常规决策规则。",
+        "PER_LOOK_FLOOR_UNCONFIRMED": "现有数据不足以核实本次分析所需的每组最低人数。",
         "no_exposures": "尚未记录任何曝光——请开始向实验导入流量。",
         "insufficient_per_arm": "每组用户数量尚不足以运行检验。",
         "blocked_untrustworthy": "在解决上述阻断项之前，结果不可信。",
-        "significant_win": "{{arm}} 是显著的胜出者（相对效应 {{effect}}，p={{p}}）。",
+        "significant_win": "{{arm}} 是显著的胜出者（相对效应 {{effect}}，p {{p}}）。",
+        "significant_win_absolute": "{{arm}} 显著优于对照组（绝对差值 {{effect}}，p {{p}}）。",
+        "significant_win_p_only": "{{arm}} 显著优于对照组（p {{p}}）。",
         "bayesian_win": "{{arm}} 以 {{probability}} 的概率优于对照组。",
+        "bayesian_probability_below_threshold": "{{arm}} 优于对照组的概率低于要求的阈值 {{threshold}}。",
         "sequential_crossed": "{{arm}} 已越过序贯监测边界。",
         "anytime_valid_confirmed": "{{arm}} 已由随时有效视图确认，该视图在提前读取时依然正确。",
-        "sequential_not_crossed": "{{arm}} 看起来显著，但尚未越过序贯边界——请继续收集数据。",
+        "sequential_not_crossed": "{{arm}} 的主要指标检验结果显著，本次序贯分析尚未确认这一结果。",
         "fixed_horizon_before_planned_read": "{{arm}} 看似显著，但固定样本量设计的计划样本仅收集了 {{fraction}}，且随时有效视图并未确认——现在做决定属于偷看；请继续收集数据。",
+        "sequential_boundary_unavailable": "{{arm}} 看起来显著，但无法为该设计计算序贯边界，且随时有效视图并未确认——请继续收集数据。",
         "significant_loss": "{{arm}} 显著劣于对照组（相对效应 {{effect}}）。",
+        "significant_loss_absolute": "{{arm}} 显著劣于对照组（绝对差值 {{effect}}）。",
+        "significant_loss_without_effect": "{{arm}} 显著劣于对照组。",
         "inconclusive_ci": "{{arm}}：置信区间仍包含零——目前没有明确效应。",
+        "primary_not_significant": "主要检验未发现 {{arm}} 的效应具有统计学显著性（p {{p}}）。",
         "info_fraction_incomplete": "仅收集了计划样本的 {{fraction}}。",
         "info_fraction_complete_no_effect": "实验已达到计划规模，但未检测到效应。",
+        "info_fraction_complete_no_winner": "已达到计划样本量。没有任何实验组满足推广条件。",
         "guardrail_vetoed": "护栏指标已被触发，因此即使主指标获胜，该结果也不可发布。",
-        "practical_threshold_met": "{{arm}}: the effect CI lower bound ({{ci_lower}}) clears the minimum worthwhile effect ({{mwe}}).",
-        "practical_threshold_uncertain": "{{arm}}: significant, but the CI [{{ci_lower}}, {{ci_upper}}] still crosses the minimum worthwhile effect ({{mwe}}).",
-        "below_practical_threshold_proven": "{{arm}}: the entire effect CI is below the minimum worthwhile effect ({{mwe}}) — statistically positive but not practically meaningful.",
-        "statistically_positive_but_below_practical_threshold": "A statistically significant win did not clear the practical threshold at the planned sample size — do not ship on statistical significance alone.",
-        "practical_threshold_unavailable": "No design MDE / minimum worthwhile effect is available; practical gating is disabled for this readout."
+        "practical_threshold_met": "{{arm}}：效应置信区间的下限（{{ci_lower}}）达到或超过实际意义阈值（{{mwe}}）。",
+        "practical_threshold_uncertain": "{{arm}}：效应具有统计显著性，但置信区间 [{{ci_lower}}, {{ci_upper}}] 包含实际意义阈值（{{mwe}}）。",
+        "below_practical_threshold_proven": "{{arm}}：正向效应的整个置信区间都低于实际意义阈值（{{mwe}}）。",
+        "statistically_positive_but_below_practical_threshold": "达到计划样本量时，有统计显著性的改善仍不足以确认效应达到实际意义阈值。现有结果不足以支持上线。",
+        "practical_threshold_unavailable": "设计中未设置最小可检测效应或明确的实际意义阈值，本次决策不评估实际意义。"
       },
       "blocker": {
-        "srm_mismatch": "样本比例不匹配（p={{p}}）——分流似乎已损坏；在信任任何结果之前请修复随机化或追踪。",
+        "guardrail_breach_arms": "在 {{arms, list}} 中，护栏指标“{{metric}}”的恶化程度超过容许范围。该变化具有统计学显著性，因此无法推广。",
+        "srm_mismatch": "样本比例不匹配（p {{p}}）——分流似乎已损坏；在信任任何结果之前请修复随机化或追踪。",
         "guardrail_breach": "护栏指标“{{metric}}”显著劣化并超出容忍范围——在弄清该回退之前，发布将被阻止。"
       },
-      "policyTitle": "Decision policy",
-      "policyVersion": "Policy {{version}}",
-      "policyMwe": "Minimum worthwhile effect: {{mwe}} (from {{source}})",
-      "policyPlannedPower": "Planned power: {{power}}",
-      "policyNoMwe": "No practical threshold configured — statistical evidence only (compatibility).",
-      "policyPowerNote": "Observed post-hoc power is not used for ship / no-ship."
+      "policyTitle": "决策规则",
+      "policyVersion": "规则版本 {{version}}",
+      "policyMwe": "最小有实际意义的效应为 {{mwe}}（{{source}}）",
+      "sourceDesignMde": "来自实验设计的最小可检测效应",
+      "sourceExplicit": "显式设定",
+      "policyPlannedPower": "计划统计功效为 {{power}}",
+      "policyNoMwe": "未设置实际意义阈值，决策仅依据统计证据。",
+      "policyPowerNote": "根据观测效应事后计算的统计功效不参与上线决策。"
     },
     "categoricalResults": {
       "testTypeLabel": "检验",
@@ -1092,7 +1135,7 @@
       "lowExpectedWarning": "部分期望频数低于 5，卡方近似可能不可靠。对于小型或稀疏的表格，请考虑使用 Fisher 精确检验。",
       "validation": {
         "empty": "请输入列联表（每行一个组）。",
-        "parseError": "每行必须包含相同数量的非负整数，且至少有两行两列。",
+        "parseError": "每行必须包含相同数量的非负整数，且至少有两行两列。请填写每个单元格。如果某组在某个类别中没有观测值，请输入 0。",
         "analysisUnavailable": "分析不可用。请检查表格后重试。"
       },
       "magnitude": {
@@ -1120,7 +1163,7 @@
       "analyzeButton": "运行配对检验",
       "analyzing": "分析中…",
       "validation": {
-        "parseError": "每组至少输入两个数值（每行一个或用逗号/空格分隔）。",
+        "parseError": "每组至少输入两个数值，数据中不能有空单元格或空行。",
         "lengthMismatch": "两组的配对数值数量必须相同。",
         "analysisUnavailable": "分析不可用。请检查数值后重试。"
       },
@@ -1145,7 +1188,7 @@
       "analyzeButton": "运行比率检验",
       "analyzing": "分析中…",
       "validation": {
-        "parseError": "每个字段至少输入两个数值（每行一个，或用逗号/空格分隔）。",
+        "parseError": "每个字段至少输入两个数值，数据中不能有空单元格或空行。",
         "lengthMismatch": "每组内的分子与分母值数量必须相同。",
         "analysisUnavailable": "分析不可用。请检查数值后重试。"
       },
@@ -1202,18 +1245,24 @@
       "treatmentLabel": "实验组",
       "controlPlaceholder": "1 1\n2 1\n3 1\n8 1\n11 1",
       "treatmentPlaceholder": "6 1\n6 0\n7 1\n10 0\n13 1",
-      "dataHelp": "每行一个个体：随访时长，随后 1 表示观察到事件，0 表示删失（尚未发生事件）。仅有时长的行按观察到事件计。",
+      "dataHelp": "每行一个个体：随访时长，随后填写状态。1 或 TRUE 表示观察到事件，0 或 FALSE 表示删失（尚未发生事件）。如有 duration,event 这样的表头，每行须填写两列，并使用与表头相同的分隔符（英文逗号、英文分号或制表符）。没有表头时，仅有时长的行按观察到事件计。每组最多可输入 {{limit}} 条观测。使用英文逗号作小数点时，可用空格（如 2,5 0）、制表符或英文分号（如 2,5;0）分隔时长和状态，也可在 CSV 中用英文双引号括住时长（如 \"2,5\",0）。数字中请勿使用千位分隔符。",
       "alphaLabel": "显著性水平（alpha）",
-      "analyzeButton": "运行对数秩检验",
+      "analyzeButton": "运行生存分析",
       "analyzing": "分析中…",
       "validation": {
-        "parseError": "每组至少输入一个个体，每行一个：一个非负时长，可选地跟随 1（事件）或 0（删失）。",
+        "emptyArm": "“{{arm}}”没有数据。请至少输入一条观测。",
+        "invalidDuration": "“{{arm}}”第 {{line}} 行。请用非负十进制数表示时长，例如 2.5 或 1e-3。",
+        "durationOutOfRange": "“{{arm}}”第 {{line}} 行。时长超出可表示的数值范围。请检查该值，或将所有组的时长换算为另一种时间单位。",
+        "invalidStatus": "“{{arm}}”第 {{line}} 行。观察到事件时请输入 1 或 TRUE，删失时请输入 0 或 FALSE。",
+        "extraColumns": "“{{arm}}”第 {{line}} 行。请删除多余的列，只保留时长和事件状态。",
         "analysisUnavailable": "无法进行分析。请检查数值后重试。",
+        "armTooLarge": "“{{arm}}”有 {{total}} 条观测，每组最多允许 {{limit}} 条。",
         "coxTwoArmsOnly": "Cox 拟合只比较两组——请移除额外的组或改用对数秩检验。"
       },
       "statistic": {
         "chiSquare": "对数秩 χ²",
-        "waldChiSquare": "Wald χ²"
+        "waldChiSquare": "Wald χ²",
+        "unrounded": "未舍入的 χ² 值"
       },
       "results": {
         "pValue": "p 值",
@@ -1221,19 +1270,21 @@
         "observedControl": "对照组事件（观察 / 期望）",
         "observedTreatment": "实验组事件（观察 / 期望）",
         "sampleSize": "n（对照 / 实验）",
-        "hazardRatio": "风险比 [置信区间]"
+        "hazardRatio": "风险比 [{{ci}}]"
       },
       "chart": {
-        "ariaLabel": "对照组与实验组的 Kaplan–Meier 生存曲线",
+        "ariaLabel": "Kaplan–Meier 生存曲线",
         "timeAxis": "时间",
         "survivalAxis": "生存 S(t)"
       },
       "curve": {
+        "noEvents": "未观察到事件。截至随访结束时（t = {{time}}），估计生存概率始终为 1。",
+        "followUpAfterLastEvent": "末次事件发生后，随访持续至 t = {{time}}。",
         "time": "时间",
         "atRisk": "风险集",
         "events": "事件",
         "survival": "S(t)",
-        "ci": "95% 置信区间"
+        "ci": "{{percent}}% 置信区间"
       },
       "testTypeLabel": "检验",
       "testType": {

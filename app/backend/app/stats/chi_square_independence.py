@@ -33,7 +33,7 @@ the service layer.
 import math
 from typing import Any
 
-from app.backend.app.stats.srm import chi_square_cdf
+from app.backend.app.stats.srm import chi_square_sf
 
 # Cap on total observations. The statistic is O(r·c) and the table dimensions are bounded by the
 # request schema, so this only guards against absurd magnitudes, mirroring the Fisher / Poisson caps.
@@ -109,7 +109,7 @@ def chi_square_independence_test(table: list[list[int]], alpha: float = 0.05) ->
             chi_square += diff * diff / expected
 
     degrees_of_freedom = (num_rows - 1) * (num_cols - 1)
-    p_value = max(0.0, min(1.0, 1.0 - chi_square_cdf(chi_square, degrees_of_freedom)))
+    p_value = max(0.0, min(1.0, chi_square_sf(chi_square, degrees_of_freedom)))
 
     # Cramér's V (association strength in [0, 1]). min_dim >= 1 since both dimensions are >= 2, and
     # chi_square <= total * min_dim mathematically, so V is bounded by 1.
@@ -146,7 +146,7 @@ def g_test_independence(table: list[list[int]], alpha: float = 0.05) -> dict[str
 
     A cell with ``O = 0`` contributes 0 to the sum (``lim_{x→0} x·ln x = 0``), so an empty *cell* is
     fine; only an empty row/column total is degenerate — the same guards as Pearson, via
-    :func:`_validate_contingency_table`. Cramér's V is computed from ``G`` (≈ the Pearson V). Reference:
+    :func:`_validate_contingency_table`. Cramér's V uses Pearson's chi-square on the same table. Reference:
     ``scipy.stats.chi2_contingency(lambda_="log-likelihood", correction=False)``; Sokal & Rohlf,
     *Biometry* (1981, the G-test); Cressie & Read, *JRSS-B* 46 (1984, the power-divergence family).
     Cross-checked against scipy in ``scratchpad/verify_barnard_boschloo_gtest.py``; stdlib-only.
@@ -154,12 +154,15 @@ def g_test_independence(table: list[list[int]], alpha: float = 0.05) -> dict[str
     num_rows, num_cols, row_totals, col_totals, total = _validate_contingency_table(table, alpha)
 
     g_statistic = 0.0
+    pearson_chi_square = 0.0
     min_expected = math.inf
     for i in range(num_rows):
         for j in range(num_cols):
             expected = row_totals[i] * col_totals[j] / total
             min_expected = min(min_expected, expected)
             observed = table[i][j]
+            diff = observed - expected
+            pearson_chi_square += diff * diff / expected
             if observed == 0:
                 continue  # lim_{x->0} x*ln(x) = 0, so an empty cell contributes nothing to G
             # expected > 0 is guaranteed here: both marginal totals are > 0 (checked above).
@@ -167,11 +170,10 @@ def g_test_independence(table: list[list[int]], alpha: float = 0.05) -> dict[str
     g_statistic *= 2.0
 
     degrees_of_freedom = (num_rows - 1) * (num_cols - 1)
-    p_value = max(0.0, min(1.0, 1.0 - chi_square_cdf(g_statistic, degrees_of_freedom)))
+    p_value = max(0.0, min(1.0, chi_square_sf(g_statistic, degrees_of_freedom)))
 
-    # Cramér's V from G (both are power-divergence statistics bounded by total * min_dim).
     min_dim = min(num_rows - 1, num_cols - 1)
-    cramers_v = math.sqrt(max(g_statistic, 0.0) / (total * min_dim))
+    cramers_v = math.sqrt(pearson_chi_square / (total * min_dim))
 
     return {
         "chi_square": g_statistic,

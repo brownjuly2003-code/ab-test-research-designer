@@ -1,0 +1,57 @@
+{
+  "schema_version": "1",
+  "evidence_kind": "SIMULATED / MODELLED",
+  "provenance": "Fictional dialogues generated with gpt-6-astra and transcribed into structured scenarios with additional synthetic numeric fixtures on 2026-09-12.",
+  "assumptions": [
+    "All participants, events, inputs, and outcomes are fictional. Original dialogues explicitly state that commands were not run.",
+    "Numeric inputs below are newly constructed fixtures, not numbers from the dialogues or measured product results.",
+    "One bundle is assumed for each dialogue saying a bundle was obtained; no archive bytes or bundle identity were supplied.",
+    "Preparation and time-to-bundle values are null because the dialogues contain no timings. Follow-up delay is only described as several days.",
+    "Reviewing an existing bundle is separate from starting a new test. Unknown events are not inferred.",
+    "The orders-per-visitor fixture is numerically plausible but semantically incompatible with the binary assigned-user profile. Numeric validation alone cannot identify that substitution."
+  ],
+  "participants": [
+    {
+      "id": "iva",
+      "role": "growth analyst",
+      "source_section": "Ива — продуктовый аналитик роста",
+      "synthetic_input": {"control_users": 1000, "control_conversions": 120, "treatment_users": 1000, "treatment_conversions": 135, "semantics": "unique_converted_assigned_users"},
+      "bundle_count": 1,
+      "preparation_seconds": null,
+      "time_to_bundle_seconds": null,
+      "preparation_help": true,
+      "reviewed_same_bundle": true,
+      "new_test": false,
+      "followup": "Several scenario days later, reviewed the same bundle with the product owner, discussed the denominator and deferred rollout; did not start a new test.",
+      "blocker": "Needs protocol preparation help and instructions for the reviewer; verification can be confused with approval of the treatment."
+    },
+    {
+      "id": "lis",
+      "role": "experimentation consultant",
+      "source_section": "Лис — консультант по экспериментам",
+      "synthetic_input": {"control_users": 1000, "control_conversions": 150, "treatment_users": 1000, "treatment_conversions": 170, "semantics": "orders_per_visitor"},
+      "bundle_count": 0,
+      "preparation_seconds": null,
+      "time_to_bundle_seconds": null,
+      "preparation_help": true,
+      "reviewed_same_bundle": false,
+      "new_test": false,
+      "followup": "Did not return. Kept the data-definition questions; the client retained a revenue report.",
+      "blocker": "Orders include repeats, assigned-user binary aggregates are unavailable, and the main question is revenue."
+    },
+    {
+      "id": "kedr",
+      "role": "experiment-platform lead",
+      "source_section": "Кедр — руководитель платформы экспериментов",
+      "synthetic_input": {"control_users": 2000, "control_conversions": 300, "treatment_users": 2000, "treatment_conversions": 330, "semantics": "unique_converted_assigned_users"},
+      "bundle_count": 1,
+      "preparation_seconds": null,
+      "time_to_bundle_seconds": null,
+      "preparation_help": true,
+      "reviewed_same_bundle": false,
+      "new_test": false,
+      "followup": "Did not reopen the bundle or start a new test. Integration is outside the near-term scenario priorities.",
+      "blocker": "Needs automatic export, an export owner, guardrail metrics and a link to the complete experiment decision."
+    }
+  ]
+}

@@ -146,6 +146,18 @@ def test_endpoint_ratio_round_trip() -> None:
     assert body["is_significant"] is True
 
 
+@pytest.mark.parametrize("control,treatment,relative", [(0, 3, None), (0, 0, None), (4, 4, 0.0), (-4, -1, -75.0)])
+def test_ratio_relative_change(control: int, treatment: int, relative: float | None) -> None:
+    response = TestClient(create_app()).post("/api/v1/results/ratio", json={
+        "control_arm": {"numerators": [control - 1, control + 1], "denominators": [1, 1]},
+        "treatment_arm": {"numerators": [treatment - 1, treatment + 1], "denominators": [1, 1]},
+    })
+    assert response.status_code == 200
+    result = response.json()
+    assert result["observed_effect"] == pytest.approx(treatment - control)
+    assert result["observed_effect_relative"] == relative
+
+
 def test_endpoint_localizes_via_accept_language() -> None:
     client = TestClient(create_app())
     english = client.post("/api/v1/results/ratio", json=_payload(TREATMENT_NUM))

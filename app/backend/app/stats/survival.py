@@ -30,7 +30,7 @@ observation carries real information — the subject survived at least that long
   ``d(t)`` / ``n(t)`` their totals,
 
       w(t)  = S(t-)^ρ · (1 - S(t-))^γ        (pooled left-continuous Kaplan-Meier; w ≡ 1 when ρ=γ=0)
-      z_j   = Σ_t w(t) · (d_j - d·n_j/n)                       for the first k-1 arms
+      z_j   = Σ_t w(t) · (d_j - d·n_j/n)                       for all arms except the reference
       V_jj  = Σ_t w(t)² · d(n-d)/(n-1) · (n_j/n)(1 - n_j/n)
       V_jl  = -Σ_t w(t)² · d(n-d)/(n-1) · n_j·n_l/n²
       χ²    = zᵀ V⁻¹ z,   df = k - 1.
@@ -60,15 +60,18 @@ median-survival estimation.
 """
 
 import math
+from bisect import bisect_left
+from collections import Counter
+from collections.abc import Iterator
+from decimal import Context, Decimal
+from fractions import Fraction
 from statistics import NormalDist
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.backend.app.stats.cuped import solve_linear_system
-from app.backend.app.stats.srm import chi_square_cdf
+from app.backend.app.stats.srm import chi_square_sf
 
-# Cap on total observations across both arms. Kaplan-Meier is O(N log N) (sorting) and the log-rank is
-# O(U · 1) over the U distinct event times, so this only guards against absurd magnitudes; the per-arm
-# counts are bounded by the request schema, mirroring the omnibus / Fisher caps.
+# The request schema also bounds individual arm sizes.
 MAX_SURVIVAL_TOTAL = 200_000
 
 _STANDARD_NORMAL = NormalDist()
@@ -83,6 +86,24 @@ def _validate_arm(durations: list[float], events: list[bool]) -> None:
         raise ValueError("survival durations must be finite")
     if any(value < 0 for value in durations):
         raise ValueError("survival durations must be non-negative")
+
+
+def _event_risk_sets(
+    arms: list[tuple[list[float], list[bool]]],
+) -> Iterator[tuple[float, list[int], list[int]]]:
+    """Yield pooled event times with per-arm counts at risk and events at that time."""
+    event_counts = [
+        Counter(t for t, observed in zip(durations, events, strict=True) if observed)
+        for durations, events in arms
+    ]
+    event_times = sorted({t for counts in event_counts for t in counts})
+    if not event_times:
+        return
+    follow_up = [sorted(durations) for durations, _ in arms]
+    for t in event_times:
+        # Subjects censored at t are still at risk for events at t.
+        at_risk = [len(times) - bisect_left(times, t) for times in follow_up]
+        yield t, at_risk, [counts[t] for counts in event_counts]
 
 
 def kaplan_meier_estimate(
@@ -102,18 +123,16 @@ def kaplan_meier_estimate(
         raise ValueError("alpha must be between 0 and 1")
     _validate_arm(durations, events)
 
-    z = _STANDARD_NORMAL.inv_cdf(1 - alpha / 2)
-    distinct_event_times = sorted({durations[i] for i in range(len(durations)) if events[i]})
+    z = -_STANDARD_NORMAL.inv_cdf(alpha / 2)
 
-    survival = 1.0
+    # Carry guard digits between events so rounding each reported float cannot shift a crossing.
+    product_context = Context(prec=34)
+    product_limit = Decimal(1)
     greenwood_sum = 0.0  # running Σ d_i / (n_i (n_i - d_i))
     points: list[dict[str, Any]] = []
-    for event_time in distinct_event_times:
-        at_risk = sum(1 for value in durations if value >= event_time)
-        n_events = sum(
-            1 for i in range(len(durations)) if durations[i] == event_time and events[i]
-        )
-        survival *= 1.0 - n_events / at_risk
+    for event_time, (at_risk,), (n_events,) in _event_risk_sets([(durations, events)]):
+        product_limit = product_context.divide(product_context.multiply(product_limit, at_risk - n_events), at_risk)
+        survival = float(product_limit)
         if at_risk - n_events > 0:
             greenwood_sum += n_events / (at_risk * (at_risk - n_events))
             variance = survival * survival * greenwood_sum
@@ -142,6 +161,14 @@ def kaplan_meier_estimate(
     return points
 
 
+class _LogRankResult(NamedTuple):
+    chi_square: float
+    p_value: float
+    observed: list[int]
+    expected: list[float]
+    first_contrast_variance: float
+
+
 def log_rank_test(
     durations1: list[float],
     events1: list[bool],
@@ -158,72 +185,25 @@ def log_rank_test(
     fully censored comparison), so the statistic is undefined — which the caller surfaces as a 400
     rather than inventing a χ².
     """
-    if not 0 < alpha < 1:
-        raise ValueError("alpha must be between 0 and 1")
-    _validate_arm(durations1, events1)
-    _validate_arm(durations2, events2)
-
-    total = len(durations1) + len(durations2)
-    if total > MAX_SURVIVAL_TOTAL:
-        raise ValueError(f"survival total observations exceed the {MAX_SURVIVAL_TOTAL} cap")
-
-    pooled_event_times = sorted(
-        {durations1[i] for i in range(len(durations1)) if events1[i]}
-        | {durations2[i] for i in range(len(durations2)) if events2[i]}
-    )
-
-    observed1 = 0
-    observed2 = 0
-    expected1 = 0.0
-    expected2 = 0.0
-    variance = 0.0
-    for event_time in pooled_event_times:
-        at_risk1 = sum(1 for value in durations1 if value >= event_time)
-        at_risk2 = sum(1 for value in durations2 if value >= event_time)
-        at_risk = at_risk1 + at_risk2
-        if at_risk == 0:
-            continue
-        events_here1 = sum(
-            1 for i in range(len(durations1)) if durations1[i] == event_time and events1[i]
-        )
-        events_here2 = sum(
-            1 for i in range(len(durations2)) if durations2[i] == event_time and events2[i]
-        )
-        events_here = events_here1 + events_here2
-        observed1 += events_here1
-        observed2 += events_here2
-        expected1 += events_here * at_risk1 / at_risk
-        expected2 += events_here * at_risk2 / at_risk
-        if at_risk > 1:
-            variance += (
-                events_here
-                * (at_risk1 / at_risk)
-                * (at_risk2 / at_risk)
-                * (at_risk - events_here)
-                / (at_risk - 1)
-            )
-
-    if variance <= 0:
-        # No events in either arm (or every event time has a singleton risk set): V is zero and the
-        # statistic is undefined. Surfaced by the caller as a 400.
+    result = _compute_log_rank([(durations1, events1), (durations2, events2)], alpha, 0.0, 0.0)
+    if result is None:
         return None
-
-    chi_square = (observed1 - expected1) ** 2 / variance
-    p_value = min(1.0, max(0.0, 1.0 - chi_square_cdf(chi_square, 1)))
+    observed1, observed2 = result.observed
+    expected1, expected2 = result.expected
     return {
-        "chi_square": chi_square,
+        "chi_square": result.chi_square,
         "df": 1,
-        "p_value": p_value,
+        "p_value": result.p_value,
         "observed1": observed1,
         "expected1": expected1,
         "observed2": observed2,
         "expected2": expected2,
-        "variance": variance,
+        "variance": result.first_contrast_variance,
         "n1": len(durations1),
         "n2": len(durations2),
         "events1": observed1,
         "events2": observed2,
-        "is_significant": p_value < alpha,
+        "is_significant": result.p_value < alpha,
         "alpha": alpha,
     }
 
@@ -239,7 +219,7 @@ def weighted_k_sample_log_rank_test(
     ``arms`` is a list of ``(durations, events_observed)`` pairs, one per arm. ``ρ = γ = 0`` is the
     unweighted log-rank (for ``k = 2`` it reduces exactly to :func:`log_rank_test`); ``ρ > 0``
     up-weights early event times, ``γ > 0`` late ones. The statistic is the quadratic form
-    ``zᵀ V⁻¹ z`` over the first ``k - 1`` arms' weighted observed-minus-expected sums, referred to a
+    ``zᵀ V⁻¹ z`` over ``k - 1`` arms' weighted observed-minus-expected sums, referred to a
     chi-square with ``k - 1`` degrees of freedom.
 
     Returns the χ², df and p-value plus per-arm ``n`` / observed / (unweighted) expected event counts
@@ -247,6 +227,26 @@ def weighted_k_sample_log_rank_test(
     singular covariance matrix (e.g. an arm whose subjects are all censored before the first pooled
     event time carries no information) — which the caller surfaces as a 400.
     """
+    result = _compute_log_rank(arms, alpha, rho, gamma)
+    if result is None:
+        return None
+    return {
+        "chi_square": result.chi_square,
+        "df": len(arms) - 1,
+        "p_value": result.p_value,
+        "rho": rho,
+        "gamma": gamma,
+        "n_by_arm": [len(durations) for durations, _ in arms],
+        "observed_by_arm": result.observed,
+        "expected_by_arm": result.expected,
+        "is_significant": result.p_value < alpha,
+        "alpha": alpha,
+    }
+
+
+def _compute_log_rank(
+    arms: list[tuple[list[float], list[bool]]], alpha: float, rho: float, gamma: float,
+) -> _LogRankResult | None:
     if not 0 < alpha < 1:
         raise ValueError("alpha must be between 0 and 1")
     if len(arms) < 2:
@@ -261,32 +261,18 @@ def weighted_k_sample_log_rank_test(
         raise ValueError(f"survival total observations exceed the {MAX_SURVIVAL_TOTAL} cap")
 
     k = len(arms)
-    pooled_event_times = sorted(
-        {
-            durations[i]
-            for durations, events in arms
-            for i in range(len(durations))
-            if events[i]
-        }
-    )
-
+    # Two arms need only the first score. For more arms, choose the reference
+    # after the weighted variances are known.
+    score_count = k if k > 2 else 1
     observed = [0] * k
     expected = [0.0] * k
-    z = [0.0] * (k - 1)
-    covariance = [[0.0] * (k - 1) for _ in range(k - 1)]
+    expected_correction = [0.0] * k
+    z = [0.0] * score_count
+    covariance = [[0.0] * score_count for _ in range(score_count)]
     survival_before = 1.0  # pooled left-continuous KM: S(t-) just before the current event time
-    for event_time in pooled_event_times:
-        at_risk_by_arm = [
-            sum(1 for value in durations if value >= event_time) for durations, _ in arms
-        ]
-        events_by_arm = [
-            sum(1 for i in range(len(durations)) if durations[i] == event_time and events[i])
-            for durations, events in arms
-        ]
+    for _, at_risk_by_arm, events_by_arm in _event_risk_sets(arms):
         at_risk = sum(at_risk_by_arm)
         events_here = sum(events_by_arm)
-        if at_risk == 0:
-            continue
         # The weight uses S at the *previous* event time (left-continuous), so the first weight under
         # ρ > 0 is exactly 1 — the statsmodels/lifelines convention the freeze pinned.
         weight = (
@@ -296,21 +282,66 @@ def weighted_k_sample_log_rank_test(
         )
         for j in range(k):
             observed[j] += events_by_arm[j]
-            expected[j] += events_here * at_risk_by_arm[j] / at_risk
-        for j in range(k - 1):
-            z[j] += weight * (events_by_arm[j] - events_here * at_risk_by_arm[j] / at_risk)
+            # Kahan summation keeps repeated fractional shares accurate without storing all event times.
+            increment = events_here * at_risk_by_arm[j] / at_risk - expected_correction[j]
+            updated = expected[j] + increment
+            expected_correction[j] = (updated - expected[j]) - increment
+            expected[j] = updated
+        for j in range(score_count):
+            # Swapping two arms negates this integer numerator exactly.
+            numerator = events_by_arm[j] * at_risk - events_here * at_risk_by_arm[j]
+            z[j] += weight * (numerator / at_risk)
         if at_risk > 1:
-            base = events_here * (at_risk - events_here) / (at_risk - 1)
+            event_product = events_here * (at_risk - events_here)
+            denominator = at_risk**2 * (at_risk - 1)
             weight_sq = weight * weight
-            for j in range(k - 1):
-                share_j = at_risk_by_arm[j] / at_risk
-                covariance[j][j] += weight_sq * base * share_j * (1.0 - share_j)
-                for m in range(j + 1, k - 1):
-                    off_diagonal = -weight_sq * base * share_j * at_risk_by_arm[m] / at_risk
+            for j in range(score_count):
+                risk_j = at_risk_by_arm[j]
+                variance = event_product * risk_j * (at_risk - risk_j) / denominator
+                covariance[j][j] += weight_sq * variance
+                for m in range(j + 1, score_count):
+                    risk_m = at_risk_by_arm[m]
+                    off_diagonal = -weight_sq * (event_product * risk_j * risk_m / denominator)
                     covariance[j][m] += off_diagonal
                     covariance[m][j] += off_diagonal
         survival_before *= 1.0 - events_here / at_risk
 
+    if k > 2:
+        # Omitting a low-variance arm would recover its small contribution by
+        # subtracting large entries during elimination. Omit the largest variance
+        # and break ties by the observations so permutations solve the same system.
+        arm_order = sorted(
+            range(k), key=lambda j: (covariance[j][j], sorted(zip(*arms[j], strict=True))),
+        )
+        contrast_arms = arm_order[:-1]
+        z = [z[j] for j in contrast_arms]
+        covariance = [[covariance[j][m] for m in contrast_arms] for j in contrast_arms]
+    else:
+        contrast_arms = [0]
+
+    if rho == gamma == 0:
+        for j, arm in enumerate(contrast_arms):
+            if z[j] != 0 and (expected[arm] == observed[arm] or (k == 2 and expected[1] == observed[1])):
+                # The two floating-point sums disagree about zero. The unweighted
+                # risk shares are rational, so resolve the cancellation exactly.
+                exact_expected = sum(
+                    Fraction(sum(deaths) * risk[arm], sum(risk))
+                    for _, risk, deaths in _event_risk_sets(arms)
+                )
+                z[j] = float(observed[arm] - exact_expected)
+
+    first_contrast_variance = covariance[0][0]
+    if k > 2:
+        # Standardize the scores and covariance together so the rank check is
+        # independent of the weight scale of each arm. This preserves zᵀ V⁻¹ z.
+        scales = [math.sqrt(row[j]) for j, row in enumerate(covariance)]
+        if 0.0 in scales:
+            return None
+        z = [score / scale for score, scale in zip(z, scales, strict=True)]
+        covariance = [
+            [value / (scales[j] * scales[m]) for m, value in enumerate(row)]
+            for j, row in enumerate(covariance)
+        ]
     solved = solve_linear_system(covariance, z)
     if solved is None:
         # No events anywhere, or a singular covariance (an arm contributing no information): the
@@ -320,17 +351,5 @@ def weighted_k_sample_log_rank_test(
     if not math.isfinite(chi_square) or chi_square < 0:
         return None
 
-    df = k - 1
-    p_value = min(1.0, max(0.0, 1.0 - chi_square_cdf(chi_square, df)))
-    return {
-        "chi_square": chi_square,
-        "df": df,
-        "p_value": p_value,
-        "rho": rho,
-        "gamma": gamma,
-        "n_by_arm": [len(durations) for durations, _ in arms],
-        "observed_by_arm": observed,
-        "expected_by_arm": expected,
-        "is_significant": p_value < alpha,
-        "alpha": alpha,
-    }
+    p_value = min(1.0, max(0.0, chi_square_sf(chi_square, k - 1)))
+    return _LogRankResult(chi_square, p_value, observed, expected, first_contrast_variance)

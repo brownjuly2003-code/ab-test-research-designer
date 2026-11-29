@@ -33,6 +33,13 @@ class Settings:
     cors_methods: tuple[str, ...]
     cors_headers: tuple[str, ...]
     frontend_dist_path: str
+    # Where persisted evidence runs keep their artifacts. Absolute by the time it
+    # reaches anyone: three call sites used to hold their own `Path(".trialmark") /
+    # "artifacts"`, which resolves against the current working directory, so a CLI
+    # run and an API server started from different directories wrote and read two
+    # different trees and `GET /api/v2/runs/{id}:bundle` answered 404 for a run that
+    # had just succeeded.
+    artifact_root: Path
     serve_frontend_dist: bool
     llm_base_url: str
     llm_timeout_seconds: float
@@ -53,6 +60,11 @@ class Settings:
     readonly_api_token: str | None
     admin_token: str | None
     allow_insecure_production: bool
+    # Declares the keys-only production bootstrap (I-02): authentication comes from
+    # database API keys, so a tokenless production environment is a valid
+    # configuration and startup demands an active write-scoped key. Mutually
+    # exclusive with AB_API_TOKEN (validated in _validate_settings).
+    api_keys_only: bool
     workspace_signing_key: str | None
     slack_client_id: str | None
     slack_client_secret: str | None
@@ -99,6 +111,23 @@ class Settings:
     def uses_postgres(self) -> bool:
         """True when AB_DATABASE_URL points at PostgreSQL (the durable production backend)."""
         return urlparse(self.database_url).scheme in POSTGRES_URL_SCHEMES
+
+
+DEFAULT_ARTIFACT_ROOT = Path(".trialmark") / "artifacts"
+
+
+def _resolve_artifact_root(raw_value: str | None) -> Path:
+    """Absolute artifact root, resolved once against the working directory at load.
+
+    A relative default is right for a checkout and wrong for anything else, and
+    resolving it here rather than at each call site means every component of one
+    process agrees on the tree even when they are constructed from different
+    directories. Crossing processes -- a CLI run that an API server must serve --
+    needs `AB_ARTIFACT_ROOT` to be an absolute path; that is what the variable is
+    for.
+    """
+    value = (raw_value or "").strip()
+    return (Path(value) if value else DEFAULT_ARTIFACT_ROOT).expanduser().resolve()
 
 
 def _read_csv_env(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
@@ -202,6 +231,27 @@ def _validate_settings(settings: Settings) -> Settings:
             raise ValueError(f"{token_name} must be at least {min_token_length} characters when configured")
     if settings.workspace_signing_key is not None and len(settings.workspace_signing_key.strip()) < 16:
         raise ValueError("AB_WORKSPACE_SIGNING_KEY must be at least 16 characters when configured")
+    # Fail-closed production auth (I-02, docs/specs/production-auth.md). The check runs
+    # after the shared-token length rule so a too-short token reports its own error, and
+    # the messages name variables only — never a configured value.
+    if settings.is_production and not (
+        settings.api_token
+        or settings.admin_token
+        or settings.api_keys_only
+        or settings.allow_insecure_production
+    ):
+        raise ValueError(
+            "AB_ENV=production requires auth material: set AB_API_TOKEN, or AB_ADMIN_TOKEN, or "
+            "AB_API_KEYS_ONLY=true (database API keys only), or AB_ALLOW_INSECURE_PRODUCTION=true "
+            "(which leaves mutations open). AB_READONLY_API_TOKEN and AB_PUBLIC_DEMO do not count. "
+            "See docs/PRODUCTION.md."
+        )
+    if settings.api_keys_only and settings.api_token:
+        raise ValueError(
+            "AB_API_KEYS_ONLY=true and AB_API_TOKEN are mutually exclusive: keys-only "
+            "authenticates through database API keys. AB_ADMIN_TOKEN remains allowed for "
+            "operator recovery. See docs/PRODUCTION.md."
+        )
     if settings.rate_limit_requests < 1:
         raise ValueError("AB_RATE_LIMIT_REQUESTS must be at least 1")
     if settings.rate_limit_window_seconds < 1:
@@ -309,6 +359,7 @@ def get_settings() -> Settings:
         cors_methods=_read_csv_env("AB_CORS_METHODS", DEFAULT_CORS_METHODS),
         cors_headers=_read_csv_env("AB_CORS_HEADERS", DEFAULT_CORS_HEADERS),
         frontend_dist_path=os.getenv("AB_FRONTEND_DIST_PATH", str(default_frontend_dist_path)),
+        artifact_root=_resolve_artifact_root(os.getenv("AB_ARTIFACT_ROOT")),
         serve_frontend_dist=_read_bool_env("AB_SERVE_FRONTEND_DIST", True),
         llm_base_url=os.getenv("AB_LLM_BASE_URL", "http://localhost:8001"),
         llm_timeout_seconds=_read_float_env("AB_LLM_TIMEOUT_SECONDS", 60.0),
@@ -331,6 +382,7 @@ def get_settings() -> Settings:
         # Escape hatch for the production auth gate in main._verify_production_auth.
         # Default false: production must not accept writes without auth material.
         allow_insecure_production=_read_bool_env("AB_ALLOW_INSECURE_PRODUCTION", False),
+        api_keys_only=_read_bool_env("AB_API_KEYS_ONLY", False),
         workspace_signing_key=(os.getenv("AB_WORKSPACE_SIGNING_KEY") or "").strip() or None,
         slack_client_id=(os.getenv("AB_SLACK_CLIENT_ID") or "").strip() or None,
         slack_client_secret=(os.getenv("AB_SLACK_CLIENT_SECRET") or "").strip() or None,

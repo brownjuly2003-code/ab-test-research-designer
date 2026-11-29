@@ -1,26 +1,6 @@
-// @vitest-environment jsdom
-
-import { beforeEach, describe, expect, it } from "vitest";
-
-import { browserDraftStorageKey, initialState } from "../../../lib/experiment";
-import type { FullPayload } from "../../../lib/experiment";
+import { describe, expect, it } from "vitest";
 import { buildSensitivityPayload, resolveCurrentMde, resolveMetricType } from "../sensitivityShared";
 import { buildAnalysisResult } from "./resultsTestUtils";
-
-function seedDraft(overrides: Partial<FullPayload["metrics"]>) {
-  const draft: FullPayload = {
-    ...initialState,
-    metrics: {
-      ...initialState.metrics,
-      ...overrides
-    }
-  };
-  window.localStorage.setItem(browserDraftStorageKey, JSON.stringify(draft));
-}
-
-beforeEach(() => {
-  window.localStorage.clear();
-});
 
 describe("resolveMetricType", () => {
   it("keeps binary as binary", () => {
@@ -44,16 +24,10 @@ describe("resolveCurrentMde", () => {
 });
 
 describe("buildSensitivityPayload", () => {
-  it("builds a ratio request from the matching persisted draft", () => {
-    seedDraft({
-      metric_type: "ratio",
-      numerator_metric_name: "revenue",
-      denominator_metric_name: "sessions",
-      std_dev: 12.5
-    });
+  it("builds a ratio request from the matching draft metrics", () => {
     const analysis = buildAnalysisResult({ metricType: "ratio" });
 
-    const payload = buildSensitivityPayload(analysis);
+    const payload = buildSensitivityPayload(analysis, { metric_type: "ratio", std_dev: 12.5 });
 
     expect(payload).toMatchObject({
       metric_type: "ratio",
@@ -62,17 +36,15 @@ describe("buildSensitivityPayload", () => {
     });
   });
 
-  it("returns null when the persisted draft is not a ratio metric", () => {
-    seedDraft({ metric_type: "continuous", std_dev: 12.5 });
+  it("returns null when the draft and analysis metric types differ", () => {
     const analysis = buildAnalysisResult({ metricType: "ratio" });
 
-    expect(buildSensitivityPayload(analysis)).toBeNull();
+    expect(buildSensitivityPayload(analysis, { metric_type: "continuous", std_dev: 12.5 })).toBeNull();
   });
 
-  it("returns null when the persisted ratio draft has no std_dev yet", () => {
-    seedDraft({ metric_type: "ratio", std_dev: "" });
+  it("returns null when the ratio draft has no std_dev yet", () => {
     const analysis = buildAnalysisResult({ metricType: "ratio" });
 
-    expect(buildSensitivityPayload(analysis)).toBeNull();
+    expect(buildSensitivityPayload(analysis, { metric_type: "ratio", std_dev: "" })).toBeNull();
   });
 });

@@ -2,10 +2,12 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { exportAuditLogRequest, listAuditLogRequest } from "../../lib/api";
-import type { AuditLogEntry } from "../../lib/experiment";
+import type { AuditLogResponse } from "../../lib/experiment";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { downloadBlob } from "./formatters";
 import type { SidebarTab } from "./types";
+
+type AuditPage = AuditLogResponse & { projectId: string; error: string | null };
 
 /**
  * Audit-log window for the System tab. Kept in the shell so the chosen project filter and
@@ -16,27 +18,11 @@ export function useAuditLog(activeTab: SidebarTab) {
   const showStatus = useAnalysisStore((state) => state.showStatus);
   const showError = useAnalysisStore((state) => state.showError);
 
-  const [entries, setEntries] = useState<AuditLogEntry[]>([]);
-  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState<AuditPage | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
   const [projectId, setProjectId] = useState("");
-
-  async function loadAuditLog(filterProjectId: string) {
-    try {
-      setLoading(true);
-      setError("");
-      const response = await listAuditLogRequest(filterProjectId ? { projectId: filterProjectId } : {});
-      setEntries(response.entries);
-      setTotal(response.total);
-    } catch (caught) {
-      setEntries([]);
-      setTotal(0);
-      setError(caught instanceof Error ? caught.message : t("sidebarPanel.auditLog.unavailable"));
-    } finally {
-      setLoading(false);
-    }
-  }
+  const [refreshCount, setRefreshCount] = useState(0);
+  const currentPage = page?.projectId === projectId ? page : null;
 
   async function onExport() {
     try {
@@ -52,17 +38,33 @@ export function useAuditLog(activeTab: SidebarTab) {
     if (activeTab !== "system") {
       return;
     }
-    void loadAuditLog(projectId);
-  }, [activeTab, projectId]);
+    let active = true;
+    async function load() {
+      setLoading(true);
+      let result: AuditPage;
+      try {
+        const response = await listAuditLogRequest(projectId ? { projectId } : {});
+        result = { ...response, projectId, error: null };
+      } catch (caught) {
+        result = { entries: [], total: 0, projectId, error: caught instanceof Error ? caught.message : "" };
+      }
+      if (active) {
+        setPage(result);
+        setLoading(false);
+      }
+    }
+    void load();
+    return () => { active = false; };
+  }, [activeTab, projectId, refreshCount]);
 
   return {
-    entries,
-    total,
-    loading,
-    error,
+    entries: currentPage?.entries ?? [],
+    total: currentPage?.total ?? 0,
+    loading: loading || currentPage === null,
+    error: loading ? null : currentPage?.error ?? null,
     projectId,
     setProjectId,
-    reload: () => void loadAuditLog(projectId),
+    reload: () => setRefreshCount(count => count + 1),
     onExport
   };
 }

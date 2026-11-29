@@ -89,7 +89,7 @@ function updateDraftSection(section: FullPayloadSectionKey, key: string, value: 
   const project = useProjectStore.getState();
   const nextDraft = setSectionFieldValue(draftStore.draft, section, key, value);
   project.clearProjectError();
-  draftStore.replaceDraft(nextDraft, { markDirty: true });
+  draftStore.updateDraft(nextDraft);
   project.markDraftChanged(JSON.stringify(buildApiPayload(nextDraft)));
   analysis.invalidateResults();
   analysis.validateDraft(nextDraft);
@@ -340,12 +340,11 @@ export function GlobalSideEffects() {
         document.getElementById("saved-projects-search")?.focus();
         return;
       }
-      if (event.key === "ArrowRight") {
-        useWizardStore.getState().setStep((current) => Math.min(stepLabels.length - 1, current + 1));
-        return;
-      }
-      if (event.key === "ArrowLeft") {
-        useWizardStore.getState().setStep((current) => Math.max(0, current - 1));
+      if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+        // Recharts uses a focusable SVG with role="application" for arrow-key navigation between points.
+        if (target instanceof Element && target.closest('[role="application"]')) return;
+        const direction = event.key === "ArrowRight" ? 1 : -1;
+        useWizardStore.getState().setStep((current) => Math.max(0, Math.min(stepLabels.length - 1, current + direction)));
         return;
       }
       if (!ctrl) {

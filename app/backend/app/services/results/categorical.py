@@ -13,6 +13,8 @@ from app.backend.app.stats.chi_square_independence import (
     g_test_independence,
 )
 
+from .common import _format_p_value_at_alpha
+
 
 def analyze_categorical_results(request: CategoricalResultsRequest) -> CategoricalResultsResponse:
     """Test of independence on an r×c contingency table — Pearson chi-square or the G-test.
@@ -32,7 +34,7 @@ def analyze_categorical_results(request: CategoricalResultsRequest) -> Categoric
         test_type=request.test_type,
         chi_square=round(result["chi_square"], 4),
         degrees_of_freedom=result["degrees_of_freedom"],
-        p_value=round(result["p_value"], 6),
+        p_value=result["p_value"],
         is_significant=is_significant,
         cramers_v=round(result["cramers_v"], 4),
         n_total=result["n_total"],
@@ -63,7 +65,7 @@ def _interpretation_categorical(result: dict[str, Any], test_type: str) -> str:
             "rows": str(result["num_rows"]),
             "cols": str(result["num_cols"]),
             "n": str(result["n_total"]),
-            "pValue": f"{result['p_value']:.6f}",
+            "pValue": _format_p_value_at_alpha(result["p_value"], result["alpha"]),
             "cramersV": f"{result['cramers_v']:.4f}",
             "significance": significance_text,
         },

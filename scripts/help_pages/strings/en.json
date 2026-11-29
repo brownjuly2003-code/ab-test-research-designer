@@ -314,7 +314,7 @@
   "a.km.wT": "distinct event times",
   "a.km.wD": "events at time t<sub>i</sub>",
   "a.km.wN": "units at risk just before t<sub>i</sub>",
-  "a.km.ex": "Control churn curve from the dataset below: Ŝ(25) = <span class='num'>0.25</span> [0.005; 0.495] — by day 25 only a quarter is retained, and at this sample size the interval is honest about how little that pins down.",
+  "a.km.ex": "In the example below, estimated retention in the control group on day 25 is <span class='num'>25%</span> (95% CI 0.5%–49.5%). Median time to churn is the first day the curve reaches 50% or lower. In the control group this happens on day 14. In the treatment group retention is still 58.3% on day 30, so the median has not been reached.",
   "a.lr.tag": "Analysis · survival",
   "a.lr.h4": "Log-rank and Fleming–Harrington",
   "a.lr.p": "The log-rank test compares whole curves, not one point: at every event time it tallies observed vs expected events in group 1 (Mantel–Cox O − E over the variance V). <strong>Fleming–Harrington G(ρ,γ)</strong> is the weighted family: ρ &gt; 0 emphasises early differences, γ &gt; 0 late ones; G(0,0) is exactly log-rank. For k groups the statistic is the quadratic form zᵀV⁻¹z ~ χ²(k−1).",

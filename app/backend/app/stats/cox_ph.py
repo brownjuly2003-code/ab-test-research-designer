@@ -19,9 +19,9 @@ set ``R`` and binary covariate ``x``:
     score U(β)      = Σ_{i∈D} x_i − Σ_l num_l / denom_l
     information I(β) = Σ_l [ num_l/denom_l − (num_l/denom_l)² ]
 
-Newton-Raphson from ``β = 0`` (each step ``β += U/I``) converges in a handful of iterations —
-the one-dimensional Efron partial log-likelihood is strictly concave wherever both arms remain in
-the risk sets. Inference is Wald: ``SE = 1/√I(β̂)``, ``z = β̂/SE``, two-sided p from the normal,
+Newton-Raphson starts at ``β = 0`` and limits each update to one log-hazard unit. The limit prevents
+an oversized first step when the risk sets are highly imbalanced. Near the maximum the update takes
+the full Newton step ``U/I``. Inference is Wald: ``SE = 1/√I(β̂)``, ``z = β̂/SE``, two-sided p from the normal,
 ``CI(HR) = exp(β̂ ± z_crit·SE)``. At ``β = 0`` the score statistic ``U²/I`` is the log-rank
 statistic up to tie-handling — the family-consistency the tests pin.
 
@@ -40,18 +40,20 @@ proportional-hazards diagnostics (Schoenfeld residuals).
 """
 
 import math
+from fractions import Fraction
 from statistics import NormalDist
 
-from app.backend.app.stats.survival import MAX_SURVIVAL_TOTAL, _validate_arm
+from app.backend.app.stats.binary import standard_normal_sf
+from app.backend.app.stats.survival import (
+    MAX_SURVIVAL_TOTAL,
+    _event_risk_sets,
+    _validate_arm,
+)
 
 _STANDARD_NORMAL = NormalDist()
 
-# Newton-Raphson iteration cap. The 1-D Efron partial log-likelihood is strictly concave with a
-# bounded maximizer whenever both arms contribute events, so convergence takes ~5 iterations; the cap
-# only guards quasi-separated data (one arm's events all precede the other's), where |β̂| → ∞ and the
-# fit is declared undefined instead of returning a huge unstable estimate.
 _MAX_ITERATIONS = 50
-_SCORE_TOLERANCE = 1e-12
+_STEP_TOLERANCE = 1e-12
 # |β| beyond this is numerically indistinguishable from monotone likelihood (quasi-separation):
 # HR = e^±30 ≈ 10^±13 carries no usable inference and the Wald SE is meaningless.
 _BETA_DIVERGENCE_BOUND = 30.0
@@ -80,66 +82,81 @@ def cox_ph_treatment_effect(
     if total > MAX_SURVIVAL_TOTAL:
         raise ValueError(f"survival total observations exceed the {MAX_SURVIVAL_TOTAL} cap")
 
-    times = [*durations_control, *durations_treatment]
-    events = [*events_control, *events_treatment]
-    x = [0.0] * len(durations_control) + [1.0] * len(durations_treatment)
-    n = len(times)
-
-    event_times = sorted({times[i] for i in range(n) if events[i]})
-    if not event_times:
+    # Efron's terms for a binary treatment indicator depend only on per-arm counts.
+    arms = [
+        (durations_control, events_control),
+        (durations_treatment, events_treatment),
+    ]
+    risk_sets = list(_event_risk_sets(arms))
+    if not risk_sets:
         return None
-
-    # Pre-index the death and risk sets once; they do not depend on β.
-    deaths_at = {
-        t: [i for i in range(n) if times[i] == t and events[i]] for t in event_times
-    }
-    risk_at = {t: [i for i in range(n) if times[i] >= t] for t in event_times}
 
     beta = 0.0
     information = 0.0
     for _ in range(_MAX_ITERATIONS):
         score = 0.0
         information = 0.0
-        for t in event_times:
-            deaths = deaths_at[t]
-            risk = risk_at[t]
-            d = len(deaths)
-            exp_beta = math.exp(beta)
-            treated_risk = sum(1 for i in risk if x[i] == 1.0)
-            s0 = (len(risk) - treated_risk) + treated_risk * exp_beta
-            s1 = treated_risk * exp_beta
-            treated_deaths = sum(1 for i in deaths if x[i] == 1.0)
-            s0d = (d - treated_deaths) + treated_deaths * exp_beta
-            s1d = treated_deaths * exp_beta
-            score += treated_deaths
+        # Center the binary covariate at 1/2. Swapping arms then swaps the weights
+        # exactly, reversing the score while preserving the information at every step.
+        control_factor = math.exp(-beta / 2)
+        treated_factor = math.exp(beta / 2)
+        for _, (control_risk, treated_risk), (control_deaths, treated_deaths) in risk_sets:
+            d = control_deaths + treated_deaths
             for tie_index in range(d):
-                fraction = tie_index / d
-                denominator = s0 - fraction * s0d
-                numerator = s1 - fraction * s1d
-                ratio = numerator / denominator
-                score -= ratio
-                information += ratio - ratio * ratio
+                # Scale both Efron risk weights by d so tied removals use integer counts.
+                control_weight = (d * control_risk - tie_index * control_deaths) * control_factor
+                treated_weight = (d * treated_risk - tie_index * treated_deaths) * treated_factor
+                total_weight = control_weight + treated_weight
+                # Combine observed and expected shares within each term. Subtracting
+                # thousands of near-unit probabilities from one event count loses precision.
+                score += (treated_deaths * control_weight - control_deaths * treated_weight) / (d * total_weight)
+                information += (control_weight / total_weight) * (treated_weight / total_weight)
         if information <= 0:
             return None
         step = score / information
-        beta += step
-        if not math.isfinite(beta) or abs(beta) > _BETA_DIVERGENCE_BOUND:
+        if beta == 0 and 0 < abs(step) < _STEP_TOLERANCE:
+            # At beta=0 the Efron score is a sum of rational risk shares.
+            # Resolve first-step cancellation before accepting a near-null fit.
+            exact_score = Fraction()
+            for _, (control_risk, treated_risk), (control_deaths, treated_deaths) in risk_sets:
+                deaths = control_deaths + treated_deaths
+                numerator = treated_deaths * control_risk - control_deaths * treated_risk
+                for removed in range(deaths):
+                    exact_score += Fraction(numerator, deaths * (control_risk + treated_risk - removed))
+            step = float(exact_score) / information
+        if not math.isfinite(step):
+            return None
+        beta += max(-1.0, min(1.0, step))
+        if abs(beta) > _BETA_DIVERGENCE_BOUND:
             # Monotone likelihood (e.g. every event in one arm): the MLE diverges.
             return None
-        if abs(score) < _SCORE_TOLERANCE and abs(step) < 1e-10:
+        if abs(step) < _STEP_TOLERANCE:
             break
+    else:
+        return None
 
     standard_error = 1.0 / math.sqrt(information)
     z_statistic = beta / standard_error
-    p_value = 2.0 * (1.0 - _STANDARD_NORMAL.cdf(abs(z_statistic)))
+    p_value = 2.0 * standard_normal_sf(abs(z_statistic))
     p_value = min(1.0, max(0.0, p_value))
-    z_critical = _STANDARD_NORMAL.inv_cdf(1.0 - alpha / 2.0)
+    z_critical = -_STANDARD_NORMAL.inv_cdf(alpha / 2.0)
+    margin = z_critical * standard_error
+    log_lower, log_upper = beta - margin, beta + margin
+    if abs(abs(z_statistic) - z_critical) <= 8 * math.ulp(z_critical):
+        # Subtracting nearly equal z-scores can put the near-null limit on the wrong
+        # side of one. The two-sided tail has derivative -2φ(z) at |z|, so recover
+        # the tiny difference from p - alpha; the quadratic term is below precision here.
+        delta = (p_value - alpha) / (2 * _STANDARD_NORMAL.pdf(z_statistic)) * standard_error
+        if beta < 0:
+            log_upper = delta
+        else:
+            log_lower = -delta
     return {
         "log_hazard_ratio": beta,
         "standard_error": standard_error,
         "hazard_ratio": math.exp(beta),
-        "hr_ci_lower": math.exp(beta - z_critical * standard_error),
-        "hr_ci_upper": math.exp(beta + z_critical * standard_error),
+        "hr_ci_lower": math.exp(log_lower),
+        "hr_ci_upper": math.exp(log_upper),
         "z_statistic": z_statistic,
         "wald_chi_square": z_statistic * z_statistic,
         "df": 1,

@@ -14,6 +14,26 @@ def standard_normal_cdf(value: float) -> float:
     return _STANDARD_NORMAL.cdf(value)
 
 
+def _format_alpha(alpha: float) -> str:
+    return f"{alpha:.3f}" if round(alpha, 3) == alpha else str(alpha)
+
+
+def _format_p_value_at_alpha(p_value: float, alpha: float) -> str:
+    """Keep the displayed p-value on the same side of alpha as the computed value."""
+    if p_value == 0:
+        # A positive tail may underflow. Use the reporting threshold from the result card.
+        return "< 0.001"
+    compact = f"{p_value:.6g}"
+    rounded = float(compact)
+    if min(p_value, rounded) <= alpha <= max(p_value, rounded):
+        return str(p_value)
+    return compact
+
+
+def _relative_change_pct(effect: float, control: float) -> float | None:
+    return round(effect / control * 100, 2) if control != 0 else None
+
+
 def _welch_df(obs: ObservedResultsContinuous) -> float:
     control_term = (obs.control_std**2) / obs.control_n
     treatment_term = (obs.treatment_std**2) / obs.treatment_n
@@ -52,15 +72,18 @@ def _degenerate_response(
     ci_level: float,
     control_rate: float | None = None,
     treatment_rate: float | None = None,
+    observed_effect_relative: float | None = None,
+    ci_lower: float = 0.0,
+    ci_upper: float = 0.0,
 ) -> ResultsResponse:
     return ResultsResponse(
         metric_type=metric_type,
         observed_effect=0.0,
-        observed_effect_relative=0.0,
+        observed_effect_relative=observed_effect_relative,
         control_rate=control_rate,
         treatment_rate=treatment_rate,
-        ci_lower=0.0,
-        ci_upper=0.0,
+        ci_lower=ci_lower,
+        ci_upper=ci_upper,
         ci_level=round(ci_level, 4),
         p_value=1.0,
         test_statistic=0.0,
@@ -73,4 +96,3 @@ def _degenerate_response(
 
 def _bounded_probability(value: float) -> float:
     return min(1.0, max(0.0, value))
-

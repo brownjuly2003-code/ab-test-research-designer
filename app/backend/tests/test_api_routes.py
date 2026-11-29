@@ -1,17 +1,22 @@
-from pathlib import Path
+import json
+import logging
 import sys
 import uuid
+from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 import app.backend.app.main as main_module
 from app.backend.app.config import get_settings
-from app.backend.app.main import create_app
 from app.backend.app.llm.adapter import LocalOrchestratorAdapter
+from app.backend.app.main import create_app
 from app.backend.app.repository import ProjectRepository
+from app.backend.app.routes.system import create_system_router
 
 
 def _full_payload() -> dict:
@@ -920,6 +925,25 @@ def test_experiment_assign_is_sticky_to_a_recorded_exposure() -> None:
     assert data["growthbook"]["inExperiment"] is True
 
 
+def test_experiment_assign_keeps_a_recorded_holdout_outside_the_experiment() -> None:
+    client = TestClient(create_app())
+    project = _create_saved_project(client, "Recorded holdout")
+    experiment = f"/api/v1/experiments/{project['id']}"
+    user = {"user_id": "held-back"}
+    recorded = client.post(f"{experiment}/holdout", json={"holdout": [user]})
+    assert recorded.status_code == 200
+    assert recorded.json()["recorded"] == 1
+
+    response = client.post(f"{experiment}/assign", json=user)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["sticky"] is True
+    assert data["variation_index"] == -1
+    assert data["in_experiment"] is False
+    assert data["growthbook"]["inExperiment"] is False
+    assert data["growthbook"]["variationId"] == 0
+
+
 def test_experiment_assign_respects_mutual_exclusion_namespace() -> None:
     client = TestClient(create_app())
     payload = _full_payload()
@@ -1090,6 +1114,55 @@ def test_design_endpoint_builds_report_without_llm() -> None:
     assert response.status_code == 200
     assert response.json()["metrics_plan"]["primary"] == ["purchase_conversion"]
 
+
+@pytest.mark.parametrize("endpoint", ["/api/v1/design", "/api/v1/analyze"])
+@pytest.mark.parametrize("metrics,setup,message", [
+    # alpha'=.0008/9 is below the validated sequential sizing domain.
+    ({"alpha": 0.0008}, {"variants_count": 10, "traffic_split": [10] * 10}, "per-comparison alpha"),
+    ({"power": 0.9999995}, {}, "power up to"),
+])
+def test_design_and_analyze_report_sequential_domain_as_validation_error(
+    endpoint: str, metrics: dict, setup: dict, message: str,
+) -> None:
+    # The handlers build CalculationRequest themselves; its cross-field
+    # sequential check must surface as the 422 /api/v1/calculate returns, not
+    # as the generic 400 "Invalid value" production gives a stray ValueError.
+    client = TestClient(create_app())
+    payload = _full_payload()
+    payload["metrics"].update(metrics)
+    payload["setup"].update(setup)
+    payload["constraints"]["n_looks"] = 1
+    assert client.post("/api/v1/design", json=payload).status_code == 200
+
+    payload["constraints"]["n_looks"] = 3
+    response = client.post(endpoint, json=payload)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error_code"] == "validation_error"
+    assert message in response.text
+
+
+
+@pytest.mark.parametrize("endpoint", ["/api/v1/design", "/api/v1/analyze"])
+def test_validation_error_with_non_finite_input_stays_422(endpoint: str) -> None:
+    # Codex audit 2026-11-20: Python's JSON parser reads 1e309 as inf and NaN as nan. The
+    # rejected input then sits in exc.errors(), which the JSON response refused, so the
+    # 422 surfaced as a stray ValueError (400, internal message) instead.
+    client = TestClient(create_app())
+    payload = _full_payload()
+    payload["metrics"]["power"] = 0.9999995
+    payload["constraints"]["n_looks"] = 3
+    body = json.dumps(payload).replace('"std_dev": null', '"std_dev": 1e309', 1)
+    assert '"std_dev": 1e309' in body
+    response = client.post(endpoint, content=body, headers={"content-type": "application/json"})
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["input"]["std_dev"] == "inf"
+
+    payload = _full_payload()
+    body = json.dumps(payload).replace('"alpha": 0.05', '"alpha": NaN', 1)
+    response = client.post(endpoint, content=body, headers={"content-type": "application/json"})
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["input"] == "nan"
 
 def test_design_endpoint_accepts_holdout_and_mutual_exclusion_constraints() -> None:
     client = TestClient(create_app())
@@ -2584,6 +2657,166 @@ def test_project_report_csv_endpoint_returns_multisection_csv(monkeypatch) -> No
     get_settings.cache_clear()
 
 
+def _save_binary_project_for_sensitivity(client: TestClient, baseline: float, mde: float) -> tuple[str, int]:
+    project = _full_payload()
+    project["metrics"].update(baseline_value=baseline, mde_pct=mde)
+    created = client.post("/api/v1/projects", json=project)
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    calculation = client.post(
+        "/api/v1/calculate",
+        json=_cluster_calculate_body(randomization_unit="user", baseline_value=baseline, mde_pct=mde),
+    )
+    assert calculation.status_code == 200, calculation.text
+    analysis = _saved_analysis_payload()
+    analysis["calculations"] = calculation.json()
+    saved = client.post(f"/api/v1/projects/{project_id}/analysis", json=analysis)
+    assert saved.status_code == 200, saved.text
+    return project_id, analysis["calculations"]["results"]["sample_size_per_variant"]
+
+
+@pytest.mark.parametrize(
+    ("baseline", "mde", "effects"),
+    [
+        (0.1, 10, [5, 10, 15, 20]),
+        (0.9, 10, [5, 10]),
+        (0.8, 12.5, [6.25, 12.5, 18.75]),  # 25% uplift would reach exactly 100%.
+        (0.1, 0.004, [0.004, 0.006, 0.008, 1]),
+    ],
+)
+def test_saved_project_exports_feasible_sensitivity_rows(monkeypatch, tmp_path, baseline, mde, effects) -> None:
+    import csv
+    from io import BytesIO, StringIO
+
+    from openpyxl import load_workbook
+    from pypdf import PdfReader
+
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "exports.sqlite3"))
+    get_settings.cache_clear()
+    with TestClient(create_app()) as client:
+        project_id, planned_n = _save_binary_project_for_sensitivity(client, baseline, mde)
+        exports = {ext: client.get(f"/api/v1/projects/{project_id}/report/{ext}") for ext in ("csv", "xlsx", "pdf")}
+    get_settings.cache_clear()
+    assert {ext: res.text for ext, res in exports.items() if res.status_code != 200} == {}
+
+    rows = list(csv.reader(StringIO(exports["csv"].text)))
+    start = rows.index(["# Sensitivity Analysis"]) + 2
+    grid = rows[start:rows.index([], start)]
+    assert [float(row[0]) for row in grid] == effects
+    assert int(grid[effects.index(mde)][1]) == planned_n
+    sheet = load_workbook(BytesIO(exports["xlsx"].content))["Sensitivity"]
+    assert list(sheet.values)[1:] == [
+        (float(row[0]), *(int(cell) for cell in row[1:])) for row in grid
+    ]
+
+    pages = PdfReader(BytesIO(exports["pdf"].content)).pages
+    assert f"MDE: {mde}%" in pages[0].extract_text()
+    assert f"MDE={mde}%" in pages[1].extract_text()
+    table = pages[2].extract_text()
+    for row in grid:
+        assert f"{row[0]}%" in table
+
+
+@pytest.mark.parametrize(
+    ("baseline", "mde", "effects"),
+    [(0.99, 0.1, {0.1, 0.5, 1}), (0.1, 0.00004, {0.00004, 0.1, 0.5, 1, 2})],
+)
+def test_project_comparison_preserves_feasible_sensitivity_rows(monkeypatch, tmp_path, baseline, mde, effects) -> None:
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "comparison.sqlite3"))
+    get_settings.cache_clear()
+    with TestClient(create_app()) as client:
+        project_id, planned_n = _save_binary_project_for_sensitivity(client, baseline, mde)
+        other = _create_saved_project(client, "Comparison reference")
+        comparison = client.post("/api/v1/projects/compare", json={"project_ids": [project_id, other["id"]]})
+    get_settings.cache_clear()
+    assert comparison.status_code == 200, comparison.text
+    grid = comparison.json()["projects"][0]["sensitivity"]
+    assert {cell["mde"] for cell in grid["cells"]} == effects
+    assert grid["current_mde"] == mde
+    assert [
+        cell["sample_size_per_variant"] for cell in grid["cells"]
+        if cell["mde"] == mde and cell["power"] == grid["current_power"]
+    ] == [planned_n]
+
+
+@pytest.mark.parametrize(
+    ("project_factory", "metric_parameter", "current_mde"),
+    [(_ratio_full_payload, "std_dev", 0.2), (_count_full_payload, "exposure_per_user", 5.0)],
+)
+def test_comparison_sizes_ratio_and_count_from_saved_design(
+    monkeypatch, tmp_path, project_factory, metric_parameter, current_mde
+) -> None:
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "comparison.sqlite3"))
+    get_settings.cache_clear()
+    project = project_factory()
+    metrics = project["metrics"]
+    metrics.update(baseline_value=4.0, mde_pct=5.0)
+    metrics[metric_parameter] = 3.0
+    project["setup"].update(traffic_split=[20, 80], expected_daily_traffic=90)
+    if metrics["metric_type"] == "ratio":
+        project["setup"].update(randomization_unit="cluster", avg_cluster_size=10, icc=0.15)
+    project["constraints"]["holdout_fraction"] = 0.5
+    with TestClient(create_app()) as client:
+        created = client.post("/api/v1/projects", json=project)
+        assert created.status_code == 200, created.text
+        project_id = created.json()["id"]
+        design = client.post("/api/v1/design", json=project)
+        assert design.status_code == 200, design.text
+        setup_keys = (
+            "traffic_split", "variants_count", "expected_daily_traffic", "audience_share_in_test",
+            "randomization_unit", "avg_cluster_size", "icc",
+        )
+        inputs = {key: metrics[key] for key in ("metric_type", "baseline_value", "mde_pct", "alpha", "power", metric_parameter)}
+        inputs.update({key: project["setup"][key] for key in setup_keys if key in project["setup"]})
+        inputs["holdout_fraction"] = project["constraints"]["holdout_fraction"]
+        calculation = client.post("/api/v1/calculate", json=inputs)
+        assert calculation.status_code == 200, calculation.text
+        analysis = _saved_analysis_payload()
+        analysis.update(calculations=calculation.json(), report=design.json())
+        saved = client.post(f"/api/v1/projects/{project_id}/analysis", json=analysis)
+        assert saved.status_code == 200, saved.text
+
+        # Compare the saved analysis after the live project has been edited.
+        metrics[metric_parameter] = 12.0
+        assert client.put(f"/api/v1/projects/{project_id}", json=project).status_code == 200
+        other = _create_saved_project(client, "Comparison reference")
+        comparison = client.post("/api/v1/projects/compare", json={"project_ids": [project_id, other["id"]]})
+        assert comparison.status_code == 200, comparison.text
+        grid = comparison.json()["projects"][0]["sensitivity"]
+        assert grid is not None
+        assert grid["current_mde"] == pytest.approx(current_mde)
+        assert len(grid["cells"]) == 20
+        for effect, power in [(current_mde, 0.8), (1.0, 0.9)]:
+            relative_effect = effect * 100 / inputs["baseline_value"] if metrics["metric_type"] == "ratio" else effect
+            reference = client.post("/api/v1/calculate", json={**inputs, "mde_pct": relative_effect, "power": power})
+            assert reference.status_code == 200, reference.text
+            expected = reference.json()["results"]
+            cell, = [c for c in grid["cells"] if c["mde"] == effect and c["power"] == power]
+            assert (cell["sample_size_per_variant"], cell["duration_days"]) == (
+                expected["sample_size_per_variant"], expected["estimated_duration_days"]
+            )
+
+
+def test_comparison_keeps_a_saved_analysis_with_missing_sizing_inputs(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "legacy.sqlite3"))
+    get_settings.cache_clear()
+    with TestClient(create_app()) as client:
+        project = _create_saved_project(client, "Earlier analysis", metric_type="continuous")
+        other = _create_saved_project(client, "Comparison reference")
+        analysis = _saved_analysis_payload(metric_type="continuous")
+        # The saved-analysis schema accepts a TOST summary without the margin.
+        analysis["calculations"]["calculation_summary"]["planned_test"] = "tost"
+        saved = client.post(f"/api/v1/projects/{project['id']}/analysis", json=analysis)
+        assert saved.status_code == 200, saved.text
+        response = client.get("/api/v1/projects/compare", params={
+            "base_id": project["id"], "candidate_id": other["id"], "base_run_id": saved.json()["last_analysis_run_id"],
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["base_project"]["analysis_run_id"] == saved.json()["last_analysis_run_id"]
+        assert response.json()["base_project"]["sensitivity"] is None
+        assert response.json()["candidate_project"]["sensitivity"]["cells"]
+
+
 def test_project_report_xlsx_endpoint_returns_workbook_with_four_sheets(monkeypatch) -> None:
     from io import BytesIO
 
@@ -2814,6 +3047,30 @@ def test_multiple_testing_endpoint_applies_benjamini_hochberg() -> None:
     assert payload["num_rejected"] == sum(1 for m in payload["results"] if m["rejected"])
 
 
+@pytest.mark.parametrize("method", ["bh", "holm"])
+@pytest.mark.parametrize(
+    "first, second, level",
+    [(0.0249999, 0.0500004, 0.05), (2e-7, 6e-7, 5e-7)],
+)
+def test_multiple_testing_endpoint_preserves_precision(
+    method: str, first: float, second: float, level: float,
+) -> None:
+    client = TestClient(create_app())
+    response = client.post(
+        "/api/v1/multiple-testing",
+        json={
+            "metrics": [{"label": "A", "p_value": first}, {"label": "B", "p_value": second}],
+            "method": method,
+            "level": level,
+        },
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert [row["adjusted_p_value"] for row in payload["results"]] == [2 * first, second]
+    assert [row["rejected"] for row in payload["results"]] == [True, False]
+    assert payload["critical_value"] == first
+
+
 def test_multiple_testing_endpoint_supports_holm_method() -> None:
     client = TestClient(create_app())
 
@@ -2977,3 +3234,193 @@ def test_design_endpoint_carries_planned_test_into_the_report() -> None:
     # Frozen P2.1 reference: the full design path sizes exactly like /calculate (264, not 252).
     assert calculations["sample_size_per_variant"] == 264
     assert any("3/pi" in assumption for assumption in calculations["assumptions"])
+
+
+def _readyz_env(monkeypatch, **overrides: str) -> None:
+    """A readiness probe with no ambient auth and no frontend dist to look for."""
+    for name in (
+        "AB_API_TOKEN",
+        "AB_READONLY_API_TOKEN",
+        "AB_ADMIN_TOKEN",
+        "AB_PUBLIC_DEMO",
+        "AB_API_KEYS_ONLY",
+        "AB_ALLOW_INSECURE_PRODUCTION",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
+    for name, value in overrides.items():
+        monkeypatch.setenv(name, value)
+    get_settings.cache_clear()
+
+
+def test_readyz_reports_auth_mode_open_when_nothing_gates_a_mutation(monkeypatch) -> None:
+    """"ready" and "open" are different answers and an operator needs both.
+
+    A local instance with no token is ready and wide open at the same time, so
+    readiness alone cannot tell an operator whether traffic is safe to send.
+    """
+    _readyz_env(monkeypatch)
+
+    with TestClient(create_app()) as client:
+        response = client.get("/readyz")
+
+    assert response.status_code == 200
+    assert response.json()["auth_mode"] == "open"
+    get_settings.cache_clear()
+
+
+def test_readyz_reports_auth_mode_token_when_a_write_token_is_configured(monkeypatch) -> None:
+    _readyz_env(monkeypatch, AB_API_TOKEN="super-secret-token")
+
+    with TestClient(create_app()) as client:
+        response = client.get("/readyz", headers={"Authorization": "Bearer super-secret-token"})
+
+    assert response.status_code == 200
+    assert response.json()["auth_mode"] == "token"
+    get_settings.cache_clear()
+
+
+class _ReadyzStubRepository:
+    """Enough repository for `/readyz`: a storage summary and an API-key answer."""
+
+    backend_name = "sqlite"
+    schema_version = 1
+
+    def __init__(self, *, has_keys: bool = False) -> None:
+        self._has_keys = has_keys
+
+    def has_api_keys(self) -> bool:
+        return self._has_keys
+
+    def get_diagnostics_summary(self) -> dict:
+        return {
+            "sqlite_user_version": self.schema_version,
+            "journal_mode": "WAL",
+            "write_probe_ok": True,
+            "write_probe_detail": "ok",
+        }
+
+
+def _readyz_auth_mode(monkeypatch, *, has_keys: bool = False, **overrides: str) -> str:
+    """Read `auth_mode` off the system router with the app's auth middleware out of the way.
+
+    An admin-only deployment closes `/readyz` to anonymous callers and the admin
+    token does not carry read scope, so the mode it reports is unreachable through
+    `create_app()`. Mounting the router alone keeps the branch under test.
+    """
+    _readyz_env(monkeypatch, **overrides)
+    settings = get_settings()
+    repository = _ReadyzStubRepository(has_keys=has_keys)
+    app = FastAPI()
+    app.include_router(create_system_router(settings, repository, {}, datetime.now(UTC)))
+    with TestClient(app) as client:
+        payload = client.get("/readyz").json()
+    get_settings.cache_clear()
+    assert isinstance(payload["auth_mode"], str)
+    return payload["auth_mode"]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "has_keys", "expected"),
+    [
+        ({}, False, "open"),
+        ({"AB_API_TOKEN": "super-secret-token"}, False, "token"),
+        ({"AB_READONLY_API_TOKEN": "super-secret-token"}, False, "readonly"),
+        (
+            {"AB_API_TOKEN": "super-secret-token", "AB_READONLY_API_TOKEN": "another-secret"},
+            False,
+            "dual_token",
+        ),
+        ({}, True, "api_keys"),
+        ({"AB_API_TOKEN": "super-secret-token"}, True, "hybrid"),
+        ({"AB_ADMIN_TOKEN": "super-secret-admin-token"}, False, "admin_only"),
+        ({"AB_PUBLIC_DEMO": "true"}, False, "public_demo"),
+    ],
+)
+def test_readyz_reserves_open_for_a_genuinely_open_surface(
+    monkeypatch, overrides: dict[str, str], has_keys: bool, expected: str
+) -> None:
+    """`get_auth_mode` calls the last two cases "open"; `auth_enabled()` disagrees.
+
+    An admin token or public-demo mode already makes anonymous mutations answer
+    401, so reporting either as "open" on a readiness probe would be a lie in the
+    dangerous direction.
+    """
+    assert _readyz_auth_mode(monkeypatch, has_keys=has_keys, **overrides) == expected
+
+
+def test_readyz_auth_mode_reports_closed_in_production_with_no_usable_credential(monkeypatch) -> None:
+    """I-02 R4: production without the opt-out never reports open.
+
+    With nothing usable left — no static token, no key row — the probe answers with
+    the distinct value closed, because auth_enabled() still rejects everyone.
+    """
+    mode = _readyz_auth_mode(
+        monkeypatch,
+        has_keys=False,
+        AB_ENV="production",
+        AB_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/abtest",
+        AB_API_KEYS_ONLY="true",
+    )
+
+    assert mode == "closed"
+
+
+def test_readyz_auth_mode_insecure_production_opt_out_still_reports_open(monkeypatch) -> None:
+    """I-02 R5: the opt-out keeps today's posture, open included."""
+    mode = _readyz_auth_mode(
+        monkeypatch,
+        has_keys=False,
+        AB_ENV="production",
+        AB_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/abtest",
+        AB_ALLOW_INSECURE_PRODUCTION="true",
+    )
+
+    assert mode == "open"
+
+
+def test_readyz_auth_mode_local_stays_open_without_auth_material(monkeypatch) -> None:
+    """I-02 R6: the production branch must not leak into non-production."""
+    assert _readyz_auth_mode(monkeypatch, has_keys=False) == "open"
+
+
+def _startup_warnings(app) -> list[logging.LogRecord]:
+    """Warnings the lifespan emits, collected past `configure_logging`.
+
+    `create_app()` calls `logging.basicConfig(force=True)`, which drops every
+    handler the root logger has -- caplog's included -- so the handler has to be
+    attached after the app is built and before the lifespan runs.
+    """
+    records: list[logging.LogRecord] = []
+
+    class _Collector(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    collector = _Collector(level=logging.WARNING)
+    logger = logging.getLogger("app.backend.app.main")
+    logger.addHandler(collector)
+    try:
+        with TestClient(app):
+            pass
+    finally:
+        logger.removeHandler(collector)
+    return [record for record in records if record.getMessage().startswith("auth is open")]
+
+
+def test_startup_warns_once_when_the_auth_surface_is_open(monkeypatch) -> None:
+    """The open door is one INFO field among fifteen; it needs its own warning."""
+    _readyz_env(monkeypatch)
+
+    open_warnings = _startup_warnings(create_app())
+
+    assert len(open_warnings) == 1
+    assert open_warnings[0].fields["event"] == "auth_open"
+    get_settings.cache_clear()
+
+
+def test_startup_does_not_warn_when_a_token_is_configured(monkeypatch) -> None:
+    _readyz_env(monkeypatch, AB_API_TOKEN="super-secret-token")
+
+    assert _startup_warnings(create_app()) == []
+    get_settings.cache_clear()

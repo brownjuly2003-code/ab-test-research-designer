@@ -45,12 +45,25 @@ def _healthy_repository(*, active_write_key: bool = False) -> _FakeRepository:
 
 
 def _production_settings(monkeypatch, **env: str):
+    """Production settings for the startup-gate tests.
+
+    I-02 (docs/specs/production-auth.md R1) makes tokenless production invalid at
+    `get_settings()` itself, so a tokenless call declares the keys-only bootstrap to
+    stay reachable; a call that brings its own write-capable credential or the
+    insecure opt-out opts out, because keys-only excludes AB_API_TOKEN (R3).
+    """
     monkeypatch.setenv("AB_ENV", "production")
     monkeypatch.setenv("AB_DATABASE_URL", POSTGRES_URL)
     for token_name in ("AB_API_TOKEN", "AB_READONLY_API_TOKEN", "AB_ADMIN_TOKEN"):
         monkeypatch.delenv(token_name, raising=False)
     monkeypatch.delenv("AB_ALLOW_INSECURE_PRODUCTION", raising=False)
     monkeypatch.delenv("AB_PUBLIC_DEMO", raising=False)
+    monkeypatch.delenv("AB_API_KEYS_ONLY", raising=False)
+    if not any(
+        name in env
+        for name in ("AB_API_TOKEN", "AB_ADMIN_TOKEN", "AB_ALLOW_INSECURE_PRODUCTION", "AB_API_KEYS_ONLY")
+    ):
+        env["AB_API_KEYS_ONLY"] = "true"
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     get_settings.cache_clear()
@@ -155,3 +168,26 @@ def test_verify_production_auth_escape_hatch_stays_quiet_when_auth_exists(monkey
         _verify_production_auth(settings, _healthy_repository())
 
     assert [record for record in caplog.records if record.levelno == logging.WARNING] == []
+
+
+def test_production_requires_token_keys_only_startup_requires_a_write_key(monkeypatch) -> None:
+    """I-02 R2: the keys-only declaration defers to today's startup rule — an active write key."""
+    settings = _production_settings(monkeypatch)  # tokenless: declares AB_API_KEYS_ONLY=true
+
+    with pytest.raises(RuntimeError, match="refuses to start without auth material"):
+        _verify_production_auth(settings, _healthy_repository(active_write_key=False))
+
+
+def test_production_requires_token_keys_only_starts_on_an_active_write_key(monkeypatch) -> None:
+    settings = _production_settings(monkeypatch)
+
+    # Should not raise.
+    _verify_production_auth(settings, _healthy_repository(active_write_key=True))
+
+
+def test_production_requires_token_keys_only_admin_token_recovers_without_a_write_key(monkeypatch) -> None:
+    """I-02 R3's recovery path at startup: admin next to keys-only boots on an empty key table."""
+    settings = _production_settings(monkeypatch, AB_ADMIN_TOKEN=ADMIN_TOKEN, AB_API_KEYS_ONLY="true")
+
+    # Should not raise.
+    _verify_production_auth(settings, _healthy_repository(active_write_key=False))

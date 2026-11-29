@@ -1,0 +1,861 @@
+{
+  "schema_version": 1,
+  "id": "cuped_multi_covariate",
+  "description": "Common-slope covariate adjustment with two and three full-rank covariates, unequal arms (12 control, 18 treatment), unequal covariate means and nonzero residual variance.",
+  "conceptual_source": {
+    "citation": "Deng A., Xu Y., Kohavi R., Walker T. (2013). Improving the Sensitivity of Online Controlled Experiments by Utilizing Pre-Experiment Data. WSDM 2013, pp. 123-132.",
+    "doi": "10.1145/2433396.2433413",
+    "author_pdf": "https://exp-platform.com/Documents/2013-02-CUPED-ImprovingSensitivityOfControlledExperiments.pdf",
+    "locator": "PDF p.4, section 3.2.1, equations (3)-(5), including the multiple-variable form",
+    "role": "Motivates the control-variate adjustment only. No number in this fixture is transcribed from the paper, and the constructed rows are not Bing data."
+  },
+  "design": {
+    "alpha": "0.050000000000000003",
+    "alternative": "two-sided",
+    "model": "y ~ intercept + T + X1 + ... + Xk, common slopes",
+    "covariance": "nonrobust",
+    "inference": "student_t",
+    "residual_df": "N - 2 - k",
+    "arm_orientation": "treatment (T=1) minus control (T=0)",
+    "complete_case": true,
+    "adjusted_mean": "arm mean of y minus the external slopes times (arm covariate mean minus grand covariate mean)",
+    "variance_reduction": "100 * (1 - SE(T)^2 / (s_yc^2 / n_c + s_yt^2 / n_t)), per comparison",
+    "not_established": "No heteroskedastic or post-treatment-covariate guarantee."
+  },
+  "computed_output_provenance": {
+    "label": "statsmodels OLS on constructed complete-case rows",
+    "interpretation": "Independent regression fit; expected values are not derived from the project.",
+    "exporter": "scripts/export_r203_cuped.py",
+    "exporter_sha256": "6a4f6918a76b8d550424357cb7c6ada1e869f14e3c0f22200f28c5dc080a5ca2",
+    "command": ".tmp/r1-oracle-venv/Scripts/python.exe scripts/export_r203_cuped.py",
+    "working_directory": "repository root",
+    "environment": {
+      "OMP_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "MKL_NUM_THREADS": "1",
+      "NUMEXPR_NUM_THREADS": "1"
+    },
+    "runtime": {
+      "python": "3.13.7",
+      "implementation": "CPython",
+      "sys_version": "3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)]",
+      "platform": "Windows-11-10.0.26300-SP0"
+    },
+    "dependencies": {
+      "statsmodels": "0.14.6",
+      "numpy": "2.5.1",
+      "scipy": "1.17.1",
+      "pandas": "2.3.2",
+      "patsy": "1.0.3",
+      "packaging": "26.2"
+    },
+    "calls": [
+      "sm.OLS(y, sm.add_constant(np.column_stack([T, X[:, :k]]))).fit(use_t=True)",
+      "fit.params, fit.bse, fit.tvalues, fit.pvalues, fit.conf_int(.05), fit.cov_params(), fit.df_resid, fit.ssr"
+    ],
+    "numeric_encoding": "Decimal strings formatted with .17g (17 significant digits); counts remain exact integers.",
+    "input_sha256_encoding": "UTF-8 JSON of a case's inputs, sorted keys, separators=(',', ':'), no trailing newline"
+  },
+  "second_producer": {
+    "fixture": "app/backend/tests/fixtures/statistical_oracle/cuped_multi_covariate_lm.json",
+    "exporter": "scripts/export_r203_cuped_lm.R",
+    "rows_command": "<python> scripts/export_r203_cuped.py --rows-dir <rows-dir>",
+    "rows_encoding": "k<count>.csv: the column names, then one line per stored row; the stored decimal strings joined by commas, LF line endings, ASCII",
+    "agreement": "Every cell of the fit table, the coefficient covariance and SSE within the second_producer tolerance; every p-value also within the p_relative tolerance; row labels, row count and residual df exact."
+  },
+  "cases": {
+    "k2": {
+      "num_covariates": 2,
+      "covariate_names": [
+        "X1",
+        "X2"
+      ],
+      "inputs": {
+        "columns": [
+          "T",
+          "X1",
+          "X2",
+          "y"
+        ],
+        "rows": [
+          [
+            "0",
+            "0",
+            "0",
+            "10.300000000000001"
+          ],
+          [
+            "0",
+            "1",
+            "0.20000000000000001",
+            "10.880000000000001"
+          ],
+          [
+            "0",
+            "2",
+            "0",
+            "12.9"
+          ],
+          [
+            "0",
+            "3",
+            "0.20000000000000001",
+            "13.08"
+          ],
+          [
+            "0",
+            "4",
+            "0",
+            "14.9"
+          ],
+          [
+            "0",
+            "0",
+            "1.2",
+            "8.9799999999999986"
+          ],
+          [
+            "0",
+            "1",
+            "1",
+            "10.9"
+          ],
+          [
+            "0",
+            "2",
+            "1.2",
+            "11.48"
+          ],
+          [
+            "0",
+            "3",
+            "1",
+            "13.5"
+          ],
+          [
+            "0",
+            "4",
+            "1.2",
+            "13.68"
+          ],
+          [
+            "0",
+            "0",
+            "2",
+            "8.9000000000000004"
+          ],
+          [
+            "0",
+            "1",
+            "2.2000000000000002",
+            "9.5799999999999983"
+          ],
+          [
+            "1",
+            "2.7000000000000002",
+            "2.3999999999999999",
+            "12.850000000000001"
+          ],
+          [
+            "1",
+            "3.7000000000000002",
+            "2.6000000000000001",
+            "13.43"
+          ],
+          [
+            "1",
+            "4.7000000000000002",
+            "2.3999999999999999",
+            "15.449999999999999"
+          ],
+          [
+            "1",
+            "0.69999999999999996",
+            "0.60000000000000009",
+            "10.83"
+          ],
+          [
+            "1",
+            "1.7",
+            "0.40000000000000002",
+            "12.65"
+          ],
+          [
+            "1",
+            "2.7000000000000002",
+            "0.60000000000000009",
+            "13.329999999999998"
+          ],
+          [
+            "1",
+            "3.7000000000000002",
+            "0.40000000000000002",
+            "15.25"
+          ],
+          [
+            "1",
+            "4.7000000000000002",
+            "0.60000000000000009",
+            "15.830000000000002"
+          ],
+          [
+            "1",
+            "0.69999999999999996",
+            "1.3999999999999999",
+            "11.25"
+          ],
+          [
+            "1",
+            "1.7",
+            "1.6000000000000001",
+            "11.43"
+          ],
+          [
+            "1",
+            "2.7000000000000002",
+            "1.3999999999999999",
+            "13.25"
+          ],
+          [
+            "1",
+            "3.7000000000000002",
+            "1.6000000000000001",
+            "13.93"
+          ],
+          [
+            "1",
+            "4.7000000000000002",
+            "1.3999999999999999",
+            "15.850000000000001"
+          ],
+          [
+            "1",
+            "0.69999999999999996",
+            "2.6000000000000001",
+            "9.8300000000000001"
+          ],
+          [
+            "1",
+            "1.7",
+            "2.3999999999999999",
+            "11.85"
+          ],
+          [
+            "1",
+            "2.7000000000000002",
+            "2.6000000000000001",
+            "12.029999999999999"
+          ],
+          [
+            "1",
+            "3.7000000000000002",
+            "2.3999999999999999",
+            "13.85"
+          ],
+          [
+            "1",
+            "4.7000000000000002",
+            "2.6000000000000001",
+            "14.529999999999999"
+          ]
+        ]
+      },
+      "input_sha256": "ecb067063a40837950d51ff1fa90a0de69bfe28d4ecd704b20b1d4d3161fb1f6",
+      "reference": {
+        "rank": 4,
+        "residual_df": 26,
+        "sse": "3.1810759422883388",
+        "treatment_standard_error": "0.15534607431010256",
+        "raw_estimator_variance": "0.50562370766488429",
+        "grand_covariate_mean": [
+          "2.4200000000000013",
+          "1.3400000000000001"
+        ],
+        "arms": {
+          "control": {
+            "treatment_indicator": 0,
+            "n": 12,
+            "mean_y": "11.589999999999998",
+            "mean_x": [
+              "1.75",
+              "0.84999999999999998"
+            ],
+            "sample_variance_y": "3.9684727272727285",
+            "adjusted_mean": "12.084095738731687"
+          },
+          "treatment": {
+            "treatment_indicator": 1,
+            "n": 18,
+            "mean_y": "13.19",
+            "mean_x": [
+              "2.8666666666666676",
+              "1.6666666666666667"
+            ],
+            "sample_variance_y": "3.1485176470588248",
+            "adjusted_mean": "12.860602840845543"
+          }
+        },
+        "within_arm_centered_cross_products": {
+          "sxx": [
+            [
+              "58.750000000000007",
+              "-1.2499999999999996"
+            ],
+            [
+              "-1.2499999999999996",
+              "19.050000000000001"
+            ]
+          ],
+          "sxy": [
+            "71.25",
+            "-13.530000000000005"
+          ],
+          "syy": "97.178000000000026"
+        },
+        "fit_rows": [
+          "intercept",
+          "T",
+          "X1",
+          "X2"
+        ],
+        "fit_columns": [
+          "coefficient",
+          "standard_error",
+          "t",
+          "p",
+          "ci_lower",
+          "ci_upper"
+        ],
+        "fit": [
+          [
+            "10.027983447041716",
+            "0.14709284380708063",
+            "68.174516091305577",
+            "7.5925516041042603e-31",
+            "9.725629776382565",
+            "10.330337117700868"
+          ],
+          [
+            "0.77650710211385809",
+            "0.15534607431010256",
+            "4.9985627609989747",
+            "3.3732492600240961e-05",
+            "0.45718867319183887",
+            "1.0958255310358773"
+          ],
+          [
+            "1.199328934123703",
+            "0.045666715903061893",
+            "26.262649073989785",
+            "3.0246150142349511e-20",
+            "1.1054596552188185",
+            "1.2931982130285875"
+          ],
+          [
+            "-0.63154009618611018",
+            "0.080196649809770607",
+            "-7.8748937478578771",
+            "2.3741119866635469e-08",
+            "-0.79638667075062708",
+            "-0.46669352162159328"
+          ]
+        ],
+        "coefficient_covariance": [
+          [
+            "0.021636304699254219",
+            "-0.0013304543902429476",
+            "-0.0037658500568588534",
+            "-0.0057062480876095304"
+          ],
+          [
+            "-0.0013304543902429476",
+            "0.024132402803559907",
+            "-0.0024405043779333392",
+            "-0.0054051990278315672"
+          ],
+          [
+            "-0.0037658500568588534",
+            "-0.0024405043779333392",
+            "0.0020854489413709662",
+            "0.00013684048171725365"
+          ],
+          [
+            "-0.0057062480876095304",
+            "-0.0054051990278315672",
+            "0.00013684048171725365",
+            "0.0064315026407109803"
+          ]
+        ]
+      },
+      "expected": {
+        "theta_1": "1.199328934123703",
+        "theta_2": "-0.63154009618611018",
+        "control_adjusted_mean": "12.084095738731687",
+        "treatment_adjusted_mean": "12.860602840845543",
+        "observed_effect": "0.77650710211385809",
+        "test_statistic": "4.9985627609989747",
+        "p_value": "3.3732492600240961e-05",
+        "ci_lower": "0.45718867319183887",
+        "ci_upper": "1.0958255310358773",
+        "variance_reduction_pct": "95.227201090904089"
+      }
+    },
+    "k3": {
+      "num_covariates": 3,
+      "covariate_names": [
+        "X1",
+        "X2",
+        "X3"
+      ],
+      "inputs": {
+        "columns": [
+          "T",
+          "X1",
+          "X2",
+          "X3",
+          "y"
+        ],
+        "rows": [
+          [
+            "0",
+            "0",
+            "0",
+            "-3",
+            "9.4000000000000004"
+          ],
+          [
+            "0",
+            "1",
+            "0.20000000000000001",
+            "-2",
+            "10.280000000000001"
+          ],
+          [
+            "0",
+            "2",
+            "0",
+            "-1",
+            "12.6"
+          ],
+          [
+            "0",
+            "3",
+            "0.20000000000000001",
+            "0",
+            "13.08"
+          ],
+          [
+            "0",
+            "4",
+            "0",
+            "1",
+            "15.199999999999999"
+          ],
+          [
+            "0",
+            "0",
+            "1.2",
+            "2",
+            "9.5800000000000001"
+          ],
+          [
+            "0",
+            "1",
+            "1",
+            "3",
+            "11.800000000000001"
+          ],
+          [
+            "0",
+            "2",
+            "1.2",
+            "-3",
+            "10.58"
+          ],
+          [
+            "0",
+            "3",
+            "1",
+            "-2",
+            "12.9"
+          ],
+          [
+            "0",
+            "4",
+            "1.2",
+            "-1",
+            "13.380000000000001"
+          ],
+          [
+            "0",
+            "0",
+            "2",
+            "0",
+            "8.9000000000000004"
+          ],
+          [
+            "0",
+            "1",
+            "2.2000000000000002",
+            "1",
+            "9.879999999999999"
+          ],
+          [
+            "1",
+            "2.7000000000000002",
+            "2.3999999999999999",
+            "2",
+            "13.450000000000001"
+          ],
+          [
+            "1",
+            "3.7000000000000002",
+            "2.6000000000000001",
+            "3",
+            "14.33"
+          ],
+          [
+            "1",
+            "4.7000000000000002",
+            "2.3999999999999999",
+            "-3",
+            "14.550000000000001"
+          ],
+          [
+            "1",
+            "0.69999999999999996",
+            "0.60000000000000009",
+            "-2",
+            "10.229999999999999"
+          ],
+          [
+            "1",
+            "1.7",
+            "0.40000000000000002",
+            "-1",
+            "12.35"
+          ],
+          [
+            "1",
+            "2.7000000000000002",
+            "0.60000000000000009",
+            "0",
+            "13.329999999999998"
+          ],
+          [
+            "1",
+            "3.7000000000000002",
+            "0.40000000000000002",
+            "1",
+            "15.550000000000001"
+          ],
+          [
+            "1",
+            "4.7000000000000002",
+            "0.60000000000000009",
+            "2",
+            "16.43"
+          ],
+          [
+            "1",
+            "0.69999999999999996",
+            "1.3999999999999999",
+            "3",
+            "12.15"
+          ],
+          [
+            "1",
+            "1.7",
+            "1.6000000000000001",
+            "-3",
+            "10.529999999999999"
+          ],
+          [
+            "1",
+            "2.7000000000000002",
+            "1.3999999999999999",
+            "-2",
+            "12.65"
+          ],
+          [
+            "1",
+            "3.7000000000000002",
+            "1.6000000000000001",
+            "-1",
+            "13.629999999999999"
+          ],
+          [
+            "1",
+            "4.7000000000000002",
+            "1.3999999999999999",
+            "0",
+            "15.850000000000001"
+          ],
+          [
+            "1",
+            "0.69999999999999996",
+            "2.6000000000000001",
+            "1",
+            "10.130000000000001"
+          ],
+          [
+            "1",
+            "1.7",
+            "2.3999999999999999",
+            "2",
+            "12.449999999999999"
+          ],
+          [
+            "1",
+            "2.7000000000000002",
+            "2.6000000000000001",
+            "3",
+            "12.93"
+          ],
+          [
+            "1",
+            "3.7000000000000002",
+            "2.3999999999999999",
+            "-3",
+            "12.949999999999999"
+          ],
+          [
+            "1",
+            "4.7000000000000002",
+            "2.6000000000000001",
+            "-2",
+            "13.93"
+          ]
+        ]
+      },
+      "input_sha256": "66b444adf33da37a9dc5656e9523c5051f9a66d48372d87ba8c5df5d1984fc86",
+      "reference": {
+        "rank": 5,
+        "residual_df": 25,
+        "sse": "3.1700351862481364",
+        "treatment_standard_error": "0.15844200096594857",
+        "raw_estimator_variance": "0.5040802584670232",
+        "grand_covariate_mean": [
+          "2.4200000000000013",
+          "1.3400000000000001",
+          "-0.16666666666666666"
+        ],
+        "arms": {
+          "control": {
+            "treatment_indicator": 0,
+            "n": 12,
+            "mean_y": "11.465000000000002",
+            "mean_x": [
+              "1.75",
+              "0.84999999999999998",
+              "-0.41666666666666669"
+            ],
+            "sample_variance_y": "3.8892454545454545",
+            "adjusted_mean": "12.035805658100212"
+          },
+          "treatment": {
+            "treatment_indicator": 1,
+            "n": 18,
+            "mean_y": "13.190000000000001",
+            "mean_x": [
+              "2.8666666666666676",
+              "1.6666666666666667",
+              "0"
+            ],
+            "sample_variance_y": "3.2395764705882364",
+            "adjusted_mean": "12.809462894599863"
+          }
+        },
+        "within_arm_centered_cross_products": {
+          "sxx": [
+            [
+              "58.750000000000007",
+              "-1.2499999999999996",
+              "-11.249999999999998"
+            ],
+            [
+              "-1.2499999999999996",
+              "19.050000000000001",
+              "7.8499999999999996"
+            ],
+            [
+              "-11.249999999999998",
+              "7.8499999999999996",
+              "122.91666666666667"
+            ]
+          ],
+          "sxy": [
+            "67.875",
+            "-11.174999999999997",
+            "19.565000000000005"
+          ],
+          "syy": "97.854500000000016"
+        },
+        "fit_rows": [
+          "intercept",
+          "T",
+          "X1",
+          "X2",
+          "X3"
+        ],
+        "fit_columns": [
+          "coefficient",
+          "standard_error",
+          "t",
+          "p",
+          "ci_lower",
+          "ci_upper"
+        ],
+        "fit": [
+          [
+            "10.032210875274947",
+            "0.15042907330070579",
+            "66.690638020621762",
+            "1.1014236940306435e-29",
+            "9.7223963993571907",
+            "10.342025351192703"
+          ],
+          [
+            "0.7736572364996479",
+            "0.15844200096594857",
+            "4.8829049859444646",
+            "5.0469714368677982e-05",
+            "0.44733982713490167",
+            "1.0999746458643942"
+          ],
+          [
+            "1.2011009835376922",
+            "0.046876470965463615",
+            "25.622683593707535",
+            "1.8276175575365814e-19",
+            "1.1045570843672994",
+            "1.2976448827080851"
+          ],
+          [
+            "-0.63541455874959074",
+            "0.082691910048196926",
+            "-7.684119986819022",
+            "4.8586748553473916e-08",
+            "-0.80572173549466009",
+            "-0.4651073820045214"
+          ],
+          [
+            "0.30968453166901699",
+            "0.032820202314728229",
+            "9.4357898436855319",
+            "1.0215710762466163e-09",
+            "0.24209005969267119",
+            "0.37727900364536282"
+          ]
+        ],
+        "coefficient_covariance": [
+          [
+            "0.022628906094109114",
+            "-0.0015172350529293658",
+            "-0.0038168554471930956",
+            "-0.0061020112555357177",
+            "0.00047019729637289785"
+          ],
+          [
+            "-0.0015172350529293658",
+            "0.025103867670093646",
+            "-0.0025873149909167782",
+            "-0.0054750842042575222",
+            "-0.00031697737558124549"
+          ],
+          [
+            "-0.0038168554471930956",
+            "-0.0025873149909167782",
+            "0.0021974035301759532",
+            "6.2968190963284395e-05",
+            "0.00019709686304068643"
+          ],
+          [
+            "-0.0061020112555357177",
+            "-0.0054750842042575222",
+            "6.2968190963284395e-05",
+            "0.0068379519874190919",
+            "-0.00043093855690497262"
+          ],
+          [
+            "0.00047019729637289785",
+            "-0.00031697737558124549",
+            "0.00019709686304068643",
+            "-0.00043093855690497262",
+            "0.0010771656799796921"
+          ]
+        ]
+      },
+      "expected": {
+        "theta_1": "1.2011009835376922",
+        "theta_2": "-0.63541455874959074",
+        "theta_3": "0.30968453166901699",
+        "control_adjusted_mean": "12.035805658100212",
+        "treatment_adjusted_mean": "12.809462894599863",
+        "observed_effect": "0.7736572364996479",
+        "test_statistic": "4.8829049859444646",
+        "p_value": "5.0469714368677982e-05",
+        "ci_lower": "0.44733982713490167",
+        "ci_upper": "1.0999746458643942",
+        "variance_reduction_pct": "95.019866926263305"
+      }
+    }
+  },
+  "tolerances": {
+    "theta": {
+      "absolute": "5.0100000000000005e-07",
+      "relative": "0",
+      "rationale": "Production slopes are rounded to six decimals; half-unit plus roundoff."
+    },
+    "adjusted_mean": {
+      "absolute": "5.0100000000000005e-07",
+      "relative": "0",
+      "rationale": "Production adjusted means are rounded to six decimals; half-unit plus roundoff."
+    },
+    "observed_effect": {
+      "absolute": "5.1999999999999997e-05",
+      "relative": "0",
+      "rationale": "Production contrast is rounded to four decimals; half-unit plus 2e-6 numerical allowance."
+    },
+    "test_statistic": {
+      "absolute": "5.1999999999999997e-05",
+      "relative": "0",
+      "rationale": "Production t is rounded to four decimals; half-unit plus 2e-6 numerical allowance."
+    },
+    "ci": {
+      "absolute": "5.1999999999999997e-05",
+      "relative": "0",
+      "rationale": "Production interval endpoints are rounded to four decimals; half-unit plus 2e-6."
+    },
+    "p_value": {
+      "absolute": "9.9999999999999995e-07",
+      "relative": "0",
+      "rationale": "Production p is rounded to six decimals; half-unit plus the existing 5e-7 tail allowance."
+    },
+    "variance_reduction_pct": {
+      "absolute": "5.1e-05",
+      "relative": "0",
+      "rationale": "Production percentage is rounded to four decimals; half-unit plus 1e-6 arithmetic allowance."
+    },
+    "closed_form": {
+      "absolute": "1e-10",
+      "relative": "0",
+      "rationale": "Agreement of every stored reference number with a NumPy/SciPy closed-form refit of the stored rows."
+    },
+    "second_producer": {
+      "absolute": "1e-10",
+      "relative": "0",
+      "rationale": "Agreement of the stored statsmodels fit with R/stats lm on the same rows (specification section 5)."
+    },
+    "p_relative": {
+      "absolute": "0",
+      "relative": "1.0000000000000001e-09",
+      "rationale": "Every stored p-value against the closed-form refit and against R, relative to the larger value: an absolute tolerance cannot tell a p-value below 1e-10 from zero."
+    },
+    "exact": {
+      "absolute": "0",
+      "relative": "0",
+      "rationale": "Exact count, identity or integrity check."
+    }
+  }
+}

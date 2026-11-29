@@ -22,11 +22,23 @@ def build_analysis_summary(analysis_payload: dict[str, Any]) -> dict[str, Any]:
     warnings = calculations.get("warnings", [])
     advice = analysis_payload.get("advice", {})
 
+    # The plan the analysis reported: the sequential maximum when the design has interim looks
+    # (same rule as ``services.calculations_service.planned_design_size``; analyses stored
+    # before the sequential total and duration existed keep their fixed-horizon numbers).
+    if calculations.get("sequential_duration_days") is not None:
+        planned = {
+            "sample_size_per_variant": calculations.get("sequential_adjusted_sample_size"),
+            "total_sample_size": calculations.get("sequential_total_sample_size"),
+            "estimated_duration_days": calculations.get("sequential_duration_days"),
+        }
+    else:
+        planned = results
+
     return {
         "metric_type": calculation_summary.get("metric_type"),
-        "sample_size_per_variant": results.get("sample_size_per_variant"),
-        "total_sample_size": results.get("total_sample_size"),
-        "estimated_duration_days": results.get("estimated_duration_days"),
+        "sample_size_per_variant": planned.get("sample_size_per_variant"),
+        "total_sample_size": planned.get("total_sample_size"),
+        "estimated_duration_days": planned.get("estimated_duration_days"),
         "warnings_count": len(warnings) if isinstance(warnings, list) else 0,
         "advice_available": bool(advice.get("available")),
     }
@@ -71,6 +83,7 @@ def api_key_row_to_record(row: sqlite3.Row) -> dict[str, Any]:
         "id": row["id"],
         "name": row["name"],
         "scope": row["scope"],
+        "role": row["role"],
         "created_at": row["created_at"],
         "last_used_at": row["last_used_at"],
         "revoked_at": row["revoked_at"],

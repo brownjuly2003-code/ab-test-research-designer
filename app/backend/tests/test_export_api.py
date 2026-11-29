@@ -1,11 +1,15 @@
 import base64
-from pathlib import Path
+import re
 import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from app.backend.app.i18n import Language, translate
 from app.backend.app.main import create_app
 from app.backend.app.services.calculations_service import calculate_experiment_metrics
 from app.backend.app.services.design_service import build_experiment_report
@@ -538,6 +542,26 @@ def test_export_html_endpoint_returns_html_document() -> None:
     assert "Executive Summary" in content
 
 
+@pytest.mark.parametrize("endpoint", ["html", "html-standalone"])
+@pytest.mark.parametrize(("header", "language", "direction"), [
+    ("ar-EG", "ar", "rtl"),
+    ("ru-RU", "ru", "ltr"),
+    ("ja-JP", "en", "ltr"),
+])
+def test_html_exports_declare_the_resolved_language_and_direction(
+    endpoint: str, header: str, language: str, direction: str,
+) -> None:
+    standalone = endpoint == "html-standalone"
+    response = TestClient(create_app()).post(
+        f"/api/v1/export/{endpoint}",
+        json=_standalone_payload() if standalone else _report_payload(),
+        headers={"Accept-Language": header},
+    )
+    assert response.status_code == 200
+    html = response.text if standalone else response.json()["content"]
+    assert f'<html lang="{language}" dir="{direction}">' in html
+
+
 def test_export_html_escapes_user_supplied_content() -> None:
     client = TestClient(create_app())
     payload = _report_payload()
@@ -565,6 +589,115 @@ def test_export_html_standalone_endpoint_returns_self_contained_html_document() 
     assert "<svg" in response.text
     assert "Sensitivity Table" in response.text
     assert "Checkout redesign" in response.text
+    assert "<li>Validate event quality before launch.</li>" in response.text
+
+
+@pytest.mark.parametrize(("language", "nine_days"), [
+    ("en", "9d"), ("ru", "9 дн."), ("de", "9 Tg."), ("es", "9 d"),
+    ("fr", "9 j"), ("zh", "9天"), ("ar", "9 ي"),
+])
+def test_standalone_export_localizes_both_charts(language: Language, nine_days: str) -> None:
+    response = TestClient(create_app()).post(
+        "/api/v1/export/html-standalone", json=_standalone_payload(), headers={"Accept-Language": language},
+    )
+    assert response.status_code == 200
+    curve, grid = [ET.fromstring(svg) for svg in re.findall(r"<svg\b.*?</svg>", response.text, re.DOTALL)]
+
+    def label(key: str) -> str:
+        return translate(f"export.standalone.{key}", language=language)
+
+    headings = re.findall(r"<h2>(.*?)</h2>", response.text)
+    assert label("power_curve") in headings and label("sensitivity_table") in headings
+    assert curve.get("aria-label") == label("power_curve_aria")
+    assert grid.get("aria-label") == label("sensitivity_aria")
+    curve_text = {node.text for node in curve.iter("text")}
+    grid_text = {node.text for node in grid.iter("text")}
+    assert {label("power_target"), label("sample_size_per_variant_axis")} <= curve_text
+    assert {label("power_target"), label("mde"), label("na"), nine_days, "n=11,234"} <= grid_text
+    assert label("duration") not in grid_text  # Rows represent MDE; duration is a cell value.
+
+
+@pytest.mark.parametrize("p_value", [0.049, 0.050001, 0.000002])
+def test_standalone_html_preserves_statistical_precision(p_value: float) -> None:
+    payload = _standalone_payload()
+    payload["calculation"]["calculation_summary"]["alpha"] = 0.001
+    payload["results"].update(
+        observed_effect=0.0012, ci_lower=-0.0003, ci_upper=0.0027,
+        p_value=p_value, observed_effect_relative=None,
+    )
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload)
+    assert response.status_code == 200
+    for label, value in [
+        ("Alpha", "0.001"), ("Observed effect", "0.0012"), ("p-value", str(p_value)),
+        ("Relative change", "—"),
+    ]:
+        assert f'<div class="metric-value">{value}</div><div class="metric-label">{label}</div>' in response.text
+    assert "<th>Confidence interval</th><td>-0.0003 to 0.0027</td>" in response.text
+
+
+def test_trimmed_effect_survives_project_reload_and_standalone_export() -> None:
+    client = TestClient(create_app())
+    request = {"metric_type": "trimmed_t", "ranked": {"control_values": [5] * 5, "treatment_values": [8] * 5}}
+    response = client.post("/api/v1/results", json=request)
+    assert response.status_code == 200
+    analysis = response.json()
+
+    project = _comparison_project_payload("Constant samples", "continuous")
+    project["additional_context"]["observed_results"] = {"request": request, "analysis": analysis}
+    created = client.post("/api/v1/projects", json=project)
+    assert created.status_code == 200
+    loaded = client.get(f"/api/v1/projects/{created.json()['id']}")
+    assert loaded.status_code == 200
+    restored = loaded.json()["payload"]["additional_context"]["observed_results"]["analysis"]
+    assert restored == analysis
+
+    payload = _standalone_payload()
+    payload["results"] = restored
+    exported = client.post("/api/v1/export/html-standalone", json=payload)
+    assert exported.status_code == 200
+    for label, value in [("Observed effect", "3"), ("Relative change", "60%"), ("p-value", "—")]:
+        assert f'<div class="metric-value">{value}</div><div class="metric-label">{label}</div>' in exported.text
+    assert "<th>Confidence interval</th><td>—</td>" in exported.text
+
+
+def test_standalone_html_renders_advice_from_the_analysis_response() -> None:
+    client = TestClient(create_app())
+    payload = _standalone_payload()
+    payload["ai_advice"] = {
+        "available": True,
+        "provider": "local_orchestrator",
+        "model": "offline",
+        "advice": {
+            "brief_assessment": "Proceed with the A & B design.",
+            "key_risks": ["Seasonality"],
+            "design_improvements": [],
+            "metric_recommendations": [],
+            "interpretation_pitfalls": [],
+            "additional_checks": [],
+        },
+        "raw_text": "Provider transcript",
+        "error": None,
+        "error_code": None,
+    }
+    response = client.post("/api/v1/export/html-standalone", json=payload)
+    assert response.status_code == 200
+    assert "<p>Proceed with the A &amp; B design.</p>" in response.text
+    assert "<li>Seasonality</li>" in response.text
+    assert "Provider transcript" not in response.text
+    assert "local_orchestrator" not in response.text
+
+
+def test_standalone_html_omits_unavailable_advice() -> None:
+    payload = _standalone_payload()
+    payload["ai_advice"] = {
+        "available": False, "provider": "local_orchestrator", "model": "offline",
+        "advice": None, "raw_text": None, "error": "Provider unavailable", "error_code": "request_error",
+    }
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload)
+    assert response.status_code == 200
+    assert "Post-experiment Results" in response.text
+    assert "AI Recommendations" not in response.text
+    assert "Provider unavailable" not in response.text
 
 
 def test_export_comparison_markdown() -> None:

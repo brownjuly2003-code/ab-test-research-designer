@@ -113,7 +113,6 @@ class _PooledPostgresConnection:
 
 class PostgresBackend(SQLiteBackend):
     backend_name = "postgres"
-    supports_snapshots = False
     # What this code REQUIRES the database to be. The version the database actually is gets read
     # back out of `schema_migrations`; readiness compares the two (see routes/system.readyz).
     schema_version = EXPECTED_POSTGRES_SCHEMA_VERSION
@@ -313,6 +312,7 @@ class PostgresBackend(SQLiteBackend):
                     name TEXT NOT NULL,
                     key_hash TEXT NOT NULL UNIQUE,
                     scope TEXT NOT NULL,
+                    role TEXT,
                     created_at TEXT NOT NULL,
                     last_used_at TEXT,
                     revoked_at TEXT,
@@ -565,6 +565,18 @@ class PostgresBackend(SQLiteBackend):
                 """
                 CREATE INDEX IF NOT EXISTS idx_excluded_users_experiment
                 ON excluded_users (experiment_id, user_id)
+                """
+            )
+            # Monitoring plan — Postgres mirror of the SQLite ``monitoring_plans`` table.
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS monitoring_plans (
+                    experiment_id TEXT PRIMARY KEY,
+                    plan_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(experiment_id) REFERENCES projects(id) ON DELETE CASCADE
+                )
                 """
             )
 

@@ -11,6 +11,8 @@ localization, 400 on a degenerate input, 422 on a malformed one — too few grou
 than two values).
 """
 
+import math
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -132,7 +134,7 @@ def test_service_welch_rounds_and_sets_verdict() -> None:
     assert response.test_statistic == 20.6234  # rounded to 4 dp
     assert response.df_numerator == 2.0
     assert response.df_denominator == 13.2251
-    assert response.p_value == 0.000086  # rounded to 6 dp
+    assert response.p_value == pytest.approx(0.0000860564, abs=1e-9)
     assert response.effect_size == 0.6578
     assert response.is_significant is True
     assert response.num_groups == 3
@@ -164,6 +166,23 @@ def test_service_degenerate_welch_raises() -> None:
 # --- HTTP endpoint ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("method,analyze", [("welch_anova", welch_anova_test), ("kruskal_wallis", kruskal_wallis_test)])
+def test_endpoint_preserves_p_value_and_alpha_at_the_decision_boundary(method, analyze) -> None:
+    groups = [[1, 2, 2, 3], [2, 3, 3, 4], [3, 3, 4, 5]]
+    p = analyze(groups)["p_value"]
+    client = TestClient(create_app())
+    for alpha in (math.nextafter(p, 0), p, math.nextafter(p, 1)):
+        response = client.post("/api/v1/results/omnibus", json={"test_type": method, "groups": groups, "alpha": alpha})
+        assert response.status_code == 200
+        body = response.json()
+        assert body["p_value"] == p
+        assert body["is_significant"] is (p < alpha)
+        assert float(body["verdict"].split("alpha=")[1]) == alpha
+        displayed_p = float(body["interpretation"].split("p-value ")[1].split(";")[0])
+        assert (displayed_p < alpha) == (p < alpha)
+        assert (displayed_p == alpha) == (p == alpha)
+
+
 def test_endpoint_welch_round_trip() -> None:
     client = TestClient(create_app())
     response = client.post(
@@ -173,7 +192,7 @@ def test_endpoint_welch_round_trip() -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["test_type"] == "welch_anova"
-    assert body["p_value"] == 0.000086
+    assert body["p_value"] == pytest.approx(0.0000860564, abs=1e-9)
     assert body["is_significant"] is True
     assert body["df_denominator"] == 13.2251
     assert len(body["group_summaries"]) == 3
@@ -190,7 +209,7 @@ def test_endpoint_kruskal_round_trip() -> None:
     assert body["test_type"] == "kruskal_wallis"
     assert body["test_statistic"] == 15.3559
     assert body["df_denominator"] is None
-    assert body["p_value"] == 0.000463
+    assert body["p_value"] == pytest.approx(0.0004629338, abs=1e-9)
 
 
 def test_endpoint_localizes_via_accept_language() -> None:
