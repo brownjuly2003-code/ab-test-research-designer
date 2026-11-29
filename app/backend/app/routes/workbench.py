@@ -93,7 +93,7 @@ def create_workbench_router(
         store = run_store()
         require_run(store, run_id)
         with TemporaryDirectory(prefix="trialmark-api-bundle-") as temporary_name:
-            destination = Path(temporary_name) / f"{run_id}{BUNDLE_SUFFIX}"
+            destination = Path(temporary_name) / f"bundle{BUNDLE_SUFFIX}"
             publish_completed_run_abx(store, run_id=run_id, destination=destination)
             archive = destination.read_bytes()
         return Response(
