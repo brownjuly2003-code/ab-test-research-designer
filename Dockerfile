@@ -14,7 +14,7 @@ COPY app/frontend ./
 RUN npm run build
 
 
-FROM python:3.14-slim@sha256:d3400aa122fa42cf0af0dbe8ec3091b047eac5c8f7e3539f7135e86d855dc015 AS runtime
+FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS runtime
 
 # Stamped by CI or the Compose caller. An omitted value fails closed when the
 # build information is validated below.
