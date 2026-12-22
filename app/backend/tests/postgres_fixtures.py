@@ -23,30 +23,36 @@ def _native_postgres(bin_dir: Path) -> Iterator[str]:
         raise ValueError("AB_TEST_POSTGRES_BIN must be an absolute path")
     suffix = ".exe" if sys.platform == "win32" else ""
     initdb = bin_dir / f"initdb{suffix}"
+    postgres = bin_dir / f"postgres{suffix}"
     pg_ctl = bin_dir / f"pg_ctl{suffix}"
-    for executable in (initdb, pg_ctl):
+    for executable in (initdb, postgres, pg_ctl):
         if not executable.is_file():
             raise FileNotFoundError(f"Missing PostgreSQL executable: {executable}")
 
     with TemporaryDirectory(prefix="ab-test-postgres-") as directory:
         root = Path(directory)
         data = root / "data"
-        password = secrets.token_hex(24)
-        password_file = root / "password"
-        password_file.write_text(password + "\n", encoding="ascii", newline="\n")
         # Only the test runner owns the deadline. Killing initdb alone on
         # Windows leaves its restricted child writing into the temp directory.
         # This cluster is disposable, so no initial disk sync is needed.
-        try:
-            subprocess.run(
-                [
-                    initdb, "-D", data, "-U", "ab_test", "--locale=C", "--encoding=UTF8",
-                    "--no-sync", "-A", "scram-sha-256", "--pwfile", password_file,
-                ],
-                check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            )
-        finally:
-            password_file.unlink()
+        subprocess.run(
+            [
+                initdb, "-D", data, "-U", "ab_test", "--locale=C", "--encoding=UTF8",
+                "--no-sync", "--auth-local=reject", "--auth-host=scram-sha-256",
+            ],
+            check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        )
+        # Set the password over stdin before opening a socket. Single-user
+        # mode needs neither a password file nor an interactive terminal.
+        password = secrets.token_hex(24)
+        subprocess.run(
+            [
+                postgres, "--single", "-D", data, "-c", "exit_on_error=true",
+                "-c", "log_min_error_statement=panic", "postgres",
+            ],
+            input=f"ALTER ROLE ab_test PASSWORD '{password}';\n".encode("ascii"),
+            check=True, stdout=subprocess.DEVNULL,
+        )
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
