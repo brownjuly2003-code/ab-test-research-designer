@@ -1,6 +1,6 @@
 # Changelog
 
-## Trialmark preview · 2026-12-22.1
+## Trialmark source preview · 2026-12-22.1
 
 This preview keeps the stable designer at v1.3.1. The Trialmark CLI and
 bundle format remain experimental.
@@ -16,6 +16,11 @@ bundle format remain experimental.
   backup of saved projects.
 
 ### Fixes and verification
+
+- PDF export tests use pypdf 7.2.0. The native PostgreSQL test cluster sets
+  its password through standard input before it starts accepting connections.
+  The API catalog now ignores closing brackets inside comments, even in
+  unfinished method lists.
 
 - The System panel and notifications show the latest API token check in all
   seven languages. A delayed response can no longer restore write access

@@ -9,7 +9,7 @@ This repository contains two tracks.
 repository [ab-test-research-designer](https://github.com/brownjuly2003-code/ab-test-research-designer).
 Seven UI locales. CI is green on the release tag.
 
-**Trialmark experimental prerelease:** the persisted application,
+**Trialmark source preview.** The persisted application,
 Workbench, statistical preflight, sequential design, allocation-aware sizing,
 independent oracle, method guarantee profile, and DSSE decision statements are
 implemented through phase C. The local E/F/G track also implements optional
@@ -57,7 +57,11 @@ It combines:
 
 ## Project status
 
-This snapshot is the experimental Trialmark prerelease `trialmark-preview-2026-12-22.1`.
+The experimental Trialmark source is available on
+[`release/trialmark-preview-2026-12-22.1`](https://github.com/brownjuly2003-code/ab-test-research-designer/tree/release/trialmark-preview-2026-12-22.1).
+The release tag and container image are pending a patched version of Pillow
+for [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
+and a passing dependency audit.
 The stable A/B research designer remains at [v1.3.1](https://github.com/brownjuly2003-code/ab-test-research-designer/releases/tag/v1.3.1).
 Trialmark's CLI and bundle interfaces may change. The examples use synthetic
 data and a published ASOS benchmark. External practitioner adoption has yet
