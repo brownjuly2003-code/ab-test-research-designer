@@ -68,6 +68,25 @@ def test_inflate_worked_example_donner_klar() -> None:
     assert result["clusters_per_variant"] == 35
 
 
+@pytest.mark.parametrize(
+    ("n", "size", "icc", "individuals", "clusters"),
+    [
+        (100, 2, 0.1, 110, 55),
+        (100, 2, 0.10000000000000002, 111, 56),
+        (100, 2, 1e-17, 101, 51),
+        (21, 1.4, 0, 21, 15),
+        (2**53 + 1, 2, 0, 2**53 + 1, 2**52 + 1),
+    ],
+)
+def test_cluster_ceilings_preserve_decimal_inputs_and_integer_sizes(
+    n: int, size: float, icc: float, individuals: int, clusters: int,
+) -> None:
+    result = inflate_for_cluster_design(n, size, icc)
+    assert result["sample_size_per_variant"] == individuals
+    assert result["total_sample_size"] == 2 * individuals
+    assert result["clusters_per_variant"] == clusters
+
+
 def test_inflate_icc_zero_is_identical_to_individual_path() -> None:
     # The strongest correctness check: ICC = 0 must reproduce the individual-level n exactly.
     result = inflate_for_cluster_design(1000, 100, 0.0)

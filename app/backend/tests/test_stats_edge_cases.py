@@ -1,3 +1,4 @@
+import math
 import sys
 from pathlib import Path
 
@@ -126,6 +127,23 @@ def test_duration_rejects_non_positive_traffic_weights() -> None:
             audience_share_in_test=0.5,
             traffic_split=[100, 0],
         )
+
+
+@pytest.mark.parametrize("total", [None, 58])
+def test_duration_rounds_only_after_allocating_the_daily_audience(total: int | None) -> None:
+    exact = estimate_experiment_duration_days(29, 100, 0.58, [1, 1], total_sample_size=total)
+    short = estimate_experiment_duration_days(
+        29, 100, math.nextafter(0.58, 0.0), [1, 1], total_sample_size=total,
+    )
+    assert exact["estimated_duration_days"] == 1
+    assert exact["effective_daily_traffic"] == 58
+    assert exact["daily_traffic_smallest_variant"] == 29
+    assert short["estimated_duration_days"] == 2
+
+
+def test_duration_keeps_the_last_user_of_a_large_sample() -> None:
+    result = estimate_experiment_duration_days(2**53 + 1, 2**54, 1, [1, 1])
+    assert result["estimated_duration_days"] == 2
 
 
 def test_duration_default_allocation_fraction_is_unchanged() -> None:

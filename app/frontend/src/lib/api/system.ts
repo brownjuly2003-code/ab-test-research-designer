@@ -24,15 +24,34 @@ type TemplateListResponse = {
 };
 
 export async function requestHealth(): Promise<ApiHealthResponse> {
-  return apiJsonRequest<ApiHealthResponse>("/health", {
+  const health = await apiJsonRequest<ApiHealthResponse>("/health", {
     errorFallback: "Health check failed"
   });
+  if (health?.status !== "ok" || [health.service, health.version, health.environment].some(field => typeof field !== "string")) {
+    throw new SyntaxError("Invalid health response");
+  }
+  return health;
 }
 
 export async function requestDiagnostics(): Promise<ApiDiagnosticsResponse> {
-  return apiJsonRequest<ApiDiagnosticsResponse>("/api/v1/diagnostics", {
+  const data = await apiJsonRequest<ApiDiagnosticsResponse>("/api/v1/diagnostics", {
     errorFallback: "Diagnostics request failed"
   });
+  // Missing auth flags must never look like an open backend. The sidebar also
+  // reads these sections as soon as diagnostics become available.
+  const auth = data?.auth;
+  if (
+    data?.status !== "ok" ||
+    typeof auth?.enabled !== "boolean" ||
+    (auth.session_can_write !== undefined && typeof auth.session_can_write !== "boolean") ||
+    !Array.isArray(auth.accepted_headers) || !Array.isArray(auth.read_only_methods) ||
+    [data.storage, data.frontend, data.llm, data.logging, data.guards, data.runtime].some(
+      section => !section || typeof section !== "object" || Array.isArray(section)
+    )
+  ) {
+    throw new SyntaxError("Invalid diagnostics response");
+  }
+  return data;
 }
 
 export async function listTemplatesRequest(): Promise<TemplateRecord[]> {

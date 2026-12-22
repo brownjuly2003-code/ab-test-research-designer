@@ -97,7 +97,12 @@
   transition: color var(--transition-fast);
 }
 
-.importLink:hover {
+.importLink:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.importLink:hover:not(:disabled) {
   color: var(--color-text);
   text-decoration: underline;
   text-underline-offset: 3px;

@@ -10,12 +10,15 @@ import { createHistoryActions } from "./slices/history";
 import { createSelectionActions } from "./slices/selection";
 import { createWorkspaceActions } from "./slices/workspace";
 import type {
+  ProjectLoads,
   ProjectStoreState,
   ProjectStoreValues,
   SyncPersistedProject
 } from "./types";
 
 export const useProjectStore = create<ProjectStoreState>((set, get) => {
+  const projectLoads: ProjectLoads = { requested: null, selected: null };
+
   function applyStoreUpdate(
     update:
       | Partial<ProjectStoreValues>
@@ -27,42 +30,48 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => {
       ...partial
     };
 
-    set({
-      ...partial,
-      ...deriveProjectState(nextState)
-    });
+    const derived = deriveProjectState(nextState);
+    partial.writeSession = derived.canUseCompute && derived.canMutateBackend
+      ? getSessionVersion()
+      : null;
+    set({ ...partial, ...derived });
   }
 
   const syncPersistedProject: SyncPersistedProject = (
     record: ProjectRecordResponse,
-    serializedPayloadFallback: string,
+    savedSerializedForm: string,
     dirtyState
   ) => {
     const savedProjectId = typeof record.id === "string" ? record.id : null;
     const savedProject = toSavedProject(record);
     const persistedSnapshot =
-      record.payload ? JSON.stringify(record.payload) : serializedPayloadFallback;
+      record.payload ? JSON.stringify(record.payload) : savedSerializedForm;
 
     applyStoreUpdate((state) => ({
       activeProjectId: savedProjectId,
       savedProjectSnapshot: persistedSnapshot,
       dirtyState: dirtyState ?? {
-        currentSerializedForm: persistedSnapshot,
-        savedSerializedForm: persistedSnapshot
+        currentSerializedForm: savedSerializedForm,
+        savedSerializedForm
       },
-      savedProjects: savedProject ? upsertSavedProject(state.savedProjects, savedProject) : state.savedProjects
+      savedProjects: savedProject
+        ? changeProjectList((projects) => upsertSavedProject(projects, savedProject))
+        : state.savedProjects
     }));
 
     return { savedProjectId, savedProject };
   };
 
+  const { invalidateSessionRequests, changeProjectList, captureProjectSelection, ...crudActions } =
+    createCrudActions(applyStoreUpdate, get, syncPersistedProject, projectLoads, () => getSessionVersion());
+  const { getSessionVersion, ...healthAuthActions } = createHealthAuthActions(applyStoreUpdate, get, invalidateSessionRequests);
   return {
     ...createInitialProjectValues(),
-    ...createSelectionActions(applyStoreUpdate),
-    ...createCrudActions(applyStoreUpdate, get, syncPersistedProject),
-    ...createHealthAuthActions(applyStoreUpdate, get),
-    ...createWorkspaceActions(applyStoreUpdate, get),
-    ...createHistoryActions(applyStoreUpdate, get),
-    ...createExportsActions(applyStoreUpdate, get, syncPersistedProject)
+    ...createSelectionActions(applyStoreUpdate, get, projectLoads),
+    ...crudActions,
+    ...healthAuthActions,
+    ...createWorkspaceActions(applyStoreUpdate, get, getSessionVersion),
+    ...createHistoryActions(applyStoreUpdate, get, getSessionVersion),
+    ...createExportsActions(applyStoreUpdate, get, changeProjectList, captureProjectSelection, getSessionVersion)
   };
 });

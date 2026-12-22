@@ -3,6 +3,17 @@ import { useTranslation } from "react-i18next";
 
 import { ApiConnectionError, ApiFallbackError, apiJsonRequest } from "../../lib/api/client";
 
+export function resultRequestError(caught: unknown, unavailable: string) {
+  return caught instanceof Error && !(caught instanceof SyntaxError) ? caught : new ApiFallbackError(unavailable);
+}
+
+export function useResultErrorMessage(error: string | Error, unavailable: string) {
+  const { t } = useTranslation();
+  if (error instanceof ApiConnectionError) return t("results.connectionError");
+  if (error instanceof ApiFallbackError) return error.formatMessage(unavailable);
+  return error instanceof Error ? error.message : error;
+}
+
 export function useResultsRequest<T, TRequest = unknown>(
   path: string,
   unavailableMessage: string,
@@ -11,7 +22,6 @@ export function useResultsRequest<T, TRequest = unknown>(
     onAnalysisChange?: (analysis: T | null) => void;
   } = {}
 ) {
-  const { t } = useTranslation();
   const request = useRef<AbortController | null>(null);
   const [state, setState] = useState<{ analysis: T | null; loading: boolean; error: string | Error }>({
     analysis: null, loading: false, error: ""
@@ -41,7 +51,7 @@ export function useResultsRequest<T, TRequest = unknown>(
       if (isAnalysis && !isAnalysis(result, body)) throw new ApiFallbackError(unavailableMessage);
       analysis = result;
     } catch (caught) {
-      error = caught instanceof Error && !(caught instanceof SyntaxError) ? caught : new ApiFallbackError(unavailableMessage);
+      error = resultRequestError(caught, unavailableMessage);
     }
     if (controller.signal.aborted) return;
     request.current = null;
@@ -49,9 +59,6 @@ export function useResultsRequest<T, TRequest = unknown>(
     onAnalysisChange?.(analysis);
   }
 
-  let message = state.error;
-  if (message instanceof ApiConnectionError) message = t("results.connectionError");
-  else if (message instanceof ApiFallbackError) message = message.formatMessage(unavailableMessage);
-  else if (message instanceof Error) message = message.message;
-  return { ...state, error: message, resetAnalysis, submitAnalysis };
+  const error = useResultErrorMessage(state.error, unavailableMessage);
+  return { ...state, error, resetAnalysis, submitAnalysis };
 }

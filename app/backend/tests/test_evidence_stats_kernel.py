@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import subprocess
 from pathlib import Path
+from statistics import NormalDist
 
 import pytest
 from pydantic import ValidationError
@@ -152,21 +154,27 @@ def test_binary_adapter_preserves_legacy_oracle_and_records_lineage(
     oracle = _oracle(request)
 
     assert result.estimate.effect_measure == "risk_difference"
-    assert result.estimate.point_estimate == oracle.observed_effect / 100.0
-    assert result.estimate.control_rate == oracle.control_rate / 100.0  # type: ignore[operator]
-    assert result.estimate.treatment_rate == oracle.treatment_rate / 100.0  # type: ignore[operator]
-    assert result.estimate.uncertainty.lower == oracle.ci_lower / 100.0
-    assert result.estimate.uncertainty.upper == oracle.ci_upper / 100.0
-    assert result.estimate.uncertainty.level == oracle.ci_level
-    assert result.estimate.uncertainty.p_value == oracle.p_value
+    assert result.estimate.point_estimate == round(oracle.observed_effect, 4) / 100.0
+    assert result.estimate.control_rate == round(oracle.control_rate, 4) / 100.0
+    assert result.estimate.treatment_rate == round(oracle.treatment_rate, 4) / 100.0
+    assert result.estimate.uncertainty.lower == round(oracle.ci_lower, 4) / 100.0
+    assert result.estimate.uncertainty.upper == round(oracle.ci_upper, 4) / 100.0
+    assert result.estimate.uncertainty.level == round(oracle.ci_level, 4)
+    assert result.estimate.uncertainty.p_value == round(oracle.p_value, 6)
     assert result.estimate.sample_size.total == 2000
     assert tuple(
         (group.intervention_id, group.users)
         for group in result.estimate.sample_size.groups
     ) == (("control", 1000), ("treatment", 1000))
-    assert result.diagnostics.test_statistic == oracle.test_statistic
+    # API diagnostics keep the raw values. ABX 0.1 retains its frozen display precision.
+    z = 0.03 / math.sqrt(0.115 * 0.885 * 2 / 1000)
+    normal = NormalDist()
+    critical = normal.inv_cdf(0.975)
+    assert oracle.test_statistic == pytest.approx(z, rel=1e-13)
+    assert oracle.power_achieved == pytest.approx(normal.cdf(z - critical) + normal.cdf(-z - critical), rel=1e-13)
+    assert result.diagnostics.test_statistic == round(oracle.test_statistic, 4)
     assert result.diagnostics.is_significant is oracle.is_significant
-    assert result.diagnostics.power_achieved == oracle.power_achieved
+    assert result.diagnostics.power_achieved == round(oracle.power_achieved, 3)
 
     # Independent frozen oracle case: 130/1000 versus 100/1000, Newcombe 95% CI.
     assert result.estimate.point_estimate == 0.03

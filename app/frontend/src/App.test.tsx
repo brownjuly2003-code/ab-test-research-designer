@@ -16,7 +16,7 @@ vi.mock("./lib/api", () => ({
   downloadProjectReportDataRequest: vi.fn(),
   downloadProjectReportPdfRequest: vi.fn(),
   deleteProjectRequest: vi.fn(),
-  exportWorkspaceRequest: vi.fn(),
+  exportWorkspaceJsonRequest: vi.fn(),
   exportReportRequest: vi.fn(),
   hasAdminSessionToken: vi.fn(),
   hasApiSessionToken: vi.fn(),
@@ -31,6 +31,7 @@ vi.mock("./lib/api", () => ({
   useTemplateRequest: vi.fn(),
   validateWorkspaceRequest: vi.fn(),
   listProjectsRequest: vi.fn(),
+  loadProjectAnalysisRunRequest: vi.fn(),
   loadProjectHistoryRequest: vi.fn(),
   loadProjectRevisionsRequest: vi.fn(),
   loadProjectRequest: vi.fn(),
@@ -60,7 +61,7 @@ import {
   downloadProjectReportDataRequest,
   downloadProjectReportPdfRequest,
   deleteProjectRequest,
-  exportWorkspaceRequest,
+  exportWorkspaceJsonRequest,
   exportReportRequest,
   importWorkspaceRequest,
   hasAdminSessionToken,
@@ -75,6 +76,7 @@ import {
   useTemplateRequest,
   validateWorkspaceRequest,
   listProjectsRequest,
+  loadProjectAnalysisRunRequest,
   loadProjectHistoryRequest,
   loadProjectRevisionsRequest,
   loadProjectRequest,
@@ -86,6 +88,7 @@ import {
   requestAnalysis,
   saveProjectRequest
 } from "./lib/api";
+import { ApiHttpError } from "./lib/api/client";
 import {
   buildApiPayload,
   buildDraftTransferFile,
@@ -94,7 +97,10 @@ import {
   sections,
   type FullPayload
 } from "./lib/experiment";
-import { changeFiles, changeValue, click, findButton, findButtonByAriaLabel, flushEffects, mockBlobDownloadGlobals, renderIntoDocument, waitForSelector } from "./test/dom";
+import { useAnalysisStore } from "./stores/analysisStore";
+import { useDraftStore } from "./stores/draftStore";
+import { useProjectStore } from "./stores/projectStore";
+import { changeFiles, changeValue, click, findButton, findButtonByAriaLabel, mockBlobDownloadGlobals, renderIntoDocument, waitForSelector } from "./test/dom";
 
 const apiSessionTokenStorageKey = "ab-test-research-designer:api-token:v1";
 const themeStorageKey = "ab-test-research-designer:theme:v1";
@@ -518,6 +524,33 @@ function buildWorkspaceBundle(options: { signed?: boolean } = {}) {
   };
 }
 
+function buildWorkspaceBackupJson() {
+  return JSON.stringify(buildWorkspaceBundle())
+    .replaceAll('"expected_daily_traffic":12000', '"expected_daily_traffic":9007199254740993')
+    .replaceAll('"audience_share_in_test":0.6', '"audience_share_in_test":1.0');
+}
+
+const validatedWorkspace = {
+  status: "valid", schema_version: 3, ...buildWorkspaceBundle().integrity, signature_verified: false
+};
+const importedWorkspace = {
+  status: "imported", imported_projects: 1, imported_analysis_runs: 1,
+  imported_export_events: 1, imported_project_revisions: 1
+};
+
+function delayedReply<T>(reply: T, error?: Error) {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  return {
+    release,
+    respond: async () => {
+      await pending;
+      if (error) throw error;
+      return reply;
+    }
+  };
+}
+
 function buildTemplateRecord(
   overrides: Partial<{
     id: string;
@@ -578,6 +611,13 @@ function buildAuditLogResponse(projectId = "p-1") {
 
 type AppView = Awaited<ReturnType<typeof renderIntoDocument>>;
 
+// Each flow must also work in isolation, before either lazy panel is cached.
+async function flushEffects() {
+  await act(async () => {
+    await vi.dynamicImportSettled();
+  });
+}
+
 async function startNewExperiment(view: AppView) {
   await click(findButton(view.container, "New experiment"));
   await flushEffects();
@@ -629,7 +669,7 @@ describe("App UI flow", () => {
     vi.mocked(archiveProjectRequest).mockReset();
     vi.mocked(downloadProjectReportPdfRequest).mockReset();
     vi.mocked(deleteProjectRequest).mockReset();
-    vi.mocked(exportWorkspaceRequest).mockReset();
+    vi.mocked(exportWorkspaceJsonRequest).mockReset();
     vi.mocked(importWorkspaceRequest).mockReset();
     vi.mocked(listApiKeysRequest).mockReset();
     vi.mocked(listAuditLogRequest).mockResolvedValue(buildAuditLogResponse());
@@ -639,6 +679,7 @@ describe("App UI flow", () => {
     vi.mocked(validateWorkspaceRequest).mockReset();
     vi.mocked(useTemplateRequest).mockReset();
     vi.mocked(listProjectsRequest).mockResolvedValue([]);
+    vi.mocked(loadProjectAnalysisRunRequest).mockReset();
     vi.mocked(loadProjectHistoryRequest).mockReset();
     vi.mocked(loadProjectHistoryRequest).mockResolvedValue({
       project_id: "p-1",
@@ -696,6 +737,9 @@ describe("App UI flow", () => {
       expect(view.container.textContent).toContain("Saved projects");
       expect(view.container.textContent).not.toContain("Runtime diagnostics");
       expect(view.container.textContent).not.toContain("How this UI is split");
+      expect(vi.mocked(listProjectsRequest).mock.calls).toEqual([[
+        { includeArchived: true, allPages: true, signal: expect.any(AbortSignal) }
+      ]]);
 
       await openSystemTab(view);
 
@@ -728,6 +772,351 @@ describe("App UI flow", () => {
       expect(view.container.textContent).not.toContain("Backend status");
       expect(view.container.textContent).not.toContain("Runtime diagnostics");
       expect(view.container.textContent).not.toContain("API session token");
+      expect(requestHealth).toHaveBeenCalledTimes(1);
+      expect(requestDiagnostics).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(listProjectsRequest).mock.calls).toEqual([[{ q: "Demo - ", allPages: true, signal: expect.any(AbortSignal) }]]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([true, false])("waits for confirmed workspace access on the landing page (write=$0)", async writable => {
+    window.sessionStorage.removeItem("ab-test:admin");
+    // The second case remounts with a previously writable session in the store.
+    useProjectStore.setState({ backendDiagnostics: writable ? null : buildDiagnostics() });
+    let fail!: (error: Error) => void;
+    vi.mocked(requestDiagnostics)
+      .mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }))
+      .mockResolvedValue(writable ? buildDiagnostics() : buildReadonlyDiagnostics());
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      const picker = findButton(view.container, "Import project");
+      expect(picker.disabled).toBe(true);
+      expect(findButton(view.container, "New experiment").disabled).toBe(false);
+      expect(findButton(view.container, "Load example").disabled).toBe(false);
+      await act(async () => { fail(new ApiHttpError("Private diagnostic detail", 503)); });
+      expect(picker.disabled).toBe(true);
+      expect(view.container.textContent).not.toContain("Private diagnostic detail");
+      const retry = findButton(view.container, "Refresh diagnostics");
+      await click(retry);
+      await flushEffects();
+      expect(retry.isConnected).toBe(false);
+      if (writable) {
+        expect(findButton(view.container, "Import project").disabled).toBe(false);
+      } else {
+        expect(view.container.textContent).not.toContain("Import project");
+      }
+      expect(requestDiagnostics).toHaveBeenCalledTimes(2);
+      expect(requestHealth).toHaveBeenCalledTimes(1);
+      expect(listProjectsRequest).toHaveBeenCalledTimes(1);
+      expect(importWorkspaceRequest).not.toHaveBeenCalled();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { health: 60, diagnostics: 15, reason: "Service temporarily unavailable" },
+    { health: 15, diagnostics: 60, reason: "Too many requests" }
+  ])("waits for both failed startup checks before a shared retry ($health, $diagnostics)", async ({ health, diagnostics, reason }) => {
+    window.sessionStorage.removeItem("ab-test:admin");
+    vi.mocked(requestHealth).mockRejectedValueOnce(new ApiHttpError("Private status", 503, health));
+    vi.mocked(requestDiagnostics).mockRejectedValueOnce(new ApiHttpError("Private diagnostics", 429, diagnostics));
+    const view = await renderIntoDocument(<App />);
+    try {
+      await loadExample(view);
+      const retry = findButton(view.container, "Refresh backend status");
+      expect(retry.disabled).toBe(true);
+      expect(view.container.textContent).toContain(reason);
+      expect(view.container.textContent).not.toContain("Private");
+      await click(retry);
+      expect(requestHealth).toHaveBeenCalledTimes(1);
+      expect(requestDiagnostics).toHaveBeenCalledTimes(1);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { health: false, diagnostics: true, review: true },
+    { health: true, diagnostics: false, review: false },
+    { health: true, diagnostics: true, review: true }
+  ])("lets a guest retry failed startup checks (health=$health, diagnostics=$diagnostics) without losing edits", async ({ health, diagnostics, review }) => {
+    window.sessionStorage.removeItem("ab-test:admin");
+    if (health) vi.mocked(requestHealth).mockRejectedValueOnce(new Error("private health details"));
+    if (diagnostics) vi.mocked(requestDiagnostics).mockRejectedValueOnce(new Error("private diagnostics details"));
+    vi.mocked(requestDiagnostics).mockResolvedValue(buildReadonlyDiagnostics());
+
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await loadExample(view);
+      const name = view.container.querySelector<HTMLInputElement>("#project-project_name")!;
+      await changeValue(name, "Edited while offline");
+      if (review) {
+        for (const _section of sections) await click(findButton(view.container, "Next"));
+        expect(findButton(view.container, "Run analysis").disabled).toBe(true);
+      }
+      expect(view.container.textContent).not.toMatch(/private (health|diagnostics) details/);
+      expect(useProjectStore.getState().canMutateBackend).toBe(false);
+      const retry = findButton(view.container, health ? "Refresh backend status" : "Refresh diagnostics");
+      await click(retry);
+      await flushEffects();
+
+      expect(requestHealth).toHaveBeenCalledTimes(health ? 2 : 1);
+      expect(requestDiagnostics).toHaveBeenCalledTimes(diagnostics ? 2 : 1);
+      expect(vi.mocked(listProjectsRequest).mock.calls).toEqual([[{ q: "Demo - ", allPages: true, signal: expect.any(AbortSignal) }]]);
+      expect(useProjectStore.getState().canMutateBackend).toBe(false);
+      expect(useProjectStore.getState().canUseCompute).toBe(true);
+      expect(retry.isConnected).toBe(false);
+      if (review) {
+        expect(findButton(view.container, "Run analysis").disabled).toBe(false);
+        expect(view.container.textContent).toContain("Edited while offline");
+      } else {
+        expect(name.value).toBe("Edited while offline");
+      }
+      expect(requestAnalysis).not.toHaveBeenCalled();
+      expect(saveProjectRequest).not.toHaveBeenCalled();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { link: "run-1", expected: "run-1" },
+    { link: null, expected: "newer" }
+  ])("opens the cached public demo snapshot $expected for link $link", async ({ link, expected }) => {
+    window.sessionStorage.removeItem("ab-test:admin");
+    const demo = {
+      id: "demo-1",
+      project_name: "Demo - Checkout conversion",
+      payload_schema_version: 1,
+      last_analysis_run_id: link,
+      has_analysis_snapshot: true,
+      created_at: "2026-03-07T10:00:00Z",
+      updated_at: "2026-03-07T10:00:00Z"
+    };
+    vi.mocked(listProjectsRequest).mockResolvedValue([demo]);
+    vi.mocked(loadProjectRequest).mockResolvedValue({
+      ...demo,
+      payload: buildApiPayload(buildLoadedPayload())
+    });
+    const history = buildProjectHistory(demo.id);
+    history.analysis_runs.unshift({ ...history.analysis_runs[0], id: "newer", created_at: "2026-03-08T12:30:00Z" });
+    history.analysis_total = history.analysis_runs.length;
+    vi.mocked(loadProjectHistoryRequest).mockResolvedValue(history);
+    vi.mocked(loadProjectRevisionsRequest).mockResolvedValue(buildProjectRevisions(demo.id));
+
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      const demoButton = Array.from(view.container.querySelectorAll("button")).find(
+        (button) => button.textContent?.includes("Checkout conversion")
+      );
+      if (!demoButton) {
+        throw new Error("The public demo was not rendered");
+      }
+      await click(demoButton);
+      await flushEffects();
+
+      expect(view.container.textContent).toContain("Viewing historical analysis");
+      expect(useProjectStore.getState().selectedHistoryRunId).toBe(expected);
+      expect(loadProjectAnalysisRunRequest).not.toHaveBeenCalled();
+      expect(loadProjectRevisionsRequest).not.toHaveBeenCalled();
+      expect(useDraftStore.getState().draft.project.project_name).toBe("Loaded experiment");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["rate limit", "foreign project", "missing payload"])(
+    "allows a guest to retry the same demo card without reloading the list (%s)",
+    async problem => {
+      window.sessionStorage.removeItem("ab-test:admin");
+      const demo = {
+        id: "demo-1", project_name: "Demo - Early checkout", payload_schema_version: 1,
+        last_analysis_run_id: null, has_analysis_snapshot: false,
+        created_at: "2026-03-07T10:00:00Z", updated_at: "2026-03-07T10:00:00Z"
+      };
+      const record = { ...demo, payload: buildApiPayload(buildLoadedPayload()) };
+      vi.mocked(listProjectsRequest).mockResolvedValueOnce([demo]);
+      const load = vi.mocked(loadProjectRequest);
+      if (problem === "rate limit") load.mockRejectedValueOnce(new ApiHttpError("Private server detail", 429, 30));
+      else {
+        const invalid = { ...record };
+        if (problem === "foreign project") invalid.id = "other";
+        else Reflect.deleteProperty(invalid, "payload");
+        load.mockResolvedValueOnce(invalid);
+      }
+      load.mockResolvedValueOnce(record);
+      const view = await renderIntoDocument(<App />);
+      try {
+        await flushEffects();
+        const card = Array.from(view.container.querySelectorAll("button")).find(button => button.textContent?.includes("Early checkout"))!;
+        const initial = useDraftStore.getState().draft;
+        vi.useFakeTimers();
+        await click(card);
+        expect(useDraftStore.getState().draft).toBe(initial);
+        expect(useProjectStore.getState().activeProjectId).toBeNull();
+        expect(view.container.textContent).not.toContain("Private server detail");
+        if (problem === "rate limit") {
+          expect(card.disabled).toBe(true);
+          await act(async () => { vi.advanceTimersByTime(29_999); });
+          expect(card.disabled).toBe(true);
+          await act(async () => { vi.advanceTimersByTime(1); });
+        }
+        expect(card.textContent).toContain("Retry");
+        expect(card.textContent).toContain("Could not open this demo.");
+        expect(card.disabled).toBe(false);
+        expect(load).toHaveBeenCalledTimes(1);
+        await click(card);
+        expect(useProjectStore.getState().activeProjectId).toBe(demo.id);
+        expect(load.mock.calls).toEqual([[demo.id], [demo.id]]);
+        expect(listProjectsRequest).toHaveBeenCalledTimes(1);
+        expect(loadProjectHistoryRequest).not.toHaveBeenCalled();
+        expect(importWorkspaceRequest).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        await view.unmount();
+      }
+    }
+  );
+
+  it.each(["foreign page", "wrong offset", "empty page", "incomplete run", "wrong run", "foreign run"])(
+    "keeps the demo draft and retries only the invalid snapshot read (%s)",
+    async (problem) => {
+      window.sessionStorage.removeItem("ab-test:admin");
+      const detail = problem === "wrong run" || problem === "foreign run";
+      const demo = {
+        id: "demo-1", project_name: "Demo - Resilient preview", payload_schema_version: 1,
+        last_analysis_run_id: detail ? "linked" : null, has_analysis_snapshot: true,
+        created_at: "2026-03-07T10:00:00Z", updated_at: "2026-03-07T10:00:00Z"
+      };
+      const page = buildProjectHistory(demo.id);
+      const run = { ...page.analysis_runs[0], id: "linked" };
+      const invalid = buildProjectHistory(demo.id);
+      if (problem === "foreign page") invalid.project_id = "other";
+      if (problem === "wrong offset") invalid.analysis_offset = 3;
+      if (problem === "empty page") invalid.analysis_runs = [];
+      if (problem === "incomplete run") Reflect.deleteProperty(invalid.analysis_runs[0].analysis.calculations, "results");
+      vi.mocked(listProjectsRequest).mockResolvedValueOnce([demo]);
+      vi.mocked(loadProjectRequest).mockResolvedValueOnce({ ...demo, payload: buildApiPayload(buildLoadedPayload()) });
+      vi.mocked(loadProjectHistoryRequest).mockResolvedValueOnce(invalid).mockResolvedValueOnce(page);
+      if (detail) {
+        vi.mocked(loadProjectAnalysisRunRequest)
+          .mockResolvedValueOnce(problem === "wrong run" ? page.analysis_runs[0] : { ...run, project_id: "other" })
+          .mockResolvedValueOnce(run);
+      }
+      const view = await renderIntoDocument(<App />);
+      try {
+        await flushEffects();
+        await click(Array.from(view.container.querySelectorAll("button")).find(button => button.textContent?.includes("Resilient preview"))!);
+        await flushEffects();
+        expect(useProjectStore.getState().selectedHistoryRunId).toBeNull();
+        if (!detail) expect(useProjectStore.getState().projectHistory).toBeNull();
+        const draft = useDraftStore.getState().draft;
+        await click(findButton(view.container, "Open snapshot"));
+        await flushEffects();
+        expect(useProjectStore.getState().selectedHistoryRunId).toBe(detail ? "linked" : "run-1");
+        expect(useDraftStore.getState().draft).toBe(draft);
+        expect(loadProjectRequest).toHaveBeenCalledTimes(1);
+        expect(loadProjectHistoryRequest).toHaveBeenCalledTimes(detail ? 1 : 2);
+        expect(loadProjectAnalysisRunRequest).toHaveBeenCalledTimes(detail ? 2 : 0);
+        expect(requestAnalysis).not.toHaveBeenCalled();
+      } finally {
+        await view.unmount();
+      }
+    }
+  );
+
+  it.each(["loading", "retry", "invalid draft", "failed analysis"])(
+    "keeps the guest snapshot tied to the current analysis attempt, regardless of feedback (%s)",
+    async scenario => {
+      window.sessionStorage.removeItem("ab-test:admin");
+      const demo = {
+        id: "demo-1", project_name: "Demo - Delayed history", payload_schema_version: 1,
+        last_analysis_run_id: "run-1", has_analysis_snapshot: true,
+        created_at: "2026-03-07T10:00:00Z", updated_at: "2026-03-07T10:00:00Z"
+      };
+      const history = buildProjectHistory(demo.id);
+      let release!: (value: typeof history) => void;
+      const pending = new Promise<typeof history>(resolve => { release = resolve; });
+      vi.mocked(requestDiagnostics).mockResolvedValueOnce(buildReadonlyDiagnostics());
+      vi.mocked(listProjectsRequest).mockResolvedValueOnce([demo]);
+      vi.mocked(loadProjectRequest).mockResolvedValueOnce({ ...demo, payload: buildApiPayload(buildLoadedPayload()) });
+      const reads = vi.mocked(loadProjectHistoryRequest);
+      if (scenario === "retry") reads.mockRejectedValueOnce(new ApiHttpError("Gateway", 503));
+      reads.mockReturnValueOnce(pending);
+      const view = await renderIntoDocument(<App />);
+      try {
+        await flushEffects();
+        await click(Array.from(view.container.querySelectorAll("button")).find(button => button.textContent?.includes("Delayed history"))!);
+        await flushEffects();
+        expect(reads).toHaveBeenCalledTimes(1);
+        const draft = useDraftStore.getState().draft;
+        const shortcut = (key: string) => act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key, ctrlKey: true, bubbles: true }));
+        });
+        if (scenario === "failed analysis") {
+          vi.mocked(requestAnalysis).mockRejectedValueOnce(new Error("Analysis unavailable"));
+          await shortcut("Enter");
+          expect(useAnalysisStore.getState().analysisError).toBe("Analysis unavailable");
+        }
+        if (scenario === "invalid draft") {
+          await changeFiles(view.container.querySelector<HTMLInputElement>("#global-draft-import-input")!, [new File(["{"], "bad.json")]);
+        } else {
+          await shortcut("s");
+        }
+        const toast = view.container.querySelector(scenario === "invalid draft" ? '[data-type="error"]' : '[data-type="warning"]');
+        expect(toast?.textContent).toContain(scenario === "invalid draft" ? "Draft JSON is invalid." : "read-only mode");
+        if (scenario === "retry") {
+          expect(reads).toHaveBeenCalledTimes(1);
+          await click(findButton(view.container, "Open snapshot"));
+        }
+        await act(async () => { release(history); });
+        await flushEffects();
+        const failed = scenario === "failed analysis";
+        expect(useProjectStore.getState().selectedHistoryRunId).toBe(failed ? null : "run-1");
+        expect(view.container.textContent?.includes("Viewing historical analysis")).toBe(!failed);
+        expect(toast?.isConnected).toBe(true);
+        expect(useDraftStore.getState().draft).toBe(draft);
+        expect(reads).toHaveBeenCalledTimes(scenario === "retry" ? 2 : 1);
+        expect(requestAnalysis).toHaveBeenCalledTimes(failed ? 1 : 0);
+        expect(saveProjectRequest).not.toHaveBeenCalled();
+        expect(recordProjectAnalysisRequest).not.toHaveBeenCalled();
+      } finally {
+        release(history);
+        await view.unmount();
+      }
+    }
+  );
+
+  it("drops a pending demo snapshot retry as soon as the guest edits the draft", async () => {
+    window.sessionStorage.removeItem("ab-test:admin");
+    const demo = {
+      id: "demo-1", project_name: "Demo - Legacy checkout", payload_schema_version: 1,
+      last_analysis_run_id: null, has_analysis_snapshot: true,
+      created_at: "2026-03-07T10:00:00Z", updated_at: "2026-03-07T10:00:00Z"
+    };
+    vi.mocked(listProjectsRequest).mockResolvedValueOnce([demo]);
+    vi.mocked(loadProjectRequest).mockResolvedValueOnce({ ...demo, payload: buildApiPayload(buildLoadedPayload()) });
+    vi.mocked(loadProjectHistoryRequest).mockRejectedValueOnce(new ApiHttpError("Gateway", 503));
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await click(Array.from(view.container.querySelectorAll("button")).find(button => button.textContent?.includes("Legacy checkout"))!);
+      await flushEffects();
+      const retry = findButton(view.container, "Open snapshot");
+      expect(retry.disabled).toBe(false);
+      await act(async () => { await useProjectStore.getState().refreshBackendState({ includeProjects: false }); });
+      expect(retry.isConnected).toBe(true);
+      const name = view.container.querySelector<HTMLInputElement>("#project-project_name")!;
+      await changeValue(name, "My revised checkout");
+      expect(retry.isConnected).toBe(false);
+      expect(loadProjectHistoryRequest).toHaveBeenCalledTimes(1);
+      expect(useProjectStore.getState().selectedHistoryRun).toBeNull();
+      expect(name.value).toBe("My revised checkout");
     } finally {
       await view.unmount();
     }
@@ -803,6 +1192,54 @@ describe("App UI flow", () => {
         await i18n.changeLanguage("en");
       });
       await view.unmount();
+    }
+  });
+
+  it.each(["demo", "saved project"])("translates the open %s notification without restarting its timer", async source => {
+    const demo = source === "demo";
+    if (demo) window.sessionStorage.removeItem("ab-test:admin");
+    const name = demo ? "Demo - Guest checkout" : "Stored checkout";
+    const project = {
+      id: "p-1", project_name: name, payload_schema_version: 1, has_analysis_snapshot: false,
+      created_at: "2026-03-07T10:00:00Z", updated_at: "2026-03-07T10:00:00Z"
+    };
+    vi.mocked(listProjectsRequest).mockResolvedValue([project]);
+    vi.mocked(loadProjectRequest).mockResolvedValue({ ...project, payload: buildApiPayload(buildLoadedPayload()) });
+    useAnalysisStore.getState().clearFeedback();
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      const button = demo
+        ? Array.from(view.container.querySelectorAll("button")).find(item => item.textContent?.includes("Guest checkout"))!
+        : findButton(view.container, name);
+      vi.useFakeTimers();
+      await click(button);
+      const english = `Loaded project ${name} into the wizard.`;
+      const russian = `Проект ${name} загружен в форму.`;
+      const toasts = () => view.container.querySelectorAll('[role="alert"] > [role="status"]');
+      const toast = toasts()[0];
+      expect(toast.textContent).toContain(english);
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+        await i18n.changeLanguage("ru");
+      });
+      expect(toasts()).toHaveLength(1);
+      expect(toasts()[0]).toBe(toast);
+      expect(toast.textContent).toContain(russian);
+      expect(view.container.textContent).not.toContain(english);
+      expect(loadProjectRequest).toHaveBeenCalledTimes(1);
+      await act(async () => { vi.advanceTimersByTime(1999); });
+      expect(toast.isConnected).toBe(true);
+      await act(async () => { vi.advanceTimersByTime(1); });
+      expect(toasts()).toHaveLength(0);
+      expect(view.container.textContent).not.toContain(russian);
+      expect(useAnalysisStore.getState().statusMessage).toBe("");
+    } finally {
+      await view.unmount();
+      useAnalysisStore.getState().clearFeedback();
+      vi.useRealTimers();
+      await i18n.changeLanguage("en");
     }
   });
 
@@ -882,6 +1319,32 @@ describe("App UI flow", () => {
       expect(projectNameInput.value).toBe("");
       expect(document.querySelector('[role="dialog"]')).toBeNull();
       expect(view.container.textContent).toContain("Template Checkout Conversion loaded into the wizard.");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("ignores a template response after the operator closes the gallery and edits the draft", async () => {
+    const template = buildTemplateRecord({ name: "Pending checkout template" });
+    vi.mocked(listTemplatesRequest).mockResolvedValue([template]);
+    let finish!: (record: typeof template) => void;
+    vi.mocked(useTemplateRequest).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const view = await renderIntoDocument(<App />);
+    try {
+      await startNewExperiment(view);
+      await click(findButton(view.container, "Start from template"));
+      await waitForSelector('[role="dialog"] button[aria-label^="Use template "]');
+      const gallery = view.container.querySelector<HTMLElement>('[role="dialog"]')!;
+      await click(findButtonByAriaLabel(gallery, `Use template ${template.name}`));
+      expect(useTemplateRequest).toHaveBeenCalledWith(template.id);
+      await click(findButton(gallery, "Close"));
+      expect(gallery.isConnected).toBe(false);
+      const name = view.container.querySelector<HTMLInputElement>("#project-project_name")!;
+      await changeValue(name, "Edited after closing");
+      expect(name.value).toBe("Edited after closing");
+      await act(async () => finish(template));
+      expect(name.value).toBe("Edited after closing");
+      expect(view.container.textContent).not.toContain(`Template ${template.name} loaded into the wizard`);
     } finally {
       await view.unmount();
     }
@@ -970,7 +1433,9 @@ describe("App UI flow", () => {
       expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
       expect(findButtonByAriaLabel(reloadedView.container, "Dark theme").getAttribute("aria-pressed")).toBe("true");
 
-      await click(findButtonByAriaLabel(reloadedView.container, "System theme"));
+      const autoTheme = findButtonByAriaLabel(reloadedView.container, "Auto (follow system theme)");
+      expect(autoTheme.textContent).toBe("Auto");
+      await click(autoTheme);
       await flushEffects();
 
       expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
@@ -1072,6 +1537,16 @@ describe("App UI flow", () => {
 
       expect(view.container.textContent).toContain("Unsaved changes pending local update.");
       expect(view.container.textContent).toContain("Needs local update");
+      await changeValue(projectNameInput, "Loaded experiment");
+      await click(findButton(view.container, "Next"));
+      await click(findButton(view.container, "Next"));
+      const split = view.container.querySelector<HTMLInputElement>("#setup-traffic_split")!;
+      expect(split.value).toBe("50,50");
+      expect(useProjectStore.getState().hasUnsavedChanges).toBe(false);
+      await changeValue(split, "50,0,50");
+      expect(useProjectStore.getState().hasUnsavedChanges).toBe(true);
+      await changeValue(split, "50,50");
+      expect(useProjectStore.getState().hasUnsavedChanges).toBe(false);
     } finally {
       await view.unmount();
     }
@@ -1132,6 +1607,185 @@ describe("App UI flow", () => {
       await view.unmount();
     }
   });
+
+  it.each([
+    ["readOnly", "read-only mode for this session"],
+    ["unavailable", "Backend is unavailable."],
+    ["unconfirmed", "Backend auth state is not confirmed yet."]
+  ] as const)("translates the %s access warning without changing permissions or retrying", async (reason, english) => {
+    const serverDetail = "Upstream status: try later (E42)";
+    if (reason === "unavailable") vi.mocked(requestHealth).mockRejectedValueOnce(new Error(serverDetail));
+    if (reason === "unconfirmed") vi.mocked(requestDiagnostics).mockRejectedValueOnce(new Error(serverDetail));
+    else vi.mocked(requestDiagnostics).mockResolvedValueOnce(buildReadonlyDiagnostics());
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await startNewExperiment(view);
+      await openSystemTab(view);
+      const draft = useDraftStore.getState().draft;
+      const notice = Array.from(view.container.querySelectorAll(".callout span")).find(el => el.textContent?.includes(english));
+      expect(notice).toBeDefined();
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "s", ctrlKey: true, bubbles: true }));
+      });
+      const warnings = () => view.container.querySelectorAll('[role="status"][data-type="warning"]');
+      const warning = warnings()[0];
+      const inline = Array.from(view.container.querySelectorAll(".error")).find(el => el.textContent?.includes(english));
+      expect(warning?.textContent).toContain(english);
+      expect(inline).toBeDefined();
+
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0]).toBe(warning);
+      expect(warning.textContent).not.toContain(english);
+      const localized = ruLocale.backendAccess[reason];
+      expect(warning.textContent).toContain(localized);
+      expect(inline?.textContent).toBe(localized);
+      expect(notice?.textContent).toBe(localized);
+      if (reason !== "readOnly") expect(view.container.textContent).toContain(serverDetail);
+      await click(warning.querySelector("button")!);
+      await act(async () => { await i18n.changeLanguage("en"); });
+      expect(warnings()).toHaveLength(0);
+      expect(inline?.textContent).toContain(english);
+      expect(useProjectStore.getState().canMutateBackend).toBe(false);
+      expect(useProjectStore.getState().canUseCompute).toBe(reason === "readOnly");
+      expect(useDraftStore.getState().draft).toBe(draft);
+      expect(requestHealth).toHaveBeenCalledTimes(1);
+      expect(requestDiagnostics).toHaveBeenCalledTimes(1);
+      expect(listProjectsRequest).toHaveBeenCalledTimes(1);
+      expect(saveProjectRequest).not.toHaveBeenCalled();
+      expect(requestAnalysis).not.toHaveBeenCalled();
+    } finally {
+      await view.unmount();
+      useAnalysisStore.getState().clearFeedback();
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it("reopens a dismissed guest warning on Ctrl+S and keeps one copy across languages", async () => {
+    window.sessionStorage.removeItem("ab-test:admin");
+    vi.mocked(requestDiagnostics).mockResolvedValueOnce(buildReadonlyDiagnostics());
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    const view = await renderIntoDocument(<App />);
+    const save = async () => act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "s", ctrlKey: true, bubbles: true }));
+    });
+    const warnings = () => view.container.querySelectorAll('[data-type="warning"]');
+    try {
+      await startNewExperiment(view);
+      await save();
+      const first = warnings()[0];
+      expect(first?.textContent).toContain("read-only mode for this session");
+      await click(first.querySelector("button")!);
+      expect(warnings()).toHaveLength(0);
+      await save();
+      expect(warnings()).toHaveLength(1);
+      const reopened = warnings()[0];
+      expect(reopened).not.toBe(first);
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      await save();
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0]).toBe(reopened);
+      expect(reopened.textContent).toContain(ruLocale.backendAccess.readOnly);
+      expect(saveProjectRequest).not.toHaveBeenCalled();
+      expect(requestDiagnostics).toHaveBeenCalledTimes(1);
+    } finally {
+      await view.unmount();
+      useAnalysisStore.getState().clearFeedback();
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it.each(["health", "diagnostics", "draft error"])("retires only the obsolete access warning after recovery (%s)", async (scenario) => {
+    window.sessionStorage.removeItem("ab-test:admin");
+    const health = scenario === "health";
+    if (health) vi.mocked(requestHealth).mockRejectedValueOnce(new Error("Offline"));
+    else vi.mocked(requestDiagnostics).mockRejectedValueOnce(new Error("Access unavailable"));
+    vi.mocked(requestDiagnostics).mockResolvedValue(buildReadonlyDiagnostics());
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await startNewExperiment(view);
+      const draft = useDraftStore.getState().draft;
+      const save = async () => act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "s", ctrlKey: true, bubbles: true }));
+      });
+      await save();
+      const warnings = () => view.container.querySelectorAll('[data-type="warning"]');
+      const oldWarning = health ? "Backend is unavailable." : "Backend auth state is not confirmed yet.";
+      expect(warnings()[0]?.textContent).toContain(oldWarning);
+      if (scenario === "draft error") {
+        await changeFiles(view.container.querySelector<HTMLInputElement>("#global-draft-import-input")!, [new File(["{"], "bad.json")]);
+      }
+      const draftError = view.container.querySelector('[data-type="error"]');
+      await click(findButton(view.container, health ? "Refresh backend status" : "Refresh diagnostics"));
+      await flushEffects();
+
+      expect(useProjectStore.getState().canUseCompute).toBe(true);
+      expect(useProjectStore.getState().canMutateBackend).toBe(false);
+      expect(view.container.textContent).not.toContain(oldWarning);
+      expect(warnings()).toHaveLength(0);
+      if (scenario === "draft error") {
+        expect(view.container.querySelector('[data-type="error"]')).toBe(draftError);
+        expect(draftError?.textContent).toContain("Draft JSON is invalid.");
+        expect(view.container.querySelector(".error")?.textContent).toBe("Draft JSON is invalid.");
+      } else {
+        expect(useAnalysisStore.getState().analysisError).toBe("");
+      }
+      await save();
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0]?.textContent).toContain("read-only mode for this session");
+      expect(useDraftStore.getState().draft).toBe(draft);
+      expect(requestHealth).toHaveBeenCalledTimes(health ? 2 : 1);
+      expect(requestDiagnostics).toHaveBeenCalledTimes(health ? 1 : 2);
+      expect(saveProjectRequest).not.toHaveBeenCalled();
+    } finally {
+      await view.unmount();
+      useAnalysisStore.getState().clearFeedback();
+    }
+  });
+
+  it.each(["write", "read-only"] as const)(
+    "pauses project writes and Ctrl+S during renewed diagnostics until access is confirmed (%s)", async access => {
+      const record = buildWorkspaceBundle().projects[0];
+      vi.mocked(listProjectsRequest).mockResolvedValueOnce([record]);
+      const check = delayedReply(access === "write" ? buildDiagnostics() : buildReadonlyDiagnostics());
+      const view = await renderIntoDocument(<App />);
+      try {
+        await loadExample(view);
+        await openSystemTab(view);
+        const name = view.container.querySelector<HTMLInputElement>("#project-project_name")!;
+        const archive = () => findButtonByAriaLabel(view.container, "Archive Workspace project");
+        expect(findButton(view.container, "Save project").disabled).toBe(false);
+        expect(archive().disabled).toBe(false);
+        vi.mocked(requestDiagnostics).mockImplementationOnce(check.respond);
+        await click(findButton(view.container, "Refresh diagnostics"));
+        await changeValue(name, "Edited during access check");
+        expect.soft(findButton(view.container, "Save project").disabled).toBe(true);
+        expect.soft(archive().disabled).toBe(true);
+        expect.soft(useProjectStore.getState()).toMatchObject({
+          canMutateBackend: false, isReadOnlySession: false, canUseCompute: true, writeSession: null
+        });
+        expect(view.container.textContent).not.toContain("Read-only API");
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "s", ctrlKey: true, bubbles: true }));
+        });
+        expect.soft(saveProjectRequest).not.toHaveBeenCalled();
+        expect.soft(view.container.querySelector('[data-type="warning"]')?.textContent).toContain("Checking");
+        await act(async () => { check.release(); });
+        expect(view.container.querySelector('[data-type="warning"]')).toBeNull();
+        expect(archive().disabled).toBe(access === "read-only");
+        expect(useProjectStore.getState().canMutateBackend).toBe(access === "write");
+        expect(name.value).toBe("Edited during access check");
+        expect(requestDiagnostics).toHaveBeenCalledTimes(2);
+        expect(saveProjectRequest).not.toHaveBeenCalled();
+      } finally {
+        check.release();
+        await view.unmount();
+      }
+    }
+  );
 
   it("disables mutating actions when diagnostics report a read-only api session", async () => {
     vi.mocked(requestDiagnostics).mockResolvedValueOnce(buildReadonlyDiagnostics());
@@ -1212,6 +1866,93 @@ describe("App UI flow", () => {
       expect(view.container.textContent).toContain("Token configured");
     } finally {
       await view.unmount();
+    }
+  });
+
+  it("does not replay token confirmation cleared by a fresh application startup", async () => {
+    const store = useProjectStore.getState();
+    store.updateApiTokenDraft("previous-session");
+    vi.mocked(requestDiagnostics).mockResolvedValueOnce(buildReadonlyDiagnostics());
+    await store.saveRuntimeApiToken();
+    useAnalysisStore.getState().showStatus(useProjectStore.getState().apiTokenStatus);
+    expect(useAnalysisStore.getState().statusMessage).toContain("remains read-only");
+
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await openSystemTab(view);
+      expect(view.container.querySelector("#api-session-token")?.closest(".card")?.textContent).toContain("Backend is open.");
+      expect(useAnalysisStore.getState().statusMessage).toBe("");
+      expect(view.container.querySelector('[data-type="info"]')?.textContent ?? "").not.toContain("remains read-only");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps token feedback current across a downgrade, failed diagnostics and recovery", async () => {
+    const readonly = buildReadonlyDiagnostics();
+    const writer = { ...readonly, auth: { ...readonly.auth, mode: "write", write_enabled: true, session_can_write: true } };
+    const downgrade = delayedReply(readonly);
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await openSystemTab(view);
+      const token = view.container.querySelector<HTMLInputElement>("#api-session-token")!;
+      const card = token.closest(".card")!;
+      const refresh = () => click(findButton(view.container, "Refresh diagnostics"));
+      vi.mocked(requestDiagnostics).mockResolvedValueOnce(writer);
+      await changeValue(token, "current-session");
+      await click(findButton(view.container, "Save token"));
+      expect(card.textContent).toContain("Write-capable backend access");
+      const notice = view.container.querySelector('[data-type="info"]');
+      expect(notice?.textContent).toContain("Write-capable backend access");
+      const draft = useDraftStore.getState().draft;
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      expect.soft(card.textContent).toContain("Токен принят. В этой сессии доступна запись.");
+      expect.soft(notice?.textContent).toContain("Токен принят. В этой сессии доступна запись.");
+      await act(async () => { await i18n.changeLanguage("en"); });
+
+      vi.mocked(requestDiagnostics).mockImplementationOnce(downgrade.respond);
+      await refresh();
+      expect.soft(card.textContent).toContain("Verifying token");
+      expect.soft(notice?.isConnected).toBe(false);
+      expect.soft(useAnalysisStore.getState().statusMessage).not.toContain("Write-capable backend access");
+      expect(useProjectStore.getState().canMutateBackend).toBe(false);
+      await act(async () => { downgrade.release(); });
+      expect.soft(card.textContent).toContain("remains read-only");
+      expect.soft(view.container.textContent?.includes("Write-capable backend access")).toBe(false);
+
+      await act(async () => { useAnalysisStore.getState().showStatus("Unrelated feedback"); });
+      vi.mocked(requestDiagnostics).mockRejectedValueOnce(new Error("Diagnostics offline"));
+      await refresh();
+      expect.soft(card.textContent).toContain("access is still not confirmed");
+      expect.soft(view.container.textContent?.includes("Token accepted")).toBe(false);
+      expect(view.container.textContent).toContain("Diagnostics offline");
+      expect(useProjectStore.getState().writeSession).toBeNull();
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      expect.soft(card.textContent).toContain("Токен сохранён в браузере. Сервер пока не подтвердил доступ.");
+      expect(view.container.textContent).toContain("Diagnostics offline");
+      await act(async () => { await i18n.changeLanguage("en"); });
+
+      vi.mocked(requestDiagnostics).mockResolvedValueOnce(writer);
+      await refresh();
+      expect(card.textContent).toContain("Write-capable backend access");
+      expect(view.container.textContent).not.toContain("remains read-only");
+      expect(view.container.textContent).not.toContain("access is still not confirmed");
+      expect(view.container.textContent).toContain("Unrelated feedback");
+      expect(useAnalysisStore.getState().statusMessage).toBe("Unrelated feedback");
+      expect(useProjectStore.getState().canMutateBackend).toBe(true);
+      expect(useDraftStore.getState().draft).toBe(draft);
+      expect(setApiSessionToken).toHaveBeenCalledTimes(1);
+      expect(requestDiagnostics).toHaveBeenCalledTimes(5);
+      expect(requestHealth).toHaveBeenCalledTimes(2);
+      expect(listProjectsRequest).toHaveBeenCalledTimes(2);
+    } finally {
+      downgrade.release();
+      await view.unmount();
+      useAnalysisStore.getState().clearFeedback();
+      await i18n.changeLanguage("en");
     }
   });
 
@@ -1422,8 +2163,12 @@ describe("App UI flow", () => {
     }
   });
 
-  it("exports the full workspace bundle from the sidebar", async () => {
-    vi.mocked(exportWorkspaceRequest).mockResolvedValueOnce(buildWorkspaceBundle());
+  it("exports the full workspace bundle from the sidebar with its original JSON numbers", async () => {
+    const backupJson = buildWorkspaceBackupJson();
+    const actual = await vi.importActual<typeof import("./lib/api")>("./lib/api");
+    vi.mocked(exportWorkspaceJsonRequest).mockImplementationOnce(actual.exportWorkspaceJsonRequest);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(backupJson)));
+    mockBlobDownloadGlobals();
 
     const view = await renderIntoDocument(<App />);
     try {
@@ -1431,7 +2176,15 @@ describe("App UI flow", () => {
       await click(findButton(view.container, "Export workspace JSON"));
       await flushEffects();
 
-      expect(exportWorkspaceRequest).toHaveBeenCalledTimes(1);
+      expect(exportWorkspaceJsonRequest).toHaveBeenCalledTimes(1);
+      const [[backup]] = vi.mocked(URL.createObjectURL).mock.calls;
+      if (!(backup instanceof Blob)) {
+        throw new Error("Workspace export did not create a downloadable file");
+      }
+      const contents = await backup.text();
+      expect(contents).toContain('"expected_daily_traffic":9007199254740993');
+      expect(contents).toContain('"audience_share_in_test":1.0');
+      expect(contents).toBe(backupJson);
       expect(view.container.textContent).toContain("Exported workspace backup with 1 project(s).");
     } finally {
       await view.unmount();
@@ -1439,7 +2192,7 @@ describe("App UI flow", () => {
   });
 
   it("surfaces when an exported workspace backup is signed", async () => {
-    vi.mocked(exportWorkspaceRequest).mockResolvedValueOnce(buildWorkspaceBundle({ signed: true }));
+    vi.mocked(exportWorkspaceJsonRequest).mockResolvedValueOnce(JSON.stringify(buildWorkspaceBundle({ signed: true })));
 
     const view = await renderIntoDocument(<App />);
     try {
@@ -1453,7 +2206,202 @@ describe("App UI flow", () => {
     }
   });
 
-  it("imports a workspace backup and refreshes saved projects", async () => {
+  it.each(["success", "failure"])("isolates a previous session's workspace export on %s", async outcome => {
+    const stale = delayedReply(JSON.stringify(buildWorkspaceBundle({ signed: true })),
+      outcome === "failure" ? new Error("Old export failed") : undefined);
+    const raw = buildWorkspaceBackupJson();
+    const fresh = delayedReply(raw);
+    vi.mocked(exportWorkspaceJsonRequest).mockImplementationOnce(stale.respond).mockImplementationOnce(fresh.respond);
+    const store = useProjectStore.getState();
+    await store.loadBackendDiagnostics();
+    const previous = store.exportWorkspace();
+    await store.clearRuntimeApiToken();
+    const afterClear = useProjectStore.getState();
+    const next = store.exportWorkspace();
+    stale.release();
+    const previousMessage = await previous;
+    const whilePending = useProjectStore.getState();
+    const earlyDownloads = vi.mocked(URL.createObjectURL).mock.calls.length;
+    fresh.release();
+    expect(await next).toContain("Exported workspace backup");
+    expect.soft(afterClear.exportingWorkspace).toBe(false);
+    expect.soft(previousMessage).toBeNull();
+    expect.soft(earlyDownloads).toBe(0);
+    expect.soft(whilePending).toMatchObject({ exportingWorkspace: true, projectError: "" });
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
+    expect(await (vi.mocked(URL.createObjectURL).mock.calls[0][0] as Blob).text()).toBe(raw);
+    expect(useProjectStore.getState().exportingWorkspace).toBe(false);
+  });
+
+  it.each(["validation", "write", "rejected", "rate limit", "lost reply", "projects", "diagnostics"] as const)(
+    "isolates a previous session's workspace import during %s", async stage => {
+      const store = useProjectStore.getState();
+      await store.loadBackendDiagnostics();
+      const error = stage === "rate limit" ? new ApiHttpError("Old limit", 429, 30)
+        : stage === "rejected" ? new ApiHttpError("Old rejection", 403)
+        : stage === "lost reply" ? new TypeError("Old network error") : undefined;
+      const validation = delayedReply(validatedWorkspace);
+      const write = delayedReply(importedWorkspace, error);
+      const projects = delayedReply([]);
+      const diagnostics = delayedReply(buildReadonlyDiagnostics());
+      vi.mocked(validateWorkspaceRequest).mockResolvedValue(validatedWorkspace);
+      vi.mocked(importWorkspaceRequest).mockResolvedValue(importedWorkspace);
+      if (stage === "validation") vi.mocked(validateWorkspaceRequest).mockImplementationOnce(validation.respond);
+      else if (stage === "projects") vi.mocked(listProjectsRequest).mockImplementationOnce(projects.respond);
+      else if (stage === "diagnostics") vi.mocked(requestDiagnostics).mockImplementationOnce(diagnostics.respond);
+      else vi.mocked(importWorkspaceRequest).mockImplementationOnce(write.respond);
+      const previous = store.importWorkspace(buildWorkspaceBackupJson());
+      await flushEffects();
+      expect(importWorkspaceRequest).toHaveBeenCalledTimes(stage === "validation" ? 0 : 1);
+      expect(listProjectsRequest).toHaveBeenCalledTimes(["projects", "diagnostics"].includes(stage) ? 1 : 0);
+      expect(requestDiagnostics).toHaveBeenCalledTimes(stage === "diagnostics" ? 2 : 1);
+      store.updateApiTokenDraft("replacement");
+      const message = stage === "rate limit" ? await store.clearRuntimeApiToken() : await store.saveRuntimeApiToken();
+      const afterChange = useProjectStore.getState();
+      vi.mocked(listProjectsRequest).mockClear();
+      vi.mocked(requestDiagnostics).mockClear();
+      store.loadProjectRevision("missing");
+      validation.release();
+      write.release();
+      projects.release();
+      diagnostics.release();
+      expect.soft(await previous).toBeNull();
+      expect.soft(message).toContain(stage === "validation" ? "Workspace import stopped" : "Import could not be confirmed");
+      expect.soft(afterChange.importingWorkspace).toBe(false);
+      expect.soft(useProjectStore.getState()).toMatchObject({
+        workspaceRetry: null, projectError: "Saved revision not found.", canMutateBackend: true
+      });
+      expect.soft(listProjectsRequest).not.toHaveBeenCalled();
+      expect.soft(requestDiagnostics).not.toHaveBeenCalled();
+      expect(importWorkspaceRequest).toHaveBeenCalledTimes(stage === "validation" ? 0 : 1);
+    }
+  );
+
+  it("keeps a new workspace import busy while the previous session's write finishes", async () => {
+    const store = useProjectStore.getState();
+    await store.loadBackendDiagnostics();
+    const stale = delayedReply(importedWorkspace);
+    const fresh = delayedReply(importedWorkspace);
+    vi.mocked(validateWorkspaceRequest).mockResolvedValue(validatedWorkspace);
+    vi.mocked(importWorkspaceRequest).mockImplementationOnce(stale.respond).mockImplementationOnce(fresh.respond);
+    const previous = store.importWorkspace(buildWorkspaceBackupJson());
+    await flushEffects();
+    await store.clearRuntimeApiToken();
+    const raw = JSON.stringify(buildWorkspaceBundle());
+    const next = store.importWorkspace(raw);
+    stale.release();
+    const previousMessage = await previous;
+    const busy = useProjectStore.getState().importingWorkspace;
+    fresh.release();
+    expect.soft(await next).toContain("Imported workspace backup");
+    expect.soft(previousMessage).toBeNull();
+    expect.soft(busy).toBe(true);
+    expect(vi.mocked(importWorkspaceRequest).mock.calls).toEqual([[buildWorkspaceBackupJson()], [raw]]);
+    expect(useProjectStore.getState().importingWorkspace).toBe(false);
+  });
+
+  it("keeps a workspace import in the same session when token storage fails", async () => {
+    const store = useProjectStore.getState();
+    await store.loadBackendDiagnostics();
+    const write = delayedReply(importedWorkspace);
+    vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce(validatedWorkspace);
+    vi.mocked(importWorkspaceRequest).mockImplementationOnce(write.respond);
+    const pending = store.importWorkspace(buildWorkspaceBackupJson());
+    await flushEffects();
+    vi.mocked(setApiSessionToken).mockImplementationOnce(() => { throw new DOMException("Blocked", "SecurityError"); });
+    store.updateApiTokenDraft("not-stored");
+    expect(await store.saveRuntimeApiToken()).toBeNull();
+    expect(useProjectStore.getState().importingWorkspace).toBe(true);
+    write.release();
+    expect(await pending).toContain("Imported workspace backup");
+    expect(importWorkspaceRequest).toHaveBeenCalledTimes(1);
+    expect(listProjectsRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["pending", "read-only", "rate limit"] as const)(
+    "keeps a manual access check authoritative when a workspace import finishes (%s)", async outcome => {
+      const store = useProjectStore.getState();
+      await store.refreshBackendState({ includeProjects: false });
+      const write = delayedReply(importedWorkspace);
+      vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce(validatedWorkspace);
+      vi.mocked(importWorkspaceRequest).mockImplementationOnce(write.respond);
+      const importing = store.importWorkspace(buildWorkspaceBackupJson());
+      await flushEffects();
+      expect(importWorkspaceRequest).toHaveBeenCalledTimes(1);
+      const manual = delayedReply(buildReadonlyDiagnostics(),
+        outcome === "rate limit" ? new ApiHttpError("Too many requests", 429, 45) : undefined);
+      vi.mocked(requestDiagnostics).mockImplementationOnce(manual.respond);
+      const checking = store.loadBackendDiagnostics();
+      if (outcome !== "pending") {
+        manual.release();
+        await checking;
+      }
+      write.release();
+      const result = await importing;
+      const afterWrite = useProjectStore.getState();
+      manual.release();
+      await checking;
+      expect(result).toContain("Imported workspace backup");
+      expect.soft(requestDiagnostics).toHaveBeenCalledTimes(2);
+      expect.soft(afterWrite.loadingDiagnostics).toBe(outcome === "pending");
+      expect.soft(afterWrite.writeSession).toBeNull();
+      expect.soft(useProjectStore.getState().canMutateBackend).toBe(false);
+      if (outcome === "rate limit") expect(useProjectStore.getState().diagnosticsRetry?.status).toBe(429);
+      expect(listProjectsRequest).toHaveBeenCalledTimes(1);
+      expect(importWorkspaceRequest).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it("does not upload a workspace file if write access is lost while reading it", async () => {
+    window.sessionStorage.removeItem("ab-test:admin");
+    const file = new File([], "backup.json");
+    let finish!: (raw: string) => void;
+    vi.spyOn(file, "text").mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      const input = view.container.querySelector<HTMLInputElement>('input[aria-label="Import workspace file"]')!;
+      await changeFiles(input, [file]);
+      expect(useProjectStore.getState().importingWorkspace).toBe(true);
+      vi.mocked(requestDiagnostics).mockResolvedValueOnce(buildReadonlyDiagnostics());
+      await act(async () => { await useProjectStore.getState().loadBackendDiagnostics(); });
+      await act(async () => { finish(buildWorkspaceBackupJson()); });
+      expect(validateWorkspaceRequest).not.toHaveBeenCalled();
+      expect(importWorkspaceRequest).not.toHaveBeenCalled();
+      expect(useProjectStore.getState().importingWorkspace).toBe(false);
+      expect(view.container.textContent).toContain("Workspace import stopped");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps both workspace pickers closed during renewed diagnostics", async () => {
+    const view = await renderIntoDocument(<App />);
+    let finish!: (diagnostics: ReturnType<typeof buildDiagnostics>) => void;
+    try {
+      await flushEffects();
+      await openSystemTab(view);
+      vi.mocked(requestDiagnostics).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      await click(findButton(view.container, "Refresh diagnostics"));
+      expect(findButton(view.container, "Import project").disabled).toBe(true);
+      expect(findButton(view.container, "Import workspace JSON").disabled).toBe(true);
+      await click(findButton(view.container, "Projects"));
+      expect(findButton(view.container, "Import workspace JSON").disabled).toBe(true);
+      // A file picker opened before the refresh can still deliver a selection.
+      const input = view.container.querySelector<HTMLInputElement>('aside input[aria-label="Import workspace file"]')!;
+      const file = new File([buildWorkspaceBackupJson()], "backup.json");
+      await changeFiles(input, [file]);
+      expect(validateWorkspaceRequest).not.toHaveBeenCalled();
+      await act(async () => { finish(buildDiagnostics()); });
+      expect(findButton(view.container, "Import workspace JSON").disabled).toBe(false);
+      expect(findButton(view.container, "Import project").disabled).toBe(false);
+    } finally {
+      finish?.(buildDiagnostics());
+      await view.unmount();
+    }
+  });
+
+  it("imports a workspace backup once when the file is selected again during reading", async () => {
     vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce({
       status: "valid",
       schema_version: 3,
@@ -1489,9 +2437,13 @@ describe("App UI flow", () => {
         }
       ]);
 
-    const file = new File([JSON.stringify(buildWorkspaceBundle())], "workspace-backup.json", {
+    const backupJson = buildWorkspaceBackupJson();
+    const file = new File([backupJson], "workspace-backup.json", {
       type: "application/json"
     });
+    let completeRead!: (text: string) => void;
+    const reading = new Promise<string>((resolve) => { completeRead = resolve; });
+    const read = vi.spyOn(file, "text").mockReturnValue(reading);
 
     const view = await renderIntoDocument(<App />);
     try {
@@ -1503,10 +2455,16 @@ describe("App UI flow", () => {
       }
 
       await changeFiles(input, [file]);
+      await changeFiles(input, [file]);
+      const readsWhilePending = read.mock.calls.length;
+      await act(async () => { completeRead(backupJson); });
       await flushEffects();
 
+      expect(readsWhilePending).toBe(1);
       expect(validateWorkspaceRequest).toHaveBeenCalledTimes(1);
       expect(importWorkspaceRequest).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(validateWorkspaceRequest).mock.calls[0]?.[0]).toBe(backupJson);
+      expect(vi.mocked(importWorkspaceRequest).mock.calls[0]?.[0]).toBe(backupJson);
       expect(listProjectsRequest).toHaveBeenCalledTimes(2);
       expect(view.container.textContent).toContain(
         "Validated workspace backup (schema v3, checksum aaaaaaaaaaaa...). Imported workspace backup: 1 project(s), 1 analysis run(s), 1 export event(s), 1 revision(s)."
@@ -1517,7 +2475,7 @@ describe("App UI flow", () => {
     }
   });
 
-  it("mentions signature verification when importing a signed workspace backup", async () => {
+  it("reports a file read failure and lets the user retry with a signed backup", async () => {
     vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce({
       status: "valid",
       schema_version: 3,
@@ -1542,6 +2500,7 @@ describe("App UI flow", () => {
     const file = new File([JSON.stringify(buildWorkspaceBundle({ signed: true }))], "workspace-backup.json", {
       type: "application/json"
     });
+    vi.spyOn(file, "text").mockRejectedValueOnce(new Error("Backup file could not be read"));
 
     const view = await renderIntoDocument(<App />);
     try {
@@ -1555,11 +2514,191 @@ describe("App UI flow", () => {
       await changeFiles(input, [file]);
       await flushEffects();
 
+      expect(view.container.textContent).toContain("Backup file could not be read");
+      expect(validateWorkspaceRequest).not.toHaveBeenCalled();
+      expect(importWorkspaceRequest).not.toHaveBeenCalled();
+      await changeFiles(input, [file]);
+      await flushEffects();
       expect(view.container.textContent).toContain("Validated signed workspace backup (schema v3, checksum aaaaaaaaaaaa...).");
     } finally {
       await view.unmount();
     }
   });
+
+  it.each([
+    ["missing response", null],
+    ["rejected", { ...validatedWorkspace, status: "invalid" }],
+    ["different schema", { ...validatedWorkspace, schema_version: 1 }],
+    ["missing counts", { ...validatedWorkspace, counts: null }],
+    ["different projects", { ...validatedWorkspace, counts: { ...validatedWorkspace.counts, projects: 0 } }],
+    ["missing checksum", { ...validatedWorkspace, checksum_sha256: null }],
+    ["different checksum", { ...validatedWorkspace, checksum_sha256: "c".repeat(64) }],
+    ["unverified signature", validatedWorkspace],
+    ["invalid signature flag", { ...validatedWorkspace, signature_verified: "false" }]
+  ] as const)("stops workspace import after an inconsistent preflight (%s)", async (scenario, reply) => {
+    const file = JSON.stringify(buildWorkspaceBundle({ signed: scenario === "unverified signature" }));
+    vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce(reply as Awaited<ReturnType<typeof validateWorkspaceRequest>>);
+    const store = useProjectStore.getState();
+    await store.loadBackendDiagnostics();
+    expect(await store.importWorkspace(file)).toBeNull();
+    expect(validateWorkspaceRequest).toHaveBeenCalledWith(file);
+    expect(importWorkspaceRequest).not.toHaveBeenCalled();
+    expect(useProjectStore.getState().projectError).toContain("Backup validation could not be confirmed");
+    expect(useProjectStore.getState().importingWorkspace).toBe(false);
+  });
+
+  it("accepts a legacy empty workspace without revisions or integrity metadata", async () => {
+    const raw = JSON.stringify({ schema_version: 1, projects: [], analysis_runs: [], export_events: [],
+      generated_at: "2026-03-09T00:30:00Z" });
+    vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce({
+      status: "valid", schema_version: 1, checksum_sha256: "a".repeat(64),
+      counts: { projects: 0, analysis_runs: 0, export_events: 0, project_revisions: 0 }
+    });
+    vi.mocked(importWorkspaceRequest).mockResolvedValueOnce({
+      status: "imported", imported_projects: 0, imported_analysis_runs: 0, imported_export_events: 0
+    });
+    const store = useProjectStore.getState();
+    await store.loadBackendDiagnostics();
+    expect(await store.importWorkspace(raw)).toContain("Imported workspace backup: 0 project");
+    expect(importWorkspaceRequest).toHaveBeenCalledWith(raw);
+  });
+
+  it.each([
+    { ...importedWorkspace, status: "failed" },
+    { ...importedWorkspace, imported_analysis_runs: 2 },
+    { ...importedWorkspace, imported_project_revisions: -1 },
+    { ...importedWorkspace, imported_export_events: undefined },
+    new SyntaxError("invalid response"),
+    new ApiHttpError("Gateway error", 502)
+  ])("warns about an unconfirmed workspace import without repeating it (%j)", async reply => {
+    vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce(validatedWorkspace);
+    if (reply instanceof Error) vi.mocked(importWorkspaceRequest).mockRejectedValueOnce(reply);
+    else vi.mocked(importWorkspaceRequest).mockResolvedValueOnce(reply as typeof importedWorkspace);
+    const store = useProjectStore.getState();
+    await store.loadBackendDiagnostics();
+    expect(await store.importWorkspace(buildWorkspaceBackupJson())).toBeNull();
+    expect(importWorkspaceRequest).toHaveBeenCalledTimes(1);
+    expect(listProjectsRequest).toHaveBeenCalledTimes(1);
+    expect(useProjectStore.getState().projectError).toContain("Import could not be confirmed");
+    expect(useProjectStore.getState().importingWorkspace).toBe(false);
+  });
+
+  it("refreshes only demo cards after a guest workspace import", async () => {
+    window.sessionStorage.removeItem("ab-test:admin");
+    vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce(validatedWorkspace);
+    vi.mocked(importWorkspaceRequest).mockResolvedValueOnce(importedWorkspace);
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      const input = view.container.querySelector<HTMLInputElement>('input[aria-label="Import workspace file"]')!;
+      await changeFiles(input, [new File([buildWorkspaceBackupJson()], "backup.json")]);
+      await flushEffects();
+      expect(importWorkspaceRequest).toHaveBeenCalledTimes(1);
+      expect(view.container.textContent).toContain("Imported workspace backup");
+      expect(vi.mocked(listProjectsRequest).mock.calls.map(([options]) => options?.q)).toEqual(["Demo - ", "Demo - "]);
+      expect(requestDiagnostics).toHaveBeenCalledTimes(1);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("resumes only the rate-limited workspace step once and preserves the original bytes", async () => {
+    vi.useFakeTimers();
+    try {
+      const limited = new ApiHttpError("Too many requests", 429, 30);
+      vi.mocked(validateWorkspaceRequest).mockRejectedValueOnce(limited).mockResolvedValueOnce(validatedWorkspace);
+      vi.mocked(importWorkspaceRequest).mockRejectedValueOnce(limited).mockResolvedValueOnce(importedWorkspace);
+      const raw = buildWorkspaceBackupJson();
+      const file = new File([raw], "backup.json");
+      const read = vi.spyOn(file, "text").mockResolvedValueOnce(raw);
+      const store = useProjectStore.getState();
+      await store.loadBackendDiagnostics();
+      await store.importWorkspace(file);
+      const check = useProjectStore.getState().workspaceRetry;
+      expect(check?.fileName).toBe(file.name);
+      expect(await check?.resume()).toBeNull();
+      expect(await store.importWorkspace("another file")).toBeNull();
+      expect(validateWorkspaceRequest).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(30_000);
+      expect(validateWorkspaceRequest).toHaveBeenCalledTimes(1);
+      await check?.resume();
+      const write = useProjectStore.getState().workspaceRetry;
+      expect(write).toBeTruthy();
+      expect(await write?.resume()).toBeNull();
+      vi.advanceTimersByTime(30_000);
+      expect(await check?.resume()).toBeNull();
+      expect(importWorkspaceRequest).toHaveBeenCalledTimes(1);
+      const result = write?.resume();
+      expect(await write?.resume()).toBeNull();
+      expect(await result).toContain("Imported workspace backup: 1 project");
+      expect(await write?.resume()).toBeNull();
+      expect(useProjectStore.getState().workspaceRetry).toBeNull();
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(validateWorkspaceRequest).mock.calls).toEqual([[raw], [raw]]);
+      expect(vi.mocked(importWorkspaceRequest).mock.calls).toEqual([[raw], [raw]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["write", "read-only", "session"] as const)(
+    "holds a paused import through a pending diagnostics check and resumes only after confirmation (%s)", async access => {
+      vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce(validatedWorkspace);
+      vi.mocked(importWorkspaceRequest).mockRejectedValueOnce(new ApiHttpError("Rate limited", 429))
+        .mockResolvedValueOnce(importedWorkspace);
+      const store = useProjectStore.getState();
+      await store.loadBackendDiagnostics();
+      const raw = buildWorkspaceBackupJson();
+      await store.importWorkspace(raw);
+      const paused = useProjectStore.getState().workspaceRetry;
+      expect(paused).toBeTruthy();
+      const check = delayedReply(access === "read-only" ? buildReadonlyDiagnostics() : buildDiagnostics());
+      vi.mocked(requestDiagnostics).mockImplementationOnce(check.respond);
+      const checking = store.loadBackendDiagnostics();
+      expect.soft(useProjectStore.getState().canMutateBackend).toBe(false);
+      expect.soft(useProjectStore.getState().workspaceRetry).toBe(paused);
+      expect(await paused?.resume()).toBeNull();
+      if (access === "session") await store.clearRuntimeApiToken();
+      check.release();
+      await checking;
+      expect(importWorkspaceRequest).toHaveBeenCalledTimes(1);
+      if (access === "write") {
+        expect(await paused?.resume()).toContain("Imported workspace backup");
+        expect(vi.mocked(importWorkspaceRequest).mock.calls).toEqual([[raw], [raw]]);
+      } else {
+        expect(await paused?.resume()).toBeNull();
+        expect(importWorkspaceRequest).toHaveBeenCalledTimes(1);
+      }
+      expect(useProjectStore.getState().workspaceRetry).toBeNull();
+      expect(validateWorkspaceRequest).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each(["cancel", "read-only", "session"] as const)(
+    "invalidates a paused workspace import on %s even if write access returns", async reason => {
+      vi.mocked(validateWorkspaceRequest).mockResolvedValue(validatedWorkspace);
+      vi.mocked(importWorkspaceRequest).mockRejectedValueOnce(new ApiHttpError("Rate limited", 429))
+        .mockResolvedValueOnce(importedWorkspace);
+      const store = useProjectStore.getState();
+      const raw = buildWorkspaceBackupJson();
+      await store.loadBackendDiagnostics();
+      await store.importWorkspace(raw);
+      const paused = useProjectStore.getState().workspaceRetry;
+      expect(paused).toBeTruthy();
+      if (reason === "cancel") paused?.cancel();
+      if (reason === "session") await store.clearRuntimeApiToken();
+      if (reason === "read-only") {
+        vi.mocked(requestDiagnostics).mockResolvedValueOnce(buildReadonlyDiagnostics());
+        await store.loadBackendDiagnostics();
+        await store.loadBackendDiagnostics();
+      }
+      expect(useProjectStore.getState().workspaceRetry).toBeNull();
+      expect(await paused?.resume()).toBeNull();
+      expect(importWorkspaceRequest).toHaveBeenCalledTimes(1);
+      expect(await store.importWorkspace(raw)).toContain("Imported workspace backup");
+      expect(validateWorkspaceRequest).toHaveBeenCalledTimes(2);
+    }
+  );
 
   it("blocks workspace import when validation fails before SQLite writes begin", async () => {
     vi.mocked(validateWorkspaceRequest).mockRejectedValueOnce(
@@ -1669,7 +2808,7 @@ describe("App UI flow", () => {
     }
   });
 
-  it("opens a saved analysis snapshot and exports it without rerunning analysis", async () => {
+  it("keeps a saved analysis snapshot open after revisions arrive and exports it without rerunning analysis", async () => {
     vi.mocked(listProjectsRequest).mockResolvedValueOnce([
       {
         id: "p-1",
@@ -1698,6 +2837,10 @@ describe("App UI flow", () => {
     vi.mocked(loadProjectHistoryRequest)
       .mockResolvedValueOnce(buildProjectHistory("p-1"))
       .mockResolvedValueOnce(buildProjectHistory("p-1"));
+    let finishRevisions!: (revisions: ReturnType<typeof buildProjectRevisions>) => void;
+    vi.mocked(loadProjectRevisionsRequest).mockReturnValueOnce(
+      new Promise((resolve) => { finishRevisions = resolve; })
+    );
     vi.mocked(exportReportRequest).mockResolvedValueOnce("# Historical Experiment Report");
     vi.mocked(recordProjectExportRequest).mockResolvedValueOnce({
       id: "p-1",
@@ -1719,6 +2862,15 @@ describe("App UI flow", () => {
       await flushEffects();
       await click(findButton(view.container, "Open snapshot"));
       await flushEffects();
+      expect(view.container.textContent).toContain("Viewing historical analysis");
+      const snapshotStep = view.container.querySelector('[aria-current="step"]')?.getAttribute("data-step-index");
+      const draftNameWhileRevisionsLoad = useDraftStore.getState().draft.project.project_name;
+      await act(async () => { finishRevisions(buildProjectRevisions("p-1")); });
+
+      expect(view.container.textContent).toContain("Viewing historical analysis");
+      expect(snapshotStep).toBeDefined();
+      expect(view.container.querySelector('[aria-current="step"]')?.getAttribute("data-step-index")).toBe(snapshotStep);
+      expect(draftNameWhileRevisionsLoad).toBe("Loaded experiment");
       await click(findButton(view.container, "Export Markdown"));
       await flushEffects();
 
@@ -2029,9 +3181,11 @@ describe("App UI flow", () => {
       await flushEffects();
 
       expect(setItemSpy).toHaveBeenCalled();
-      expect(view.container.textContent).toContain("Storage full - draft not saved. Clear old data or use Export.");
+      expect(useDraftStore.getState().draftStorageMessage).toBe("Storage full - draft not saved. Clear old data or use Export.");
+      expect(view.container.textContent).not.toContain("Storage full - draft not saved.");
       expect(Array.from(view.container.querySelectorAll('[role="alert"]')).some(
-        (alert) => alert.textContent?.includes("Draft not saved - browser storage full") ?? false
+        (alert) => alert.textContent?.includes("Draft not saved - browser storage full")
+          && alert.textContent.includes("Export draft JSON")
       )).toBe(true);
     } finally {
       setItemSpy.mockRestore();
@@ -2042,14 +3196,14 @@ describe("App UI flow", () => {
   it("clears a localStorage warning after a later successful autosave", async () => {
     const quotaError = new Error("Quota exceeded");
     quotaError.name = "QuotaExceededError";
-    let saveAttempt = 0;
+    const setItem = Storage.prototype.setItem;
     const setItemSpy = vi
       .spyOn(Storage.prototype, "setItem")
-      .mockImplementation(() => {
-        saveAttempt += 1;
-        if (saveAttempt === 2) {
+      .mockImplementation(function (this: Storage, key, value) {
+        if (key === browserDraftStorageKey && value.includes("First failing save")) {
           throw quotaError;
         }
+        setItem.call(this, key, value);
       });
 
     const view = await renderIntoDocument(<App />);
@@ -2065,13 +3219,14 @@ describe("App UI flow", () => {
       await changeValue(projectNameInput, "First failing save");
       await flushEffects();
 
-      expect(view.container.textContent).toContain("Storage full - draft not saved. Clear old data or use Export.");
+      expect(localStorage.getItem(browserDraftStorageKey)).toBeNull();
+      expect(view.container.textContent).toContain("Draft not saved - browser storage full");
 
       await changeValue(projectNameInput, "Second successful save");
       await flushEffects();
 
-      expect(setItemSpy).toHaveBeenCalled();
-      expect(view.container.textContent).not.toContain("Storage full - draft not saved. Clear old data or use Export.");
+      expect(localStorage.getItem(browserDraftStorageKey)).toContain("Second successful save");
+      expect(view.container.textContent).not.toContain("Draft not saved - browser storage full");
     } finally {
       setItemSpy.mockRestore();
       await view.unmount();
@@ -2098,9 +3253,12 @@ describe("App UI flow", () => {
       await changeValue(projectNameInput, "Generic storage warning");
       await flushEffects();
 
-      expect(view.container.textContent).toContain(
+      expect(useDraftStore.getState().draftStorageMessage).toContain(
         "Browser draft could not be saved locally: Storage backend unavailable"
       );
+      expect(view.container.textContent).not.toContain("Storage backend unavailable");
+      expect(view.container.textContent).toContain("Could not save the draft");
+      expect(view.container.textContent).toContain("Export draft JSON");
     } finally {
       setItemSpy.mockRestore();
       await view.unmount();
@@ -2400,7 +3558,101 @@ describe("App UI flow", () => {
     }
   });
 
-  it("imports a draft json file into a new local draft", async () => {
+  it.each(["valid", "malformed", "unreadable"])("ignores a late %s draft file after a manual edit", async (kind) => {
+    const text = kind === "valid" ? JSON.stringify(buildDraftTransferFile(buildLoadedPayload())) : "{broken";
+    const file = new File([text], `slow-${kind}-draft.json`, { type: "application/json" });
+    let finish!: (value: string) => void;
+    const reading = new Promise<string>(resolve => { finish = resolve; });
+    file.text = async () => {
+      const raw = await reading;
+      if (kind === "unreadable") throw new DOMException("File unavailable", "NotReadableError");
+      return raw;
+    };
+    const view = await renderIntoDocument(<App />);
+    try {
+      await startNewExperiment(view);
+      const input = view.container.querySelector<HTMLInputElement>("#global-draft-import-input")!;
+      await changeFiles(input, [file]);
+      expect(findButton(view.container, "Importing...").disabled).toBe(true);
+      const name = view.container.querySelector<HTMLInputElement>("#project-project_name")!;
+      await changeValue(name, "Edited during import");
+      await act(async () => finish(text));
+      expect(name.value).toBe("Edited during import");
+      expect(localStorage.getItem(browserDraftStorageKey)).toContain("Edited during import");
+      expect(view.container.textContent).not.toContain(file.name);
+      expect(useAnalysisStore.getState().analysisError).toBeFalsy();
+      expect(findButton(view.container, "Import draft JSON").disabled).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    ["{broken", "Draft JSON is invalid.", ruLocale.wizardDraft.validation.invalidDraftJson],
+    ["{}", "Imported JSON does not match the experiment payload format.", ruLocale.wizardDraft.validation.invalidDraftFormat]
+  ])("translates a draft import error in place for %s", async (text, english, russian) => {
+    const file = new File([text], "invalid.json", { type: "application/json" });
+    const read = vi.spyOn(file, "text");
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    const view = await renderIntoDocument(<App />);
+    try {
+      await startNewExperiment(view);
+      const draft = useDraftStore.getState().draft;
+      await changeFiles(view.container.querySelector<HTMLInputElement>("#global-draft-import-input")!, [file]);
+      const alerts = () => view.container.querySelectorAll('[role="alert"][data-type="error"]');
+      const alert = alerts()[0];
+      const inline = view.container.querySelector(".error");
+      expect(alert?.textContent).toContain(english);
+      expect(inline?.textContent).toBe(english);
+
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      expect(alerts()).toHaveLength(1);
+      expect(alerts()[0]).toBe(alert);
+      expect(alert.textContent).toContain(russian);
+      expect(inline?.textContent).toBe(russian);
+      expect(view.container.textContent).not.toContain(english);
+
+      await click(alert.querySelector("button")!);
+      await act(async () => { await i18n.changeLanguage("en"); });
+      expect(alerts()).toHaveLength(0);
+      expect(inline?.textContent).toBe(english);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(useDraftStore.getState().draft).toBe(draft);
+    } finally {
+      await view.unmount();
+      useAnalysisStore.getState().clearFeedback();
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it("shows a localized error without the file system exception when reading a draft fails", async () => {
+    const file = new File([], "unreadable.json");
+    file.text = async () => { throw new Error("Internal file path"); };
+    const read = vi.spyOn(file, "text");
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    const view = await renderIntoDocument(<App />);
+    try {
+      await startNewExperiment(view);
+      const input = view.container.querySelector<HTMLInputElement>("#global-draft-import-input")!;
+      const draft = useDraftStore.getState().draft;
+      await changeFiles(input, [file]);
+      expect(useAnalysisStore.getState().analysisError).toBe("Unexpected draft import error");
+      expect(view.container.textContent).not.toContain("Internal file path");
+      expect(useDraftStore.getState().draft).toBe(draft);
+      expect(findButton(view.container, "Import draft JSON").disabled).toBe(false);
+      const alert = view.container.querySelector('[role="alert"][data-type="error"]');
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      expect(alert?.textContent).toContain(ruLocale.wizardPanel.errors.unexpectedDraftImport);
+      expect(view.container.textContent).not.toContain("Internal file path");
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      await view.unmount();
+      useAnalysisStore.getState().clearFeedback();
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it("imports a draft json file and translates its success notification in place", async () => {
     const imported = buildLoadedPayload();
     imported.project.project_name = "Imported checkout";
     imported.setup.traffic_split = "30,70";
@@ -2412,6 +3664,8 @@ describe("App UI flow", () => {
       "imported-draft.json",
       { type: "application/json" }
     );
+    const read = vi.spyOn(file, "text");
+    i18n.addResourceBundle("ru", "common", ruLocale);
 
     const view = await renderIntoDocument(<App />);
     try {
@@ -2425,9 +3679,10 @@ describe("App UI flow", () => {
       await changeFiles(input, [file]);
       await flushEffects();
 
-      expect(view.container.textContent).toContain(
-        "Imported draft from imported-draft.json. Save it to create a new local project record."
-      );
+      const english = `Imported draft from ${file.name}. Save it to create a new local project record.`;
+      const toasts = () => view.container.querySelectorAll('[role="status"][data-type="success"]');
+      const toast = toasts()[0];
+      expect(toast?.textContent).toContain(english);
       const projectNameInput = view.container.querySelector("#project-project_name");
       if (!(projectNameInput instanceof HTMLInputElement)) {
         throw new Error("Project name input was not rendered");
@@ -2436,8 +3691,17 @@ describe("App UI flow", () => {
       expect(projectNameInput.value).toBe("Imported checkout");
       expect(view.container.textContent).toContain("Working on a new draft");
       expect(view.container.textContent).not.toContain("Project id:");
+
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      expect(toast.textContent).toContain(`Черновик импортирован из ${file.name}.`);
+      expect(toasts()).toHaveLength(1);
+      expect(toasts()[0]).toBe(toast);
+      expect(view.container.textContent).not.toContain(english);
+      expect(read).toHaveBeenCalledTimes(1);
     } finally {
       await view.unmount();
+      useAnalysisStore.getState().clearFeedback();
+      await i18n.changeLanguage("en");
     }
   });
 
@@ -2516,6 +3780,110 @@ describe("App UI flow", () => {
     }
   });
 
+  it.each(["result", "error"])("discards a late analysis %s after editing the draft", async (completion) => {
+    let resolveAnalysis!: (result: AnalysisResponse) => void;
+    let rejectAnalysis!: (error: Error) => void;
+    vi.mocked(requestAnalysis).mockReturnValueOnce(new Promise((resolve, reject) => {
+      resolveAnalysis = resolve;
+      rejectAnalysis = reject;
+    }));
+
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await loadExample(view);
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true }));
+      });
+      expect(requestAnalysis).toHaveBeenCalledTimes(1);
+      const signal = vi.mocked(requestAnalysis).mock.calls[0][1]?.signal;
+      expect(useAnalysisStore.getState().isAnalyzing).toBe(true);
+
+      const projectName = view.container.querySelector<HTMLInputElement>("#project-project_name");
+      if (!projectName) throw new Error("Project name input was not rendered");
+      await changeValue(projectName, "Updated checkout");
+      const busyAfterEdit = useAnalysisStore.getState().isAnalyzing;
+
+      await act(async () => {
+        if (completion === "result") {
+          resolveAnalysis(buildAnalysisResult());
+        } else {
+          rejectAnalysis(new Error("Analysis for the old draft failed"));
+        }
+      });
+
+      expect(useAnalysisStore.getState().analysisResult).toBeNull();
+      expect(useAnalysisStore.getState().analysisError).toBe("");
+      expect(recordProjectAnalysisRequest).not.toHaveBeenCalled();
+      expect(busyAfterEdit).toBe(false);
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["guest offline", "guest upgraded", "writer unconfirmed", "writer replaced", "writer downgraded", "writer rechecked"])(
+    "keeps a delayed analysis visible and only saves it under the original write session (%s)",
+    async scenario => {
+      const saved = {
+        id: "p-1", project_name: "Stored checkout test", payload_schema_version: 1,
+        created_at: "2026-03-07T10:00:00Z", updated_at: "2026-03-07T10:00:00Z",
+        payload: buildApiPayload(buildLoadedPayload())
+      };
+      const analysis = buildAnalysisResult();
+      let release!: (value: AnalysisResponse) => void;
+      if (scenario.startsWith("guest")) vi.mocked(requestDiagnostics).mockResolvedValueOnce(buildReadonlyDiagnostics());
+      vi.mocked(listProjectsRequest).mockResolvedValue([saved]);
+      vi.mocked(loadProjectRequest).mockResolvedValueOnce(saved);
+      vi.mocked(requestAnalysis).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+      vi.mocked(recordProjectAnalysisRequest).mockResolvedValueOnce({
+        ...saved, last_analysis_run_id: "run-1", has_analysis_snapshot: true
+      });
+      const view = await renderIntoDocument(<App />);
+      try {
+        await flushEffects();
+        await click(findButton(view.container, saved.project_name));
+        await flushEffects();
+        const project = useProjectStore.getState;
+        const draft = useDraftStore.getState().draft;
+        expect(project().hasUnsavedChanges).toBe(false);
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true }));
+        });
+        expect(requestAnalysis).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          if (scenario === "guest offline") {
+            vi.mocked(requestHealth).mockRejectedValueOnce(new Error("Offline"));
+            await project().loadBackendHealth();
+          } else if (scenario === "writer replaced") {
+            project().updateApiTokenDraft("replacement");
+            await project().saveRuntimeApiToken();
+          } else {
+            if (scenario === "writer unconfirmed") vi.mocked(requestDiagnostics).mockRejectedValueOnce(new Error("Unavailable"));
+            if (scenario === "writer downgraded") vi.mocked(requestDiagnostics).mockResolvedValueOnce(buildReadonlyDiagnostics());
+            await project().loadBackendDiagnostics();
+          }
+        });
+        const historyReads = vi.mocked(loadProjectHistoryRequest).mock.calls.length;
+        await act(async () => { release(analysis); });
+        await flushEffects();
+        const recorded = scenario === "writer rechecked";
+        expect(recordProjectAnalysisRequest).toHaveBeenCalledTimes(recorded ? 1 : 0);
+        expect(loadProjectHistoryRequest).toHaveBeenCalledTimes(historyReads + (recorded ? 1 : 0));
+        expect(saveProjectRequest).not.toHaveBeenCalled();
+        expect(useDraftStore.getState().draft).toBe(draft);
+        expect(useAnalysisStore.getState().analysisResult).toBe(analysis);
+        expect(useAnalysisStore.getState().resultsProjectId).toBe(recorded ? saved.id : null);
+        expect(useAnalysisStore.getState().resultsAnalysisRunId).toBe(recorded ? "run-1" : null);
+        expect(view.container.textContent).toContain("Deterministic summary");
+        expect(project().projectError).toBe("");
+      } finally {
+        release(analysis);
+        await view.unmount();
+      }
+    }
+  );
+
   it("records an analysis snapshot for a saved project that is in sync", async () => {
     vi.mocked(listProjectsRequest).mockResolvedValueOnce([
       {
@@ -2591,6 +3959,67 @@ describe("App UI flow", () => {
     }
   });
 
+  it.each(["analysis", "snapshot"])("keeps the newly opened project when the previous %s request finishes", async (stage) => {
+    const records = ["First checkout", "Second checkout"].map((name, index) => {
+      const payload = buildLoadedPayload();
+      payload.project.project_name = name;
+      return {
+        id: `p-${index + 1}`,
+        project_name: name,
+        payload_schema_version: 1,
+        created_at: "2026-03-07T10:00:00Z",
+        updated_at: "2026-03-07T10:00:00Z",
+        payload: buildApiPayload(payload)
+      };
+    });
+    const [firstProject, secondProject] = records;
+    const analysis = buildAnalysisResult();
+    const snapshot = { ...firstProject, last_analysis_run_id: "run-1", has_analysis_snapshot: true };
+    let finishAnalysis!: (result: AnalysisResponse) => void;
+    let finishSnapshot!: (result: typeof snapshot) => void;
+    vi.mocked(listProjectsRequest).mockResolvedValueOnce(records);
+    vi.mocked(loadProjectRequest).mockResolvedValueOnce(firstProject).mockResolvedValueOnce(secondProject);
+    if (stage === "analysis") {
+      vi.mocked(requestAnalysis).mockReturnValueOnce(new Promise((resolve) => { finishAnalysis = resolve; }));
+    } else {
+      vi.mocked(requestAnalysis).mockResolvedValueOnce(analysis);
+      vi.mocked(recordProjectAnalysisRequest).mockReturnValueOnce(new Promise((resolve) => { finishSnapshot = resolve; }));
+    }
+
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await click(findButton(view.container, "First checkout"));
+      for (let stepIndex = 0; stepIndex < 5; stepIndex += 1) {
+        await click(findButton(view.container, "Next"));
+      }
+      await click(findButton(view.container, "Run analysis"));
+      await flushEffects();
+      expect(requestAnalysis).toHaveBeenCalledTimes(1);
+      const snapshotCount = stage === "snapshot" ? 1 : 0;
+      expect(recordProjectAnalysisRequest).toHaveBeenCalledTimes(snapshotCount);
+
+      await click(findButton(view.container, "Second checkout"));
+      await flushEffects();
+      await act(async () => {
+        if (stage === "analysis") {
+          finishAnalysis(analysis);
+        } else {
+          finishSnapshot(snapshot);
+        }
+      });
+
+      expect(recordProjectAnalysisRequest).toHaveBeenCalledTimes(snapshotCount);
+      expect(view.container.textContent).toContain("Project id: p-2");
+      expect(view.container.querySelector<HTMLInputElement>("#project-project_name")?.value).toBe("Second checkout");
+      expect(view.container.textContent).not.toContain("Deterministic summary");
+      expect(useAnalysisStore.getState().statusMessage).toBe("Loaded project Second checkout into the wizard.");
+      expect(useAnalysisStore.getState().resultsProjectId).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it("records analysis history after saving a draft that was analyzed before persistence", async () => {
     vi.mocked(requestAnalysis).mockResolvedValueOnce(buildAnalysisResult());
     vi.mocked(saveProjectRequest).mockResolvedValueOnce({
@@ -2635,8 +4064,67 @@ describe("App UI flow", () => {
 
       expect(saveProjectRequest).toHaveBeenCalledTimes(1);
       expect(recordProjectAnalysisRequest).toHaveBeenCalledWith("p-new", expect.any(Object));
+      expect(useAnalysisStore.getState().resultsAnalysisRunId).toBe("run-1");
       expect(view.container.textContent).toContain("Latest analysis snapshot was recorded for this saved project.");
       expect(view.container.textContent).toContain("Project id: p-new");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["editing the draft", "rerunning analysis"])("preserves the current analysis association after %s during a save", async (change) => {
+    const originalAnalysis = buildAnalysisResult();
+    const nextAnalysis = buildAnalysisResult();
+    nextAnalysis.report.executive_summary = "Second analysis summary";
+    vi.mocked(requestAnalysis).mockResolvedValueOnce(originalAnalysis).mockResolvedValueOnce(nextAnalysis);
+
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await loadExample(view);
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true }));
+      });
+      expect(useAnalysisStore.getState().analysisResult).toBe(originalAnalysis);
+
+      const { draft } = useDraftStore.getState();
+      const projectRecord = {
+        id: "p-new",
+        project_name: draft.project.project_name,
+        payload_schema_version: 1,
+        created_at: "2026-03-07T12:00:00Z",
+        updated_at: "2026-03-07T12:00:00Z",
+        payload: buildApiPayload(draft)
+      };
+      const originalSnapshot = { ...projectRecord, last_analysis_run_id: "run-1", has_analysis_snapshot: true };
+      let finishSaveSnapshot!: (result: typeof originalSnapshot) => void;
+      vi.mocked(saveProjectRequest).mockResolvedValueOnce(projectRecord);
+      vi.mocked(recordProjectAnalysisRequest)
+        .mockReturnValueOnce(new Promise((resolve) => { finishSaveSnapshot = resolve; }))
+        .mockResolvedValueOnce({ ...originalSnapshot, last_analysis_run_id: "run-2" });
+
+      await click(findButton(view.container, "Save project"));
+      await flushEffects();
+      expect(recordProjectAnalysisRequest).toHaveBeenCalledTimes(1);
+
+      const rerunsAnalysis = change === "rerunning analysis";
+      if (rerunsAnalysis) {
+        await click(findButton(view.container, "Run analysis"));
+        await flushEffects();
+        expect(view.container.textContent).toContain("Second analysis summary");
+        expect(useAnalysisStore.getState().resultsAnalysisRunId).toBe("run-2");
+      } else {
+        await click(findButton(view.container, "1. Project"));
+        const projectName = view.container.querySelector<HTMLInputElement>("#project-project_name");
+        if (!projectName) throw new Error("Project name input was not rendered");
+        await changeValue(projectName, "Edited during save");
+        expect(useAnalysisStore.getState().analysisResult).toBeNull();
+      }
+
+      await act(async () => finishSaveSnapshot(originalSnapshot));
+
+      expect(useAnalysisStore.getState().resultsAnalysisRunId).toBe(rerunsAnalysis ? "run-2" : null);
+      expect(useAnalysisStore.getState().analysisResult).toBe(rerunsAnalysis ? nextAnalysis : null);
     } finally {
       await view.unmount();
     }
@@ -2819,7 +4307,7 @@ describe("App UI flow", () => {
       await click(findButton(view.container, "Export PDF"));
       await flushEffects();
 
-      expect(downloadProjectReportPdfRequest).toHaveBeenCalledWith("p-1");
+      expect(downloadProjectReportPdfRequest).toHaveBeenCalledWith("p-1", "run-1");
       expect(recordProjectExportRequest).toHaveBeenCalledWith("p-1", "pdf", "run-1");
       expect(view.container.textContent).toContain("Exported report as PDF and updated project export metadata.");
     } finally {
@@ -2911,8 +4399,8 @@ describe("App UI flow", () => {
       await click(findButton(view.container, "Excel Workbook"));
       await flushEffects();
 
-      expect(downloadProjectReportDataRequest).toHaveBeenNthCalledWith(1, "p-1", "csv");
-      expect(downloadProjectReportDataRequest).toHaveBeenNthCalledWith(2, "p-1", "xlsx");
+      expect(downloadProjectReportDataRequest).toHaveBeenNthCalledWith(1, "p-1", "csv", "run-1");
+      expect(downloadProjectReportDataRequest).toHaveBeenNthCalledWith(2, "p-1", "xlsx", "run-1");
     } finally {
       await view.unmount();
     }
@@ -3161,6 +4649,14 @@ describe("App UI flow", () => {
       });
       expect(document.body.textContent).toContain("Keyboard shortcuts");
       expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+
+      const dialogControl = document.activeElement!;
+      await act(async () => {
+        dialogControl.dispatchEvent(new KeyboardEvent("keydown", { key: "/", bubbles: true }));
+        dialogControl.dispatchEvent(new KeyboardEvent("keydown", { key: "D", ctrlKey: true, shiftKey: true, bubbles: true }));
+      });
+      expect(document.activeElement).toBe(dialogControl);
+      expect(document.documentElement.getAttribute("data-theme")).toBe(initialTheme);
 
       await act(async () => {
         window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));

@@ -36,12 +36,12 @@ holds pure functions; assembling the response shape lives in the service layer.
 
 from bisect import bisect_right
 from math import ceil, exp, isfinite, lgamma, log, sqrt
-from statistics import NormalDist
 from typing import Any
 
-from app.backend.app.constants import MAX_SUPPORTED_VARIANTS
-
-_STANDARD_NORMAL = NormalDist()
+from app.backend.app.stats.binary import (
+    binary_planning_rates,
+    calculate_binary_sample_size,
+)
 
 # Sum-of-small-probabilities relative tolerance, matching scipy's two-sided convention: a table whose
 # probability is within this factor of the observed one is counted as "at least as extreme".
@@ -302,20 +302,6 @@ def fisher_exact_power(
     return min(1.0, max(0.0, power))
 
 
-def _binary_z_sample_size(baseline_rate: float, variant_rate: float, alpha: float, power: float) -> int:
-    """Normal-approximation two-proportion n (the project's binary z formula, unadjusted alpha in)."""
-    z_alpha = _STANDARD_NORMAL.inv_cdf(1 - alpha / 2)
-    z_power = _STANDARD_NORMAL.inv_cdf(power)
-    pooled_rate = (baseline_rate + variant_rate) / 2
-    numerator = (
-        z_alpha * sqrt(2 * pooled_rate * (1 - pooled_rate))
-        + z_power * sqrt(
-            baseline_rate * (1 - baseline_rate) + variant_rate * (1 - variant_rate)
-        )
-    ) ** 2
-    return ceil(numerator / ((variant_rate - baseline_rate) ** 2))
-
-
 def calculate_fisher_exact_sample_size(
     baseline_rate: float,
     mde_pct: float,
@@ -337,31 +323,19 @@ def calculate_fisher_exact_sample_size(
     continuity-corrected formula ``n' = n_z/4 * (1 + sqrt(1 + 4/(n_z*|delta|)))^2`` is used instead,
     with an explicit assumption line saying so.
     """
-    if not 0 < baseline_rate < 1:
-        raise ValueError("baseline_rate must be between 0 and 1 for binary metrics")
-    if mde_pct <= 0:
-        raise ValueError("mde_pct must be positive")
-    if not 0 < alpha < 1:
-        raise ValueError("alpha must be between 0 and 1")
-    if not 0 < power < 1:
-        raise ValueError("power must be between 0 and 1")
-    if not 2 <= variants_count <= MAX_SUPPORTED_VARIANTS:
-        raise ValueError(f"variants_count must be between 2 and {MAX_SUPPORTED_VARIANTS}")
-
-    mde_absolute = baseline_rate * (mde_pct / 100)
-    variant_rate = baseline_rate + mde_absolute
-    if variant_rate >= 1:
-        raise ValueError("baseline_rate and mde_pct imply an invalid variant rate")
-
-    comparison_count = max(1, variants_count - 1)
-    adjusted_alpha = alpha / comparison_count
-    z_seed = _binary_z_sample_size(baseline_rate, variant_rate, adjusted_alpha, power)
+    # The equal-arm z plan retains the entered effect even when subtracting
+    # two rounded conversion rates would give zero.
+    z_plan = calculate_binary_sample_size(baseline_rate, mde_pct, alpha, power, variants_count)
+    mde_absolute = z_plan["mde_absolute"]
+    adjusted_alpha = z_plan["adjusted_alpha"]
+    z_seed = z_plan["sample_size_per_variant"]
 
     if z_seed <= MAX_FISHER_EXACT_SIZING_PER_ARM:
+        control_rate, variant_rate = binary_planning_rates(baseline_rate, mde_absolute)
         sample_size_per_variant = max(2, z_seed)
         # Exact power grows to 1 with n, so the scan terminates; the bound is a defensive backstop.
         while (
-            fisher_exact_power(baseline_rate, variant_rate, sample_size_per_variant, adjusted_alpha)
+            fisher_exact_power(control_rate, variant_rate, sample_size_per_variant, adjusted_alpha)
             < power
         ):
             sample_size_per_variant += 1
@@ -385,23 +359,8 @@ def calculate_fisher_exact_sample_size(
         )
 
     return {
-        "metric_type": "binary",
-        "baseline_value": baseline_rate,
-        "mde_pct": mde_pct,
-        "mde_absolute": mde_absolute,
-        "alpha": alpha,
-        "adjusted_alpha": adjusted_alpha,
-        "power": power,
+        **z_plan,
         "sample_size_per_variant": sample_size_per_variant,
         "total_sample_size": sample_size_per_variant * variants_count,
-        "assumptions": [
-            method_assumption,
-            "MDE is interpreted as a relative uplift over the baseline rate.",
-            (
-                f"Bonferroni-adjusted alpha is {adjusted_alpha:.6g} across {comparison_count} "
-                "treatment-vs-control comparisons. This is conservative for multi-variant designs."
-                if variants_count > 2
-                else "Nominal alpha is used for a single treatment-vs-control comparison."
-            ),
-        ],
+        "assumptions": [method_assumption, *z_plan["assumptions"][1:]],
     }

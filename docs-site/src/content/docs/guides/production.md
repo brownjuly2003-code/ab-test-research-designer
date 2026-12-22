@@ -151,25 +151,28 @@ PostgreSQL checks pass. It compares the schema version recorded in the database 
 this build requires (`503` while a migration is pending) and performs a real (rolled-back) write, so
 it catches a database that is unreachable, read-only, or behind the code.
 
-`/readyz` also reports `auth_mode`, because "ready" and "safe to send traffic to" are different
-questions and a deployment can answer yes to the first while every mutating endpoint accepts
-anonymous callers. The values are `token`, `readonly`, `dual_token`, `api_keys`, `hybrid`,
-`admin_only`, `public_demo`, `open` and `closed`; only `open` means nothing gates a mutation.
-Production cannot report `open`: configuration refuses to boot without auth material, and
-`auth_enabled()` stays true there whatever the key table holds, unless
-`AB_ALLOW_INSECURE_PRODUCTION=true` opts out. So `open` on a staging or shared development
-instance means that instance lost its token — the same condition logs a `event=auth_open` warning
-once at startup. A production deployment with no usable credential left (for example a keys-only
-deployment whose every key row was deleted outside the API) reports `closed`: authentication is
-still enforced, so mutations and `/readyz` itself answer `401`, but no credential can get in.
-Revoking a key does not cause this, and the API's hard delete requires `AB_ADMIN_TOKEN`, which
-keeps auth enabled on its own (I-02, `docs/specs/production-auth.md`).
+`/readyz` also reports `auth_mode`. The `startup` and `http_request_auth` log events use the
+same modes. Check the logs if your credentials cannot access the probe.
 
-Note that `auth_mode` here is stricter than the field of the same name in
-`GET /api/v1/diagnostics`: the diagnostics value answers which of the two shared tokens and the API
-keys are in play, so it says `open` for an admin-token-only or public-demo deployment even though
-both already reject anonymous mutations. On a readiness probe that would be a lie in the dangerous
-direction, so those two cases have their own names.
+- `token`, `readonly`, `dual_token`, `api_keys` and `hybrid` describe the configured shared
+  tokens and database keys.
+- With only `AB_ADMIN_TOKEN` configured, `admin_only` blocks anonymous project writes with
+  `401`. The admin token alone cannot read `/readyz`.
+- With only `AB_PUBLIC_DEMO=true` configured, `public_demo` grants anonymous read access and
+  blocks project writes with `403`. When both settings are present the reported mode is
+  `admin_only` and anonymous visitors still have read access.
+- `open` allows anonymous project writes. The server logs an `auth_open` warning once at
+  startup. Check for missing credentials on shared instances. Production requires
+  `AB_ALLOW_INSECURE_PRODUCTION=true` to start in this mode.
+- `closed` means production still enforces authentication after losing its last credential.
+  For example, if someone deletes all key rows outside the API on a keys-only deployment,
+  project writes and `/readyz` return `401`. Revocation leaves the key rows in place. Deleting
+  keys through the API requires `AB_ADMIN_TOKEN`, which keeps authentication enabled.
+  See I-02 in `docs/specs/production-auth.md`.
+
+The `auth.mode` field in `GET /api/v1/diagnostics` counts only shared read/write tokens and
+database keys. It can show `open` in an admin-only or public-demo deployment. Use the readiness
+probe or the server logs to check whether anonymous project writes are allowed.
 
 ## Ingestion: batch semantics, idempotency, limits
 
@@ -237,6 +240,11 @@ Diagnostics declare this explicitly:
 ## Retention and backup
 
 - **Workspace JSON** restores saved projects, analysis runs, export history and project revisions. To recover a running experiment with its original ID, exposures, conversions and stored monitoring plan, take a database backup.
+
+  Upload the downloaded JSON file directly to preserve numeric precision. The server verifies the SHA-256 checksum in v2 and v3 archives. To restore a signed archive, configure the destination with the same `AB_WORKSPACE_SIGNING_KEY` used to sign it.
+
+  In v1 and v2 archives, the legacy guardrail `payment_error_rate` restores as a binary metric with a 2.4% baseline. For other guardrails stored as names alone, validation returns HTTP 422 before import writes any projects because their metric type and baseline are unknown.
+
 - **Local SQLite** supports a consistent snapshot while the application is running, including committed writes in the WAL. Set `AB_DB_PATH` to the active SQLite file and choose a fresh destination filename. Run this example with Python.
 
   ```python

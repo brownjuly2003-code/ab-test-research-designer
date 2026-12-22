@@ -17,6 +17,8 @@ AB_SLACK_SIGNING_SECRET=...
 4. Restart the backend and open `/slack/install`, or use the Slack App tile in the sidebar.
 5. In Slack, run `/ab-test projects` to verify slash-command delivery.
 
+Use `/ab-test status <project_id>` to see a summary of the saved analysis. `/ab-test run <project_id>` directs you to **Review → Run analysis** in the web app.
+
 `AB_SLACK_WEBHOOK_URL` can still be used for the older one-way webhook flow; the Slack App flow stores OAuth bot tokens in `slack_installations`.
 
 ## Validate

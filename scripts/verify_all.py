@@ -15,7 +15,7 @@ NPM_EXECUTABLE = "npm.cmd" if os.name == "nt" else "npm"
 # (workspace backup paths, subprocess/signing): ubuntu CI ~91%, Windows ~89%.
 # The gate runs in the ubuntu verify leg (the one passing --with-coverage); the
 # floor is set below BOTH so it never flaps yet still fails a real regression
-# (>3% drop). Mirrored in verify_all.cmd.
+# (>3% drop).
 COVERAGE_FAIL_UNDER = 88
 
 
@@ -34,7 +34,7 @@ def run_step(
     env: dict[str, str] | None = None,
 ) -> None:
     printable = format_command(command)
-    print(f"[verify] {label}: {printable}")
+    print(f"[verify] {label}: {printable}", flush=True)
     completed = subprocess.run(
         printable if shell else command,
         cwd=cwd,
@@ -79,27 +79,6 @@ def main() -> int:
         if not artifacts_dir.is_absolute():
             artifacts_dir = ROOT_DIR / artifacts_dir
         artifacts_dir.mkdir(parents=True, exist_ok=True)
-
-    if os.name == "nt":
-        delegated_command = ["cmd.exe", "/d", "/c", "scripts\\verify_all.cmd"]
-        if args.skip_smoke:
-            delegated_command.append("--skip-smoke")
-        if args.skip_build:
-            delegated_command.append("--skip-build")
-        if args.with_e2e:
-            delegated_command.append("--with-e2e")
-        if args.with_coverage:
-            delegated_command.append("--with-coverage")
-        if artifacts_dir is not None:
-            delegated_command.extend(["--artifacts-dir", str(artifacts_dir)])
-        if args.with_lighthouse:
-            delegated_command.append("--with-lighthouse")
-        if args.with_docker:
-            delegated_command.append("--with-docker")
-        if args.with_docker_preserve:
-            delegated_command.append("--with-docker-preserve")
-        run_step("windows verify delegation", delegated_command, ROOT_DIR)
-        return 0
 
     run_step(
         "generated api contracts",
@@ -158,6 +137,11 @@ def main() -> int:
         ROOT_DIR,
     )
     backend_tests_command = [sys.executable, "-m", "pytest", "app/backend/tests", "-q"]
+    pytest_env = None
+    if os.name == "nt":
+        pytest_env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+        if args.with_coverage:
+            backend_tests_command.extend(["-p", "pytest_cov"])
     if artifacts_dir is not None:
         backend_tests_command.extend(["--junitxml", str(artifacts_dir / "backend-junit.xml")])
     if args.with_coverage:
@@ -172,7 +156,7 @@ def main() -> int:
                 f"--cov-fail-under={COVERAGE_FAIL_UNDER}",
             ]
         )
-    run_step("backend tests", backend_tests_command, ROOT_DIR)
+    run_step("backend tests", backend_tests_command, ROOT_DIR, env=pytest_env)
     run_step(
         "backend benchmark",
         [sys.executable, "scripts/benchmark_backend.py", "--payload", "binary", "--assert-ms", "100"],
@@ -219,10 +203,11 @@ def main() -> int:
         run_step("lighthouse ci", [sys.executable, "scripts/run_lighthouse_ci.py"], ROOT_DIR)
 
     if not args.skip_smoke:
-        smoke_command = [sys.executable, "scripts/run_local_smoke.py"]
-        if args.skip_build:
-            smoke_command.append("--skip-build")
-        run_step("local smoke", smoke_command, ROOT_DIR)
+        run_step(
+            "local smoke",
+            [sys.executable, "scripts/run_local_smoke.py", "--skip-build", "--archive-only"],
+            ROOT_DIR,
+        )
 
     if args.with_docker:
         run_step(

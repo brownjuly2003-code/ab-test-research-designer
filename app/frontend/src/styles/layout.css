@@ -1,5 +1,7 @@
 html {
   font-size: 14px;
+  scroll-padding-block-start: var(--topbar-height, 0px);
+  scroll-padding-block-end: calc(var(--toast-height) + var(--space-5));
 }
 
 body {
@@ -47,8 +49,8 @@ body {
   min-height: 60px;
   padding: 10px var(--space-5);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: var(--space-4);
 }
 
@@ -62,6 +64,7 @@ body {
 
 .brand-mark {
   display: inline-flex;
+  direction: ltr;
   align-items: center;
   justify-content: center;
   width: 32px;
@@ -96,7 +99,10 @@ body {
 
 .topbar-controls {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
+  margin-inline-start: auto;
   gap: 10px;
 }
 
@@ -224,13 +230,21 @@ body {
 
   .topbar-inner {
     padding-inline: var(--space-4);
-    flex-wrap: wrap;
   }
 
   .topbar-controls {
     flex: 1 1 100%;
-    flex-wrap: wrap;
-    justify-content: flex-end;
+  }
+}
+
+/* Leave room for the chart and its readout on a short phone screen. */
+@media (max-width: 520px) and (max-height: 760px) {
+  html:has(#stage-planning) {
+    scroll-padding-block-start: 0;
+  }
+
+  html:has(#stage-planning) .topbar {
+    position: relative;
   }
 }
 

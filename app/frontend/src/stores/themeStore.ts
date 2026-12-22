@@ -16,18 +16,23 @@ function isTheme(value: string | null): value is Theme {
   return value === "light" || value === "dark" || value === "system";
 }
 
-function readStoredTheme(): Theme {
+function readStoredTheme(fallback: Theme = "light"): Theme {
   if (typeof window === "undefined") {
     return "light";
   }
 
-  const storedTheme = window.localStorage.getItem(themeStorageKey);
-  if (isTheme(storedTheme)) {
-    return storedTheme;
-  }
+  try {
+    const storage = window.localStorage;
+    const storedTheme = storage.getItem(themeStorageKey);
+    if (isTheme(storedTheme)) {
+      return storedTheme;
+    }
 
-  const legacyTheme = window.localStorage.getItem(legacyThemeStorageKey);
-  return isTheme(legacyTheme) ? legacyTheme : "light";
+    const legacyTheme = storage.getItem(legacyThemeStorageKey);
+    return isTheme(legacyTheme) ? legacyTheme : "light";
+  } catch {
+    return fallback;
+  }
 }
 
 function persistTheme(theme: Theme) {
@@ -73,7 +78,7 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
     set({ theme: nextTheme });
   },
   hydrateTheme: () => {
-    const theme = readStoredTheme();
+    const theme = readStoredTheme(get().theme);
     applyTheme(theme);
     set({ theme });
   }

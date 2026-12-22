@@ -1,4 +1,5 @@
-import type { MetricType, SavedProject } from "../../lib/experiment";
+import { t } from "../../i18n";
+import type { HydratableExperimentInput, MetricType, SavedProject } from "../../lib/experiment";
 import type { ProjectStoreValues } from "./types";
 
 export function toSavedProject(project: {
@@ -7,6 +8,7 @@ export function toSavedProject(project: {
   hypothesis?: string | null;
   metric_type?: MetricType | null;
   duration_days?: number | null;
+  payload?: HydratableExperimentInput;
   created_at?: string;
   updated_at?: string;
   payload_schema_version?: number;
@@ -31,8 +33,8 @@ export function toSavedProject(project: {
   return {
     id: project.id,
     project_name: project.project_name,
-    hypothesis: project.hypothesis ?? null,
-    metric_type: project.metric_type ?? null,
+    hypothesis: project.hypothesis ?? project.payload?.hypothesis?.hypothesis_statement ?? null,
+    metric_type: project.metric_type ?? project.payload?.metrics?.metric_type ?? null,
     duration_days: project.duration_days ?? null,
     created_at: project.created_at,
     updated_at: project.updated_at,
@@ -63,10 +65,26 @@ export function downloadFile(content: BlobPart, filename: string, type: string) 
 }
 
 export function upsertSavedProject(projects: SavedProject[], project: SavedProject): SavedProject[] {
-  return [project, ...projects.filter((candidate) => candidate.id !== project.id)].sort((left, right) =>
+  // Imported history can have a duration before the first new save assigns a run ID.
+  const previous = projects.find((candidate) => candidate.id === project.id);
+  const sameSnapshot = previous && previous.last_analysis_run_id === project.last_analysis_run_id && (
+    project.last_analysis_run_id != null ||
+    (project.has_analysis_snapshot && previous.has_analysis_snapshot && previous.last_analysis_at === project.last_analysis_at)
+  );
+  const duration = sameSnapshot ? previous.duration_days : null;
+  const updated = { ...project, duration_days: project.duration_days ?? duration ?? null };
+  return [updated, ...projects.filter((candidate) => candidate.id !== project.id)].sort((left, right) =>
     right.updated_at.localeCompare(left.updated_at)
   );
 }
+
+// Keep the reason for the blocked action stable while the display language changes.
+const accessMessages = {
+  checking: () => t("backendAccess.checking"),
+  unavailable: () => t("backendAccess.unavailable"),
+  unconfirmed: () => t("backendAccess.unconfirmed"),
+  readOnly: () => t("backendAccess.readOnly")
+};
 
 export function deriveProjectState(
   state: Pick<
@@ -74,10 +92,11 @@ export function deriveProjectState(
     | "savedProjects"
     | "activeProjectId"
     | "dirtyState"
-    | "projectHistory"
-    | "selectedHistoryRunId"
+    | "selectedHistoryRun"
     | "backendHealth"
     | "backendDiagnostics"
+    | "loadingDiagnostics"
+    | "workspaceRetry"
   >
 ): Pick<
   ProjectStoreValues,
@@ -85,11 +104,12 @@ export function deriveProjectState(
   | "activeSavedProjects"
   | "archivedProjects"
   | "hasUnsavedChanges"
-  | "selectedHistoryRun"
+  | "selectedHistoryRunId"
   | "canMutateBackend"
   | "isReadOnlySession"
   | "canUseCompute"
   | "backendMutationMessage"
+  | "workspaceRetry"
 > {
   const activeProject =
     state.activeProjectId !== null
@@ -101,37 +121,28 @@ export function deriveProjectState(
     state.activeProjectId !== null &&
     state.dirtyState.savedSerializedForm !== null &&
     state.dirtyState.currentSerializedForm !== state.dirtyState.savedSerializedForm;
-  const selectedHistoryRun =
-    state.selectedHistoryRunId && state.projectHistory
-      ? state.projectHistory.analysis_runs.find((run) => run.id === state.selectedHistoryRunId) ?? null
-      : null;
   const backendAuth = state.backendDiagnostics?.auth ?? null;
-  const diagnosticsKnown = backendAuth !== null;
-  const canMutateBackend: boolean = Boolean(
-    diagnosticsKnown && (!backendAuth.enabled || backendAuth.session_can_write)
-  );
-  const isReadOnlySession: boolean = Boolean(
-    state.backendHealth && diagnosticsKnown && backendAuth.enabled && !backendAuth.session_can_write
-  );
-  const canUseCompute: boolean = Boolean(state.backendHealth && diagnosticsKnown) &&
-    (canMutateBackend || isReadOnlySession);
+  const canWrite = Boolean(backendAuth && (!backendAuth.enabled || backendAuth.session_can_write));
+  const canUseCompute = Boolean(state.backendHealth && backendAuth);
   const backendMutationMessage =
     !state.backendHealth
-      ? "Backend is unavailable. Mutating actions stay disabled until health and diagnostics recover."
-      : !diagnosticsKnown
-        ? "Backend auth state is not confirmed yet. Refresh diagnostics or provide a browser-session API token."
-        : backendAuth.enabled && !canMutateBackend
-          ? "Backend is running in read-only mode for this session. Calculators, analysis, and report exports stay available; saving, workspace import, and project changes need a write-capable token."
-          : "";
+      ? accessMessages.unavailable
+      : !backendAuth
+        ? accessMessages.unconfirmed
+        : !canWrite
+          ? accessMessages.readOnly
+          : state.loadingDiagnostics ? accessMessages.checking : "";
 
   return {
     activeProject,
     activeSavedProjects,
     archivedProjects,
     hasUnsavedChanges,
-    selectedHistoryRun,
-    canMutateBackend,
-    isReadOnlySession,
+    selectedHistoryRunId: state.selectedHistoryRun?.id ?? null,
+    // Rechecking a writer pauses new writes without losing a file held after a 429.
+    canMutateBackend: canWrite && !state.loadingDiagnostics,
+    workspaceRetry: canWrite ? state.workspaceRetry : null,
+    isReadOnlySession: canUseCompute && !canWrite,
     canUseCompute,
     backendMutationMessage
   };

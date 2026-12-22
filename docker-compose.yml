@@ -6,10 +6,10 @@ services:
       args:
         GIT_SHA: ${GIT_SHA:?GIT_SHA must be the exact source commit}
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
-    image: ab-test-research-designer:local
+    image: ${AB_COMPOSE_IMAGE:-ab-test-research-designer:local}
     restart: unless-stopped
     ports:
-      - "8008:8008"
+      - "${AB_COMPOSE_PORT:-8008:8008}"
     environment:
       AB_ENV: ${AB_ENV:-docker}
       AB_CORS_ORIGINS: ${AB_CORS_ORIGINS:-http://127.0.0.1:8008,http://localhost:8008}

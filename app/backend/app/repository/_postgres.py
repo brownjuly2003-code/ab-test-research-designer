@@ -113,6 +113,8 @@ class _PooledPostgresConnection:
 
 class PostgresBackend(SQLiteBackend):
     backend_name = "postgres"
+    # Psycopg starts a transaction implicitly. Pin the snapshot across all backup reads.
+    _workspace_snapshot_sql = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
     # What this code REQUIRES the database to be. The version the database actually is gets read
     # back out of `schema_migrations`; readiness compares the two (see routes/system.readyz).
     schema_version = EXPECTED_POSTGRES_SCHEMA_VERSION
@@ -584,12 +586,6 @@ class PostgresBackend(SQLiteBackend):
         archived_filter = "" if include_archived else "WHERE projects.archived_at IS NULL"
         hypothesis_expr = self._json_extract_expression("projects.payload_json", "hypothesis", "hypothesis_statement")
         metric_expr = self._json_extract_expression("projects.payload_json", "metrics", "metric_type")
-        duration_expr = self._json_extract_expression(
-            "analysis_json",
-            "report",
-            "calculations",
-            "estimated_duration_days",
-        )
         with self._transaction() as connection:
             rows = connection.execute(
                 f"""
@@ -598,13 +594,7 @@ class PostgresBackend(SQLiteBackend):
                     projects.project_name,
                     {hypothesis_expr} AS hypothesis,
                     {metric_expr} AS metric_type,
-                    (
-                        SELECT ({duration_expr})::INTEGER
-                        FROM analysis_runs
-                        WHERE analysis_runs.project_id = projects.id
-                        ORDER BY created_at DESC, id DESC
-                        LIMIT 1
-                    ) AS duration_days,
+                    {self._listed_duration_expression()} AS duration_days,
                     projects.payload_schema_version,
                     projects.archived_at,
                     (
@@ -620,13 +610,14 @@ class PostgresBackend(SQLiteBackend):
                     projects.last_analysis_at,
                     projects.last_analysis_run_id,
                     projects.last_exported_at,
-                    CASE WHEN projects.last_analysis_run_id IS NOT NULL THEN 1 ELSE 0 END AS has_analysis_snapshot,
+                    listed_run.id IS NOT NULL AS has_analysis_snapshot,
                     CASE WHEN projects.archived_at IS NOT NULL THEN 1 ELSE 0 END AS is_archived,
                     projects.created_at,
                     projects.updated_at
                 FROM projects
+                {self._listed_analysis_join}
                 {archived_filter}
-                ORDER BY projects.updated_at DESC
+                ORDER BY projects.updated_at DESC, projects.id DESC
                 """
             ).fetchall()
         return [project_list_row_to_record(row) for row in rows]
@@ -647,17 +638,9 @@ class PostgresBackend(SQLiteBackend):
         normalized_query = q.strip().lower() if isinstance(q, str) else ""
         normalized_status = status if status in {"active", "archived", "all"} else "active"
         normalized_metric_type = metric_type if metric_type in METRIC_TYPE_FILTERS else "all"
-        normalized_sort_by = sort_by if sort_by in {"created_at", "updated_at", "name", "duration_days"} else "updated_at"
-        normalized_sort_dir = "ASC" if str(sort_dir).lower() == "asc" else "DESC"
         metric_expr = self._json_extract_expression("projects.payload_json", "metrics", "metric_type")
         hypothesis_expr = self._json_extract_expression("projects.payload_json", "hypothesis", "hypothesis_statement")
         change_expr = self._json_extract_expression("projects.payload_json", "hypothesis", "change_description")
-        duration_expr = self._json_extract_expression(
-            "analysis_json",
-            "report",
-            "calculations",
-            "estimated_duration_days",
-        )
         where_clauses: list[str] = []
         params: list[object] = []
 
@@ -684,13 +667,6 @@ class PostgresBackend(SQLiteBackend):
             params.extend([like_pattern, like_pattern, like_pattern])
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-        if normalized_sort_by == "name":
-            order_sql = f"ORDER BY lower(projects.project_name) {normalized_sort_dir}, projects.updated_at DESC"
-        elif normalized_sort_by == "duration_days":
-            order_sql = f"ORDER BY duration_days IS NULL, duration_days {normalized_sort_dir}, projects.updated_at DESC"
-        else:
-            order_column = "projects.created_at" if normalized_sort_by == "created_at" else "projects.updated_at"
-            order_sql = f"ORDER BY {order_column} {normalized_sort_dir}, projects.id DESC"
 
         with self._transaction() as connection:
             total = connection.execute(
@@ -708,13 +684,7 @@ class PostgresBackend(SQLiteBackend):
                     projects.project_name,
                     {hypothesis_expr} AS hypothesis,
                     {metric_expr} AS metric_type,
-                    (
-                        SELECT ({duration_expr})::INTEGER
-                        FROM analysis_runs
-                        WHERE analysis_runs.project_id = projects.id
-                        ORDER BY created_at DESC, id DESC
-                        LIMIT 1
-                    ) AS duration_days,
+                    {self._listed_duration_expression()} AS duration_days,
                     projects.payload_schema_version,
                     projects.archived_at,
                     (
@@ -730,13 +700,14 @@ class PostgresBackend(SQLiteBackend):
                     projects.last_analysis_at,
                     projects.last_analysis_run_id,
                     projects.last_exported_at,
-                    CASE WHEN projects.last_analysis_run_id IS NOT NULL THEN 1 ELSE 0 END AS has_analysis_snapshot,
+                    listed_run.id IS NOT NULL AS has_analysis_snapshot,
                     CASE WHEN projects.archived_at IS NOT NULL THEN 1 ELSE 0 END AS is_archived,
                     projects.created_at,
                     projects.updated_at
                 FROM projects
+                {self._listed_analysis_join}
                 {where_sql}
-                {order_sql}
+                {self._project_list_order(sort_by, sort_dir)}
                 LIMIT ?
                 OFFSET ?
                 """,

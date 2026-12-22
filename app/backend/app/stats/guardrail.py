@@ -37,11 +37,11 @@ adds the directed, margined one-sided decision. It is stdlib-only and holds pure
 assembling the per-arm sufficient statistics and the response shape lives in the service layer.
 """
 
-from math import sqrt
+from math import fma, inf, nextafter, sqrt, ulp
 from statistics import NormalDist
 from typing import Any
 
-from app.backend.app.stats.binary import standard_normal_sf
+from app.backend.app.stats.binary import normal_ppf, standard_normal_sf
 
 _STANDARD_NORMAL = NormalDist()
 
@@ -59,6 +59,25 @@ _STATUS_SEVERITY = {STATUS_OK: 0, STATUS_WARNING: 1, STATUS_BREACHED: 2}
 
 def _bounded_probability(value: float) -> float:
     return min(1.0, max(0.0, value))
+
+
+def _harm_lower_bound(
+    harm: float, se: float, margin: float, z: float, p: float, alpha: float,
+) -> float:
+    if p == alpha:
+        return margin
+    if abs(alpha - p) <= sqrt(ulp(1.0)) * min(alpha, 1.0 - alpha):
+        # Invert the local one-sided tail slope before subtraction loses the
+        # distance to the margin. Here p is interior and the density is positive.
+        lower = fma((alpha - p) / _STANDARD_NORMAL.pdf(z), se, margin)
+    else:
+        lower = fma(normal_ppf(alpha), se, harm)
+    # Even a nonzero distance can round onto a nonzero margin.
+    if p < alpha and lower <= margin:
+        return nextafter(margin, inf)
+    if p > alpha and lower >= margin:
+        return nextafter(margin, -inf)
+    return lower
 
 
 def harm_in_direction(effect: float, direction: str) -> float:
@@ -112,10 +131,8 @@ def evaluate_guardrail(
     # One-sided p-value for H1: harm > margin. A negative z (the treatment improves the metric, or
     # the harm sits below the margin) yields p -> 1, never a false breach.
     p_value = _bounded_probability(standard_normal_sf(test_statistic))
-    z_critical = _STANDARD_NORMAL.inv_cdf(1.0 - alpha)
-    harm_lower_bound = harm - z_critical * standard_error
-    # Duality: lower bound clears the margin  <=>  z > z_crit  <=>  p < alpha.
-    is_breached = harm_lower_bound > margin
+    harm_lower_bound = _harm_lower_bound(harm, standard_error, margin, test_statistic, p_value, alpha)
+    is_breached = p_value < alpha
     if is_breached:
         status = STATUS_BREACHED
     elif harm > margin:

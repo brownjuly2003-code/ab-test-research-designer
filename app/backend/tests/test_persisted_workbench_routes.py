@@ -20,9 +20,11 @@ from app.backend.app.evidence.protocol_io import freeze
 from app.backend.app.evidence.runs import CompletedEvidenceRun
 from app.backend.app.evidence.stats_kernel import StatsKernelBuild
 from app.backend.app.evidence.storage import EvidenceJobCoordinator
-from app.backend.app.main import create_app
 from app.backend.app.repository import ProjectRepository
-from app.backend.tests.evidence_run_fixtures import completed_asos_run
+from app.backend.tests.evidence_run_fixtures import (
+    completed_asos_run,
+    create_workbench_app,
+)
 
 _ASOS_FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "evidence" / "asos"
 
@@ -120,12 +122,6 @@ def test_persisted_run_portfolio_detail_bundle_and_decision_routes(
 ) -> None:
     database_path = tmp_path / "workbench.sqlite3"
     artifact_root = tmp_path / ".trialmark" / "artifacts"
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("AB_DB_PATH", str(database_path))
-    monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
-    for name in ("AB_API_TOKEN", "AB_READONLY_API_TOKEN", "AB_ADMIN_TOKEN"):
-        monkeypatch.delenv(name, raising=False)
-    get_settings.cache_clear()
 
     parent = completed_asos_run()
     repository = ProjectRepository(f"sqlite:///{database_path.as_posix()}")
@@ -153,7 +149,7 @@ def test_persisted_run_portfolio_detail_bundle_and_decision_routes(
         repository.close()
 
     try:
-        with TestClient(create_app()) as client:
+        with TestClient(create_workbench_app(monkeypatch, database_path)) as client:
             route_paths = set(client.get("/openapi.json").json()["paths"])
             assert {
                 "/api/v2/runs",
@@ -263,18 +259,12 @@ def test_persisted_finding_actions_create_verified_append_only_child_runs(
 ) -> None:
     database_path = tmp_path / "finding-actions.sqlite3"
     artifact_root = tmp_path / ".trialmark" / "artifacts"
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("AB_DB_PATH", str(database_path))
-    monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
-    for name in ("AB_API_TOKEN", "AB_READONLY_API_TOKEN", "AB_ADMIN_TOKEN"):
-        monkeypatch.delenv(name, raising=False)
-    get_settings.cache_clear()
 
     parent = _blocked_asos_run()
     _persist_fixture(database_path, artifact_root, parent)
 
     try:
-        with TestClient(create_app()) as client:
+        with TestClient(create_workbench_app(monkeypatch, database_path)) as client:
             original = client.get(f"/api/v2/runs/{parent.run_id}").json()
             assert original["findings"]
             finding_id = original["findings"][0]["finding_id"]
@@ -337,12 +327,6 @@ def test_finding_not_found_outranks_the_run_state_guards(
 ) -> None:
     database_path = tmp_path / "finding-not-found.sqlite3"
     artifact_root = tmp_path / ".trialmark" / "artifacts"
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("AB_DB_PATH", str(database_path))
-    monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
-    for name in ("AB_API_TOKEN", "AB_READONLY_API_TOKEN", "AB_ADMIN_TOKEN"):
-        monkeypatch.delenv(name, raising=False)
-    get_settings.cache_clear()
 
     blocked = _blocked_asos_run()
     analysis = _analysis_asos_run()
@@ -355,7 +339,7 @@ def test_finding_not_found_outranks_the_run_state_guards(
     override_body = {"reason": "The accountable reviewer accepts this limitation."}
 
     try:
-        with TestClient(create_app()) as client:
+        with TestClient(create_workbench_app(monkeypatch, database_path)) as client:
             decided = client.post(
                 f"/api/v2/runs/{analysis.run_id}/decisions",
                 json={

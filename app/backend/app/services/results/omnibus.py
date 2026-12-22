@@ -9,7 +9,12 @@ from app.backend.app.schemas.api import (
 )
 from app.backend.app.stats.omnibus import kruskal_wallis_test, welch_anova_test
 
-from .common import _format_alpha, _format_p_value_at_alpha, _significance_text
+from .common import (
+    _format_alpha,
+    _format_observed_value,
+    _format_p_value_at_alpha,
+    _significance_text,
+)
 
 
 def analyze_omnibus_results(request: OmnibusResultsRequest) -> OmnibusResultsResponse:
@@ -34,32 +39,32 @@ def _analyze_welch_anova(request: OmnibusResultsRequest) -> OmnibusResultsRespon
     interpretation = translate(
         "results.interpretation.welch_anova",
         {
-            "fStatistic": f"{result['test_statistic']:.4f}",
+            "fStatistic": _format_observed_value(result["test_statistic"]),
             "dfNum": f"{result['df_numerator']:.0f}",
             "dfDen": f"{result['df_denominator']:.4f}",
             "groups": str(result["num_groups"]),
             "n": str(result["n_total"]),
             "pValue": _format_p_value_at_alpha(result["p_value"], request.alpha),
-            "etaSquared": f"{result['effect_size']:.4f}",
+            "etaSquared": _format_observed_value(result["effect_size"]),
             "significance": _significance_text(is_significant),
         },
     )
     return OmnibusResultsResponse(
         test_type="welch_anova",
-        test_statistic=round(result["test_statistic"], 4),
+        test_statistic=result["test_statistic"],
         df_numerator=result["df_numerator"],
-        df_denominator=round(result["df_denominator"], 4),
+        df_denominator=result["df_denominator"],
         p_value=result["p_value"],
         is_significant=is_significant,
-        effect_size=round(result["effect_size"], 4),
+        effect_size=result["effect_size"],
         effect_size_label=translate("results.effect_size.eta_squared"),
         num_groups=result["num_groups"],
         n_total=result["n_total"],
         group_summaries=[
             OmnibusGroupSummary(
                 n=summary["n"],
-                mean=round(summary["mean"], 4),
-                std=round(summary["std"], 4),
+                mean=summary["mean"],
+                std=summary["std"],
             )
             for summary in result["group_summaries"]
         ],
@@ -76,31 +81,31 @@ def _analyze_kruskal_wallis(request: OmnibusResultsRequest) -> OmnibusResultsRes
     interpretation = translate(
         "results.interpretation.kruskal_wallis",
         {
-            "hStatistic": f"{result['test_statistic']:.4f}",
+            "hStatistic": _format_observed_value(result["test_statistic"]),
             "df": f"{result['df_numerator']:.0f}",
             "groups": str(result["num_groups"]),
             "n": str(result["n_total"]),
             "pValue": _format_p_value_at_alpha(result["p_value"], request.alpha),
-            "epsilonSquared": f"{result['effect_size']:.4f}",
+            "epsilonSquared": _format_observed_value(result["effect_size"]),
             "significance": _significance_text(is_significant),
         },
     )
     return OmnibusResultsResponse(
         test_type="kruskal_wallis",
-        test_statistic=round(result["test_statistic"], 4),
+        test_statistic=result["test_statistic"],
         df_numerator=result["df_numerator"],
         df_denominator=None,
         p_value=result["p_value"],
         is_significant=is_significant,
-        effect_size=round(result["effect_size"], 4),
+        effect_size=result["effect_size"],
         effect_size_label=translate("results.effect_size.epsilon_squared"),
         num_groups=result["num_groups"],
         n_total=result["n_total"],
         group_summaries=[
             OmnibusGroupSummary(
                 n=summary["n"],
-                median=round(summary["median"], 4),
-                mean_rank=round(summary["mean_rank"], 4),
+                median=summary["median"],
+                mean_rank=summary["mean_rank"],
             )
             for summary in result["group_summaries"]
         ],

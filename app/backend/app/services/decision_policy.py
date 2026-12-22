@@ -8,9 +8,8 @@ the lower CI bound of a positive win to clear the design minimum worthwhile effe
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any, Literal
-
-from app.backend.app.services.live_stats.common import _expected_absolute_effect
 
 DECISION_POLICY_VERSION = "practical_v1"
 PracticalRule = Literal["ci_lower_above"]
@@ -37,17 +36,17 @@ def resolve_decision_policy(
     # Explicit override (future API field); absent → derive from mde_pct.
     explicit_mwe = _as_float(inputs.get("minimum_worthwhile_effect"))
 
-    absolute_mwe = explicit_mwe
+    # Keep the design decimals through unit conversion. Rounding the threshold
+    # can move it across a CI bound or disable a small positive threshold.
+    absolute_mwe = Decimal(str(explicit_mwe)) if explicit_mwe is not None else None
     mwe_source = "explicit"
-    if absolute_mwe is None and baseline is not None and mde_pct is not None:
-        absolute_mwe = _expected_absolute_effect(baseline, {"mde_pct": mde_pct})
+    if absolute_mwe is None and baseline is not None and baseline > 0 and mde_pct is not None and mde_pct > 0:
+        absolute_mwe = Decimal(str(baseline)) * Decimal(str(mde_pct)) / 100
         mwe_source = "design_mde_pct"
 
     mwe_analysis = (
         _to_analysis_units(metric_type, absolute_mwe) if absolute_mwe is not None else None
     )
-    if mwe_analysis is not None:
-        mwe_analysis = round(mwe_analysis, 6)
     require_practical = mwe_analysis is not None and mwe_analysis > 0
 
     return {
@@ -146,16 +145,14 @@ def _policy_inputs(
     return {}
 
 
-def _to_analysis_units(metric_type: str, absolute_effect: float) -> float:
+def _to_analysis_units(metric_type: str, absolute_effect: Decimal) -> float:
     """Map design absolute effect (proportion for binary rates) onto analyzer units.
 
     Binary live results report rates and effects in percentage points (e.g. +0.20 pp),
     while design ``baseline_value`` is a proportion (0.10). Continuous / count / ratio
     effects stay in natural units equal to ``baseline * mde_pct/100``.
     """
-    if metric_type == "binary":
-        return absolute_effect * 100.0
-    return absolute_effect
+    return float(absolute_effect * 100 if metric_type == "binary" else absolute_effect)
 
 
 def _as_float(value: Any) -> float | None:

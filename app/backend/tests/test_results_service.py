@@ -1,4 +1,5 @@
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -250,6 +251,54 @@ def test_results_endpoint_binary_reports_newcombe_interval() -> None:
     # distinct, confirming the score construction is the one wired through, not the normal approximation.
 
 
+@pytest.mark.parametrize("swap", (False, True), ids=("uplift", "decline"))
+@pytest.mark.parametrize("control_users,control_failures,expected_ci", [
+    (2**58, 8, (8.648619693925712e-16, 5.477444812318572e-15)),
+    (2**55, 1, (1.2975536829392e-16, 1.5723351137084043e-14)),
+])
+def test_results_endpoint_binary_rare_failures_near_one(
+    results_client: TestClient, swap: bool, control_users: int, control_failures: int,
+    expected_ci: tuple[float, float],
+) -> None:
+    # Newcombe bounds from an 80-digit Decimal evaluation on the success scale.
+    control = (control_users - control_failures, control_users)
+    treatment = (2**58, 2**58)
+    if swap:
+        control, treatment = treatment, control
+        expected_ci = (-expected_ci[1], -expected_ci[0])
+    sign = -1 if swap else 1
+    response = results_client.post("/api/v1/results", json={"metric_type": "binary", "binary": {
+        "control_conversions": control[0], "control_users": control[1],
+        "treatment_conversions": treatment[0], "treatment_users": treatment[1],
+    }})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["observed_effect"] == pytest.approx(sign * 100 * control_failures / control_users, rel=1e-12, abs=0)
+    assert result["test_statistic"] == pytest.approx(sign * math.sqrt(8), rel=1e-14)
+    assert round(result["test_statistic"], 4) == sign * 2.8284
+    assert result["observed_effect_relative"] == pytest.approx(
+        sign * 100 * control_failures / (control_users if swap else control_users - control_failures),
+        rel=1e-12, abs=0,
+    )
+    assert result["p_value"] == pytest.approx(0.004677734981047265, rel=1e-12, abs=0)
+    assert result["is_significant"] is True
+    assert (result["ci_lower"], result["ci_upper"]) == pytest.approx(expected_ci, rel=1e-12, abs=0)
+
+
+def test_results_endpoint_binary_all_successes_with_large_samples(results_client: TestClient) -> None:
+    users = 2**58
+    response = results_client.post("/api/v1/results", json={"metric_type": "binary", "binary": {
+        "control_conversions": users, "control_users": users,
+        "treatment_conversions": users, "treatment_users": users,
+    }})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["observed_effect"] == 0
+    assert result["p_value"] == 1
+    bound = 1.3327737596512561e-15
+    assert (result["ci_lower"], result["ci_upper"]) == pytest.approx((-bound, bound), rel=1e-12, abs=0)
+
+
 @pytest.mark.parametrize("conversions", (0, 100))
 def test_results_endpoint_binary_degenerate_reports_newcombe_interval(
     conversions: int,
@@ -310,6 +359,188 @@ def test_results_endpoint_binary_zero_control_reports_undefined_relative_lift() 
 @pytest.fixture(scope="module")
 def results_client() -> TestClient:
     return TestClient(create_app())
+
+
+@pytest.mark.parametrize("metric_type", [
+    "binary", "fisher_exact", "boschloo_exact", "barnard_exact", "continuous",
+    "mann_whitney", "bootstrap", "quantile", "trimmed_t", "count",
+])
+def test_observed_power_at_zero_effect_matches_custom_alpha(results_client: TestClient, metric_type: str) -> None:
+    alpha = 0.04321
+    if metric_type == "continuous":
+        data = {"continuous": {"control_mean": 1, "control_std": 2, "control_n": 20,
+                               "treatment_mean": 1, "treatment_std": 2, "treatment_n": 20, "alpha": alpha}}
+    elif metric_type == "count":
+        data = {"count": {"control_events": 4, "control_exposure": 20,
+                          "treatment_events": 4, "treatment_exposure": 20, "alpha": alpha}}
+    elif metric_type in ("mann_whitney", "bootstrap", "quantile", "trimmed_t"):
+        values = list(range(10))
+        data = {"ranked": {"control_values": values, "treatment_values": values, "alpha": alpha}}
+    else:
+        data = {"binary": {"control_conversions": 3, "control_users": 10,
+                           "treatment_conversions": 3, "treatment_users": 10, "alpha": alpha}}
+    response = results_client.post("/api/v1/results", json={"metric_type": metric_type, **data})
+    assert response.status_code == 200
+    assert response.json()["power_achieved"] == pytest.approx(alpha, rel=1e-8)
+
+
+def test_observed_power_close_to_zero(results_client: TestClient) -> None:
+    # df=2, SE=1. For t(2), P(-h < T < h) = h / sqrt(h² + 2).
+    margin = 2.9201
+    h = margin - math.sqrt(2 * 0.9**2 / (1 - 0.9**2))
+    tost = results_client.post("/api/v1/results", json={"metric_type": "equivalence", "continuous": {
+        "control_mean": 0, "control_std": 1, "control_n": 2, "equivalence_margin": margin,
+        "treatment_mean": 0, "treatment_std": 1, "treatment_n": 2,
+    }})
+    assert tost.status_code == 200
+    assert tost.json()["power_achieved"] == pytest.approx(h / math.sqrt(h * h + 2), abs=1e-9)
+
+
+def test_observed_power_close_to_one(results_client: TestClient) -> None:
+    ranked = results_client.post("/api/v1/results", json={"metric_type": "mann_whitney", "ranked": {
+        "control_values": list(range(25)), "treatment_values": list(range(25, 50)),
+    }})
+    assert ranked.status_code == 200
+    assert 0.9995 < ranked.json()["power_achieved"] < 1
+
+
+def test_observed_welch_small_statistic(results_client: TestClient) -> None:
+    response = results_client.post("/api/v1/results", json={"metric_type": "continuous", "continuous": {
+        "control_mean": 0, "control_std": 1, "control_n": 2,
+        "treatment_mean": 1e-6, "treatment_std": 1, "treatment_n": 2,
+    }})
+    assert response.status_code == 200
+    assert response.json()["test_statistic"] == pytest.approx(1e-6, rel=1e-12)
+
+
+def test_observed_binary_small_lift(results_client: TestClient) -> None:
+    response = results_client.post("/api/v1/results", json={"metric_type": "binary", "binary": {
+        "control_conversions": 4_000_000, "control_users": 10_000_000,
+        "treatment_conversions": 4_000_001, "treatment_users": 10_000_000,
+    }})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["observed_effect_relative"] == pytest.approx(0.000025, rel=1e-12)
+    assert f"Treatment conversion {result['treatment_rate']}% vs control {result['control_rate']}%" in result["interpretation"]
+
+
+def test_observed_count_small_lift(results_client: TestClient) -> None:
+    response = results_client.post("/api/v1/results", json={"metric_type": "count", "count": {
+        "control_events": 1, "control_exposure": 100_000,
+        "treatment_events": 1, "treatment_exposure": 100_001,
+    }})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["observed_effect_relative"] == pytest.approx(-100 / 100_001, rel=1e-10)
+    assert "Rate ratio 0.99999" in result["interpretation"]
+    assert "0.000010 vs control 0.000010" not in result["interpretation"]
+
+
+@pytest.mark.parametrize("exponent", [-1074, -600, -350, 0, 350, 600, 1020])
+def test_welch_summary_measurement_units(results_client: TestClient, exponent: int) -> None:
+    unit = math.ldexp(1.0, exponent)
+    response = results_client.post("/api/v1/results", json={"metric_type": "continuous", "continuous": {
+        "control_mean": 3 * unit, "control_std": unit, "control_n": 5,
+        "treatment_mean": 6 * unit, "treatment_std": 2 * unit, "treatment_n": 5, "alpha": 0.01,
+    }})
+    assert response.status_code == 200
+    result = response.json()
+    # SE = one unit and Welch df = 100/17. Tail and 99% bounds from scipy.stats.t.
+    assert result["test_statistic"] == 3
+    assert result["p_value"] == pytest.approx(0.02459746937823494, abs=1e-8)
+    assert result["is_significant"] is False
+    assert result["observed_effect"] == 3 * unit
+    assert result["ci_lower"] == pytest.approx(-0.7380719559954096 * unit, rel=1e-7, abs=0)
+    assert result["ci_upper"] == pytest.approx(6.73807195599541 * unit, rel=1e-7, abs=0)
+
+
+@pytest.mark.parametrize("metric_type", ["binary", "continuous"])
+@pytest.mark.parametrize("swap", [False, True], ids=["uplift", "decline"])
+def test_observed_results_at_adjacent_significance_levels(results_client: TestClient, metric_type: str, swap: bool) -> None:
+    if metric_type == "binary":
+        observations = {"control_conversions": 130 if swap else 100, "control_users": 1000,
+                        "treatment_conversions": 100 if swap else 130, "treatment_users": 1000}
+        z = 0.03 / math.sqrt(0.115 * 0.885 * 2 / 1000)
+        reference = math.erfc(z / math.sqrt(2))
+    else:
+        observations = {"control_mean": 4 if swap else 0, "control_std": 1, "control_n": 2,
+                        "treatment_mean": 0 if swap else 4, "treatment_std": 1, "treatment_n": 2}
+        # Two-sided Student tail with 2 df at |t| = 4.
+        reference = 1 - 4 / math.sqrt(18)
+
+    payload = {"metric_type": metric_type, metric_type: observations}
+    initial = results_client.post("/api/v1/results", json=payload)
+    assert initial.status_code == 200
+    p_value = initial.json()["p_value"]
+    assert p_value == pytest.approx(reference, rel=1e-8)
+    for alpha in (math.nextafter(p_value, 0), p_value, math.nextafter(p_value, 1)):
+        response = results_client.post("/api/v1/results", json={**payload, metric_type: {**observations, "alpha": alpha}})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["p_value"] == p_value
+        assert result["ci_level"] == 1 - alpha
+        assert result["is_significant"] is (p_value < alpha)
+        shown = re.search(r"Two-sided p-value ([\d.eE+-]+)", result["interpretation"])
+        assert shown and (float(shown[1].rstrip(".")) < alpha) is result["is_significant"]
+        if metric_type == "continuous":
+            # This inversion applies to Welch. The binary CI uses Newcombe's method.
+            endpoint = -result["ci_upper"] if swap else result["ci_lower"]
+            assert (endpoint > 0) == (p_value < alpha)
+            assert (endpoint < 0) == (p_value > alpha)
+
+
+@pytest.mark.parametrize("metric_type,observations", [
+    ("binary", {"control_conversions": 0, "control_users": 100_000_000,
+                "treatment_conversions": 8, "treatment_users": 100_000_000}),
+    ("continuous", {"control_mean": 0, "control_std": 1e-6, "control_n": 2,
+                    "treatment_mean": 5e-6, "treatment_std": 1e-6, "treatment_n": 2}),
+])
+def test_observed_small_effect_and_confidence_bounds(results_client: TestClient, metric_type: str, observations: dict) -> None:
+    alpha = 0.05004
+    response = results_client.post("/api/v1/results", json={"metric_type": metric_type, metric_type: {**observations, "alpha": alpha}})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["is_significant"]
+    assert 0 < result["ci_lower"] < result["observed_effect"] < result["ci_upper"] < 0.00005
+    assert result["ci_level"] == 1 - alpha
+    assert "94.996% CI" in result["interpretation"]
+    for bound in ("ci_lower", "ci_upper"):
+        assert str(result[bound]) in result["interpretation"]
+
+
+def test_degenerate_binary_retains_confidence_level_and_interval(results_client: TestClient) -> None:
+    response = results_client.post("/api/v1/results", json={"metric_type": "binary", "binary": {
+        "control_conversions": 0, "control_users": 100_000_000,
+        "treatment_conversions": 0, "treatment_users": 100_000_000, "alpha": 0.05004,
+    }})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["ci_level"] == 1 - 0.05004
+    assert result["ci_lower"] < 0 < result["ci_upper"]
+
+
+@pytest.mark.parametrize("method", ["paired", "ratio"])
+@pytest.mark.parametrize("swap", [False, True], ids=["uplift", "decline"])
+def test_confidence_bound_at_adjacent_significance_levels(results_client: TestClient, method: str, swap: bool) -> None:
+    if method == "paired":
+        before, after = [20, 22, 19, 25, 21, 24, 18, 23, 20, 22], [22, 22, 21, 24, 23, 26, 20, 23, 22, 25]
+        payload = {"test_type": "paired_t", "control_values": after if swap else before, "treatment_values": before if swap else after}
+    else:
+        control = {"numerators": [1, 3], "denominators": [1, 1]}
+        treatment = {"numerators": [4, 6], "denominators": [1, 1]}
+        payload = {"control_arm": treatment if swap else control, "treatment_arm": control if swap else treatment}
+    endpoint = f"/api/v1/results/{method}"
+    initial = results_client.post(endpoint, json=payload)
+    assert initial.status_code == 200
+    p_value = initial.json()["p_value"]
+    for alpha in [math.nextafter(p_value, 0), p_value, math.nextafter(p_value, 1)]:
+        response = results_client.post(endpoint, json={**payload, "alpha": alpha})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["is_significant"] is (p_value < alpha)
+        near_zero = -result["ci_upper"] if swap else result["ci_lower"]
+        assert (near_zero > 0) == (alpha > p_value)
+        assert (near_zero < 0) == (alpha < p_value)
 
 
 @pytest.mark.parametrize("metric_type", ["continuous", "equivalence", "mann_whitney", "bootstrap", "quantile", "trimmed_t"])
@@ -534,6 +765,96 @@ def test_results_endpoint_mann_whitney_significant() -> None:
     assert "Mann" in payload["interpretation"]
 
 
+@pytest.mark.parametrize("metric_type,reference,alpha,confidence", [
+    ("mann_whitney", 2 / 70, 0.02857142, "97.142858"),
+    ("bootstrap", 2 / 70, 0.02857142, "97.142858"),
+    ("quantile", 4 / 70, 0.05714286, "94.285714"),
+    ("trimmed_t", 0.0046592149435383, 0.00465921, "99.534079"),
+])
+def test_ranked_results_preserve_threshold_and_small_shift(
+    results_client: TestClient, metric_type: str, reference: float, alpha: float, confidence: str,
+) -> None:
+    # The power-of-two scale keeps the sample ranks and binary differences exact.
+    unit = 2.0 ** -32
+    response = results_client.post("/api/v1/results", json={"metric_type": metric_type, "ranked": {
+        "control_values": [1 + k * unit for k in range(1, 5)],
+        "treatment_values": [1 + k * unit for k in range(5, 9)], "alpha": alpha,
+    }})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["p_value"] == pytest.approx(reference, rel=1e-11, abs=0)
+    assert result["is_significant"] is (reference < alpha)
+    assert result["ci_level"] == 1 - alpha
+    assert result["observed_effect"] == 4 * unit
+    assert result["observed_effect_relative"] == (4 * unit) / (1 + 2.5 * unit) * 100
+    assert 0 < result["ci_upper"] < 10 * unit
+    assert result["ci_lower"] < result["ci_upper"]
+    report = result["interpretation"]
+    assert f"{confidence}%" in report
+    assert str(1 + 2.5 * unit) in report
+    assert str(1 + 6.5 * unit) in report
+    assert f"{4 * unit:+}" in report
+    shown = re.search(r"p-value ([\d.eE+-]+)", report)
+    assert shown and (float(shown[1]) < alpha) is result["is_significant"]
+
+
+def test_descriptive_trimmed_result_preserves_small_decline(results_client: TestClient) -> None:
+    delta = 2.0 ** -32
+    response = results_client.post("/api/v1/results", json={"metric_type": "trimmed_t", "ranked": {
+        "control_values": [1.0, 1.0], "treatment_values": [1 - delta, 1 - delta], "alpha": 0.02857142,
+    }})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["p_value"] is result["ci_lower"] is result["ci_upper"] is None
+    assert result["observed_effect"] == -delta
+    assert result["observed_effect_relative"] == -delta * 100
+    assert result["ci_level"] == 1 - 0.02857142
+    assert str(-delta) in result["interpretation"]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_trimmed_interval_at_adjacent_alpha(results_client: TestClient, swap: bool) -> None:
+    first, second = [1, 2, 3, 4], [5, 6, 7, 8]
+    ranked = {"control_values": second if swap else first, "treatment_values": first if swap else second}
+    payload = {"metric_type": "trimmed_t", "ranked": ranked}
+    initial = results_client.post("/api/v1/results", json=payload)
+    assert initial.status_code == 200
+    p_value = initial.json()["p_value"]
+    for alpha in (math.nextafter(p_value, 0), p_value, math.nextafter(p_value, 1)):
+        response = results_client.post("/api/v1/results", json={**payload, "ranked": {**ranked, "alpha": alpha}})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["is_significant"] is (p_value < alpha)
+        bound = -result["ci_upper"] if swap else result["ci_lower"]
+        assert (bound < 0) == (p_value > alpha)
+        assert (bound > 0) == (p_value < alpha)
+
+
+@pytest.mark.parametrize(("control", "treatment", "relative"), [
+    (1e308, 1.1e308, 10.0),
+    (0.0, 1e308, None),
+    (0.0, -1e308, None),
+])
+def test_mann_whitney_large_finite_medians_and_shifts(
+    results_client: TestClient, control: float, treatment: float, relative: float | None,
+) -> None:
+    response = results_client.post("/api/v1/results", json={"metric_type": "mann_whitney", "ranked": {
+        "control_values": [control] * 2, "treatment_values": [treatment] * 2,
+    }})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["observed_effect"] == result["ci_lower"] == result["ci_upper"] == treatment - control
+    assert result["observed_effect_relative"] == (None if relative is None else pytest.approx(relative))
+    assert "inf" not in result["interpretation"].lower()
+
+
+def test_mann_whitney_rejects_an_interval_larger_than_float(results_client: TestClient) -> None:
+    response = results_client.post("/api/v1/results", json={"metric_type": "mann_whitney", "ranked": {
+        "control_values": [-1e308, 0.0], "treatment_values": [1.0, 1e308],
+    }})
+    assert response.status_code == 400
+
+
 def test_results_endpoint_mann_whitney_not_significant_ci_crosses_zero() -> None:
     client = TestClient(create_app())
 
@@ -614,6 +935,35 @@ def test_results_endpoint_mann_whitney_asymptotic_when_ties_present() -> None:
 
     assert response.status_code == 200
     assert "(normal approximation)" in response.json()["interpretation"]
+
+
+@pytest.mark.parametrize("language", ["en", "ru", "de", "fr", "es", "zh", "ar"])
+def test_mann_whitney_explains_half_credit_for_ties(results_client: TestClient, language: str) -> None:
+    # Two wins, one tie and one loss. U / 4 is 62.5%, whereas strict wins are only 50%.
+    response = results_client.post("/api/v1/results", headers={"Accept-Language": language}, json={
+        "metric_type": "mann_whitney", "ranked": {"control_values": [1, 2], "treatment_values": [1, 3]},
+    })
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["effect_size"] == 0.25
+    assert re.search(r"\+ ½ P\([^()]+ = [^()]+\)", payload["interpretation"])
+    expected = "62,5\u00a0%" if language == "ru" else "62.5%"
+    assert expected in payload["interpretation"]
+
+
+@pytest.mark.parametrize(("control", "treatment", "percentage"), [
+    ([0] * 49 + [2], [1] + [3] * 49, "99.96%"),
+    ([1] + [3] * 49, [0] * 49 + [2], "0.04%"),
+    ([0] * 25 + [2] + [3] * 24, [1] * 49 + [2.5], "50.04%"),
+])
+def test_mann_whitney_distinguishes_nearby_win_probabilities(
+    results_client: TestClient, control: list[int], treatment: list[float], percentage: str,
+) -> None:
+    response = results_client.post("/api/v1/results", json={
+        "metric_type": "mann_whitney", "ranked": {"control_values": control, "treatment_values": treatment},
+    })
+    assert response.status_code == 200
+    assert percentage in response.json()["interpretation"]
 
 
 def test_results_endpoint_mann_whitney_requires_ranked_data() -> None:
@@ -1048,6 +1398,67 @@ def test_exact_binary_relative_effect(metric_type: str, control: int, treatment:
     assert result["observed_effect_relative"] == relative
 
 
+@pytest.mark.parametrize("metric_type,reference", [
+    ("fisher_exact", 0.06977852), ("boschloo_exact", 0.04138947), ("barnard_exact", 0.04138947),
+])
+def test_exact_binary_reports_significance_threshold(
+    results_client: TestClient, metric_type: str, reference: float,
+) -> None:
+    observations = {"control_conversions": 3, "control_users": 10, "treatment_conversions": 8, "treatment_users": 10}
+    request = {"metric_type": metric_type, "binary": observations}
+    initial = results_client.post("/api/v1/results", json=request)
+    assert initial.status_code == 200
+    p_value = initial.json()["p_value"]
+    # Independent SciPy references for this table, to eight decimal places.
+    assert p_value == pytest.approx(reference, abs=5e-9, rel=0)
+    for alpha in (math.nextafter(p_value, 0), p_value, math.nextafter(p_value, 1)):
+        response = results_client.post("/api/v1/results", json={**request, "binary": {**observations, "alpha": alpha}})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["p_value"] == p_value
+        assert result["is_significant"] is (p_value < alpha)
+        assert result["ci_level"] == 1 - alpha
+        shown = re.search(r"two-sided p-value ([\d.eE+-]+)", result["interpretation"])
+        assert shown and (float(shown[1]) < alpha) is result["is_significant"]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_exact_binary_midp_interval_near_one(results_client: TestClient, swap: bool) -> None:
+    control, treatment = ((1, 6), (8, 10)) if swap else ((8, 10), (1, 6))
+    # At OR=1 the two-sided mid-p tail is 203/8008 for this table.
+    # This alpha puts the bound just above 1 (just below 1 when the arms are swapped).
+    response = results_client.post("/api/v1/results", json={"metric_type": "fisher_exact", "binary": {
+        "control_conversions": control[0], "control_users": control[1],
+        "treatment_conversions": treatment[0], "treatment_users": treatment[1], "alpha": 0.02534975,
+    }})
+    assert response.status_code == 200
+    result = response.json()
+    interval = re.search(r"mid-p 97\.465025% CI \[([\d.eE+-]+), ([\d.eE+-]+)\]", result["interpretation"])
+    assert interval
+    bound = result["effect_size_ci_upper" if swap else "effect_size_ci_lower"]
+    shown = float(interval[2 if swap else 1])
+    if swap:
+        assert 0.99999 < bound < 1 and 0.99999 < shown < 1
+    else:
+        assert 1 < bound < 1.00001 and 1 < shown < 1.00001
+
+
+def test_exact_binary_preserves_small_effects(results_client: TestClient) -> None:
+    response = results_client.post("/api/v1/results", json={"metric_type": "fisher_exact", "binary": {
+        "control_conversions": 1, "control_users": 200000, "treatment_conversions": 1, "treatment_users": 200001,
+    }})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["treatment_rate"] < result["control_rate"]
+    assert result["observed_effect"] < 0 and result["observed_effect_relative"] < 0
+    assert result["test_statistic"] == result["effect_size"] == 200000 / 199999
+    shown = re.search(r"Odds ratio ([\d.eE+-]+)\. Fisher", result["interpretation"])
+    assert shown and float(shown[1]) > 1
+    shown_effect = re.search(r"Absolute effect ([\d.eE+-]+) pp", result["interpretation"])
+    assert shown_effect and float(shown_effect[1]) < 0
+    assert f"Treatment conversion {result['treatment_rate']}% vs control {result['control_rate']}%" in result["interpretation"]
+
+
 def test_results_endpoint_fisher_exact_localizes_via_accept_language() -> None:
     client = TestClient(create_app())
 
@@ -1070,7 +1481,7 @@ def test_results_endpoint_fisher_exact_localizes_via_accept_language() -> None:
     assert "Фишера" in response.json()["interpretation"]
 
 
-def test_results_endpoint_fisher_exact_undefined_odds_ratio_still_ok() -> None:
+def test_results_endpoint_fisher_exact_infinite_odds_ratio() -> None:
     client = TestClient(create_app())
 
     response = client.post(
@@ -1088,14 +1499,13 @@ def test_results_endpoint_fisher_exact_undefined_odds_ratio_still_ok() -> None:
 
     assert response.status_code == 200
     payload = response.json()
-    # A zero off-diagonal cell makes the sample odds ratio undefined, but the exact p-value is defined
-    # and so is the mid-p interval — with the observed cell at the top of its support the upper limit
-    # is unbounded (+∞ -> null) while the lower limit stays finite.
+    # The odds ratio and upper limit are infinite, encoded as null in JSON.
     assert payload["effect_size"] is None
     assert 0.0 <= payload["p_value"] <= 1.0
     assert payload["effect_size_ci_lower"] == pytest.approx(2.358171, rel=1e-3)
     assert payload["effect_size_ci_upper"] is None
-    assert "∞" in payload["interpretation"]
+    assert "Odds ratio ∞." in payload["interpretation"]
+    assert ", ∞]" in payload["interpretation"]
 
 
 def test_results_endpoint_fisher_exact_requires_binary_data() -> None:
@@ -1374,6 +1784,53 @@ def test_results_endpoint_count_significant() -> None:
     assert "Poisson" in payload["interpretation"]
 
 
+def test_count_reports_exact_tail_at_fractional_alpha(results_client: TestClient) -> None:
+    observations = {"control_events": 10, "control_exposure": 1e12, "treatment_events": 25,
+                    "treatment_exposure": 1e12}
+    reference = 2 * sum(math.comb(35, k) for k in range(11)) / 2**35
+    initial = results_client.post("/api/v1/results", json={"metric_type": "count", "count": observations})
+    assert initial.status_code == 200
+    p_value = initial.json()["p_value"]
+    assert p_value == pytest.approx(reference, rel=1e-13)
+    for alpha in (math.nextafter(p_value, 0), p_value, math.nextafter(p_value, 1)):
+        response = results_client.post("/api/v1/results", json={
+            "metric_type": "count", "count": {**observations, "alpha": alpha},
+        })
+        assert response.status_code == 200
+        result = response.json()
+        assert result["p_value"] == p_value
+        assert result["is_significant"] is (p_value < alpha)
+        assert result["ci_level"] == 1 - alpha
+        assert result["observed_effect"] == pytest.approx(1.5e-11, rel=1e-13, abs=0)
+        assert 0 < result["ci_lower"] < result["observed_effect"] < result["ci_upper"]
+        shown = re.search(r"two-sided p-value ([\d.eE+-]+)", result["interpretation"])
+        assert shown and (float(shown[1]) < alpha) == result["is_significant"]
+        assert str(result["ci_lower"]) in result["interpretation"]
+
+
+@pytest.mark.parametrize(("treatment_exposure", "expected"), [(3.3, 0.0), (3.3000000000000003, -3e-16 / 3.63)])
+def test_count_compares_decimal_exposures_before_rounding(
+    results_client: TestClient, treatment_exposure: float, expected: float,
+) -> None:
+    response = results_client.post("/api/v1/results", json={"metric_type": "count", "count": {
+        "control_events": 1, "control_exposure": 1.1,
+        "treatment_events": 3, "treatment_exposure": treatment_exposure,
+    }})
+    assert response.status_code == 200
+    analysis = response.json()
+    assert analysis["observed_effect"] == pytest.approx(expected, rel=1e-14, abs=0)
+    assert analysis["observed_effect_relative"] == pytest.approx(expected * 110, rel=1e-14, abs=0)
+    assert (analysis["effect_size"] < 1) == (expected < 0)
+    assert analysis["p_value"] == 1
+
+
+def test_count_exposure_outside_representable_results(results_client: TestClient) -> None:
+    response = results_client.post("/api/v1/results", json={"metric_type": "count", "count": {
+        "control_events": 10, "control_exposure": 1e-310, "treatment_events": 25, "treatment_exposure": 1e-310,
+    }})
+    assert response.status_code == 400
+
+
 def test_results_endpoint_count_localizes_via_accept_language() -> None:
     client = TestClient(create_app())
 
@@ -1463,6 +1920,40 @@ def test_results_endpoint_equivalence_demonstrated() -> None:
     assert payload["ci_level"] == pytest.approx(0.90, abs=1e-9)
     assert -0.5 < payload["ci_lower"] and payload["ci_upper"] < 0.5
     assert "equivalence" in payload["interpretation"].lower()
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("margin", [4.0, 0.00004, 0.123456])
+def test_tost_report_preserves_equivalence_thresholds(results_client: TestClient, direction: int, margin: float) -> None:
+    scale = margin / 4
+    observations = {"control_mean": 0, "control_std": scale, "control_n": 2,
+                    "treatment_mean": direction * scale, "treatment_std": scale, "treatment_n": 2,
+                    "equivalence_margin": margin}
+    initial = results_client.post("/api/v1/results", json={"metric_type": "equivalence", "continuous": observations})
+    assert initial.status_code == 200
+    p_value = initial.json()["p_value"]
+    assert p_value == pytest.approx((1 - 3 / math.sqrt(11)) / 2, rel=1e-9)
+    for alpha in (math.nextafter(p_value, 0), p_value, math.nextafter(p_value, 1)):
+        response = results_client.post("/api/v1/results", json={
+            "metric_type": "equivalence", "continuous": {**observations, "alpha": alpha},
+        })
+        assert response.status_code == 200
+        result = response.json()
+        assert result["is_significant"] is (p_value < alpha)
+        assert result["observed_effect"] == direction * scale
+        assert result["ci_level"] == 1 - 2 * alpha
+        assert f"alpha={alpha}" in result["verdict"]
+        report = result["interpretation"]
+        shown_margin = re.search(r"margin of ±([^:]+):", report)
+        interval = re.search(r"interval \[([^,]+), ([^\]]+)\]", report)
+        shown_p = re.search(r"p-value (\S+)\.$", report)
+        assert shown_margin and float(shown_margin[1]) == margin
+        assert shown_p and (float(shown_p[1]) < alpha) == result["is_significant"]
+        assert interval
+        for lo, hi in ((result["ci_lower"], result["ci_upper"]), (float(interval[1]), float(interval[2]))):
+            boundary = hi if direction > 0 else -lo
+            assert (boundary < margin) == (p_value < alpha)
+            assert (boundary == margin) == (p_value == alpha)
 
 
 def test_results_endpoint_equivalence_not_demonstrated_when_effect_exceeds_margin() -> None:

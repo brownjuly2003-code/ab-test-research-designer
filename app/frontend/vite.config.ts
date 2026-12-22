@@ -2,6 +2,7 @@ import { availableParallelism } from "node:os";
 
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
+import { shareRechartsHelpers } from "./rechartsHelpers";
 
 // Node 26 ships experimental Web Storage: localStorage/sessionStorage exist on
 // globalThis but are undefined without --localstorage-file, which stops vitest's
@@ -18,23 +19,29 @@ if (process.env.VITEST) {
 }
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), shareRechartsHelpers()],
   server: {
     port: 5173
   },
   build: {
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        // vite 8 (rolldown) dropped the object form of manualChunks; the
-        // function keeps the same vendor split as before.
-        manualChunks(id: string) {
-          if (!id.includes("node_modules")) return undefined;
-          if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) return "vendor-react";
-          if (/[\\/]node_modules[\\/](i18next|react-i18next|i18next-browser-languagedetector)[\\/]/.test(id)) return "vendor-i18n";
-          if (/[\\/]node_modules[\\/]zustand[\\/]/.test(id)) return "vendor-state";
-          if (/[\\/]node_modules[\\/]lucide-react[\\/]/.test(id)) return "vendor-icons";
-          if (/[\\/]node_modules[\\/]@floating-ui[\\/]/.test(id)) return "vendor-floating";
-          return undefined;
+        // Keep the shared runtime cacheable without preloading charts or operator panels.
+        codeSplitting: {
+          groups: [
+            {
+              name: "vendor",
+              test: /[\\/]node_modules[\\/](react|react-dom|scheduler|i18next|react-i18next|zustand|lucide-react|@floating-ui)[\\/]/
+            },
+            { name: "core", test: /[\\/]src[\\/](stores|hooks)[\\/]/ },
+            // Combine shared UI modules only when the entry already imports them.
+            {
+              name: "initial-shared",
+              test: /[\\/]src[\\/](components|lib)[\\/]/,
+              tags: ["$initial"],
+              minShareCount: 2
+            }
+          ]
         }
       }
     },

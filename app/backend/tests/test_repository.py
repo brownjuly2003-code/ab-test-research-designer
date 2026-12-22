@@ -2,8 +2,10 @@ import json
 import sqlite3
 import sys
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,14 +13,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from app.backend.app.errors import ApiError
 from app.backend.app.repository import ProjectRepository
+from app.backend.app.repository import _projects as projects_module
 from app.backend.app.repository import _workspace as workspace_module
 from app.backend.app.schemas.api import WorkspaceBundle
 
 
-def test_repository_migrates_legacy_projects_table() -> None:
-    temp_dir = Path(__file__).resolve().parent / ".tmp"
-    temp_dir.mkdir(exist_ok=True)
-    db_path = temp_dir / f"{uuid.uuid4()}.sqlite3"
+@pytest.mark.parametrize("updated_at", ["2026-03-07T10:00:00+00:00", "2026-03-07T11:00:00+00:00"])
+def test_repository_migrates_legacy_projects_table(tmp_path: Path, updated_at: str) -> None:
+    db_path = tmp_path / "legacy-projects.sqlite3"
+    created_at = "2026-03-07T10:00:00+00:00"
 
     with closing(sqlite3.connect(db_path)) as connection, connection:
         connection.execute(
@@ -41,8 +44,8 @@ def test_repository_migrates_legacy_projects_table() -> None:
                 "legacy-project",
                 "Legacy checkout",
                 '{"project":{"project_name":"Legacy checkout"}}',
-                "2026-03-07T10:00:00+00:00",
-                "2026-03-07T10:00:00+00:00",
+                created_at,
+                updated_at,
             ),
         )
 
@@ -53,7 +56,12 @@ def test_repository_migrates_legacy_projects_table() -> None:
     assert project is not None
     assert project["payload_schema_version"] == 1
     assert project["revision_count"] == 1
-    assert project["last_revision_at"] == "2026-03-07T10:00:00+00:00"
+    assert project["last_revision_at"] == updated_at
+    revisions = repository.get_project_revisions("legacy-project")["revisions"]
+    assert revisions[0]["source"] == ("create" if updated_at == created_at else "update")
+    assert repository.get_project_design_at("legacy-project", updated_at) == project["payload"]
+    if updated_at != created_at:
+        assert repository.get_project_design_at("legacy-project", "2026-03-07T10:30:00+00:00") is None
     assert project["last_analysis_at"] is None
     assert project["last_exported_at"] is None
     assert project["has_analysis_snapshot"] is False
@@ -116,6 +124,26 @@ def test_repository_backfills_legacy_analysis_snapshot_into_history() -> None:
     assert len(history["analysis_runs"]) == 1
     assert history["analysis_runs"][0]["summary"]["metric_type"] == "binary"
     assert history["analysis_runs"][0]["summary"]["sample_size_per_variant"] == 100
+
+
+def test_legacy_analysis_backfill_preserves_default_run_across_restart(tmp_path) -> None:
+    database = str(tmp_path / "legacy.sqlite3")
+    repository = ProjectRepository(database)
+    project_id = repository.create_project({"project": {"project_name": "Legacy analysis"}})["id"]
+    timestamp = "2026-03-07T10:00:00+00:00"
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO analysis_runs (id, project_id, analysis_json, created_at) VALUES (?, ?, ?, ?)",
+            [(run_id, project_id, "{}", timestamp) for run_id in ("run-a", "run-z")],
+        )
+        connection.execute(
+            "UPDATE projects SET last_analysis_json = '{}', last_analysis_at = ? WHERE id = ?",
+            (timestamp, project_id),
+        )
+    assert repository.get_latest_analysis_run(project_id)["id"] == "run-z"
+    reopened = ProjectRepository(database)
+    assert reopened.get_project(project_id)["last_analysis_run_id"] == "run-z"
+    assert reopened.get_latest_analysis_run(project_id)["id"] == "run-z"
 
 
 def test_repository_migrates_api_keys_table_and_audit_key_id_column() -> None:
@@ -399,6 +427,99 @@ def test_repository_normalizes_legacy_guardrail_metric_strings_for_workspace_exp
     assert bundle["project_revisions"][0]["payload"]["metrics"]["guardrail_metrics"] == expected_guardrails
 
 
+@pytest.mark.parametrize("operation", ["create", "update"])
+def test_project_save_returns_its_own_revision(tmp_path, monkeypatch, operation):
+    path = str(tmp_path / "project-saves.sqlite3")
+    repository = ProjectRepository(path)
+    other_client = ProjectRepository(path)
+    first_payload = {"project": {"project_name": "First save"}}
+    second_payload = {"project": {"project_name": "Second save"}}
+    if operation == "update":
+        original = repository.create_project({"project": {"project_name": "Original"}})
+    transaction = repository._backend._transaction
+
+    @contextmanager
+    def save_again_after_commit():
+        with transaction() as connection:
+            yield connection
+        scoped.setattr(repository._backend, "_transaction", transaction)
+        persisted, = other_client.list_projects()
+        other_client.update_project(persisted["id"], second_payload)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(repository._backend, "_transaction", save_again_after_commit)
+        if operation == "create":
+            response = repository.create_project(first_payload)
+        else:
+            response = repository.update_project(original["id"], first_payload)
+
+    assert response["payload"] == first_payload
+    assert response["revision_count"] == (1 if operation == "create" else 2)
+    current = other_client.get_project(response["id"])
+    assert current["payload"] == second_payload
+    assert current["revision_count"] == response["revision_count"] + 1
+
+
+def test_record_analysis_returns_the_run_from_its_own_write(tmp_path, monkeypatch):
+    repository = ProjectRepository(str(tmp_path / "two-runs.sqlite3"))
+    project = repository.create_project({"project": {"project_name": "Two runs"}})
+    project_id = project["id"]
+    backend = repository._backend
+    transaction = backend._transaction
+    second_record = None
+
+    @contextmanager
+    def write_second_run_after_commit():
+        nonlocal second_record
+        with transaction() as connection:
+            yield connection
+        # Another client commits a new run between the first commit and its response.
+        monkeypatch.setattr(backend, "_transaction", transaction)
+        second_record = repository.record_analysis(project_id, {"report": {"executive_summary": "Second"}})
+
+    monkeypatch.setattr(backend, "_transaction", write_second_run_after_commit)
+    first_record = repository.record_analysis(project_id, {"report": {"executive_summary": "First"}})
+
+    history = repository.get_project_history(project_id)
+    summaries = {run["id"]: run["analysis"]["report"]["executive_summary"] for run in history["analysis_runs"]}
+    assert summaries[first_record["last_analysis_run_id"]] == "First"
+    assert summaries[second_record["last_analysis_run_id"]] == "Second"
+
+
+@pytest.mark.parametrize("operation", ["analysis", "export"])
+def test_archiving_before_a_history_write_leaves_no_event(tmp_path, monkeypatch, operation):
+    path = str(tmp_path / "archive-before-write.sqlite3")
+    repository = ProjectRepository(path)
+    other_client = ProjectRepository(path)
+    project_id = repository.create_project({"project": {"project_name": "Archived design"}})["id"]
+    transaction = repository._backend._transaction
+
+    @contextmanager
+    def archive_before_first_write():
+        with transaction() as connection:
+            def execute(sql, *args):
+                if sql.lstrip().startswith(("INSERT", "UPDATE")) and not archived:
+                    archived.append(other_client.archive_project(project_id))
+                return connection.execute(sql, *args)
+
+            yield SimpleNamespace(execute=execute)
+
+    archived = []
+    with monkeypatch.context() as scoped:
+        scoped.setattr(repository._backend, "_transaction", archive_before_first_write)
+        with pytest.raises(ApiError) as failure:
+            if operation == "analysis":
+                repository.record_analysis(project_id, {"report": {"executive_summary": "Late"}})
+            else:
+                repository.record_export(project_id, "markdown")
+
+    assert archived[0]["archived"]
+    assert failure.value.error_code == "project_archived"
+    repository.restore_project(project_id)
+    history = repository.get_project_history(project_id)
+    assert history["analysis_total"] == history["export_total"] == 0
+
+
 def test_repository_records_analysis_and_export_history() -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
     temp_dir.mkdir(exist_ok=True)
@@ -461,6 +582,63 @@ def test_repository_records_analysis_and_export_history() -> None:
     assert history["analysis_runs"][0]["summary"]["warnings_count"] == 1
     assert history["export_events"][0]["format"] == "markdown"
     assert history["export_events"][0]["analysis_run_id"] is None
+
+
+def test_export_timestamp_follows_history_when_writes_commit_out_of_order(tmp_path, monkeypatch):
+    path = str(tmp_path / "out-of-order-exports.sqlite3")
+    repository = ProjectRepository(path)
+    other_client = ProjectRepository(path)
+    project_id = repository.create_project({"project": {"project_name": "Checkout redesign"}})["id"]
+    run_id = repository.record_analysis(project_id, {})["last_analysis_run_id"]
+    earlier = datetime(2026, 1, 1, 12, 0, 0, 100, tzinfo=UTC)
+    later = earlier.replace(microsecond=200)
+    times = iter([earlier, later])
+    transaction = repository._backend._transaction
+
+    @contextmanager
+    def commit_later_export_first():
+        other_client.record_export(project_id, "pdf", run_id)
+        with transaction() as connection:
+            yield connection
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(projects_module, "datetime", SimpleNamespace(now=lambda _: next(times)))
+        scoped.setattr(repository._backend, "_transaction", commit_later_export_first)
+        recorded = repository.record_export(project_id, "markdown")
+
+    history = repository.get_project_history(project_id)["export_events"]
+    assert [(row["format"], row["created_at"], row["analysis_run_id"]) for row in history] == [
+        ("pdf", later.isoformat(), run_id),
+        ("markdown", earlier.isoformat(), None),
+    ]
+    assert recorded["last_exported_at"] == history[0]["created_at"]
+    assert repository.get_project(project_id)["last_exported_at"] == history[0]["created_at"]
+
+
+def test_export_timestamp_follows_newer_restored_history(tmp_path, monkeypatch):
+    repository = ProjectRepository(str(tmp_path / "restored-exports.sqlite3"))
+    earlier = datetime(2026, 1, 1, 12, tzinfo=UTC)
+    later = earlier.replace(day=3).isoformat()
+    repository.import_workspace({
+        "schema_version": 1,
+        "projects": [{
+            "id": "source", "project_name": "Restored checkout", "created_at": earlier.isoformat(),
+            "updated_at": earlier.isoformat(), "last_exported_at": earlier.isoformat(),
+            "payload": {"project": {"project_name": "Restored checkout"}},
+        }],
+        "export_events": [{"id": "restored-export", "project_id": "source", "format": "pdf", "created_at": later}],
+    })
+    project_id = repository.list_projects()[0]["id"]
+    current = earlier.replace(day=2)
+    monkeypatch.setattr(projects_module, "datetime", SimpleNamespace(now=lambda _: current))
+    recorded = repository.record_export(project_id, "markdown")
+
+    history = repository.get_project_history(project_id)["export_events"]
+    assert [(row["format"], row["created_at"]) for row in history] == [
+        ("pdf", later), ("markdown", current.isoformat()),
+    ]
+    assert recorded["last_exported_at"] == history[0]["created_at"]
+    assert repository.get_project(project_id)["last_exported_at"] == history[0]["created_at"]
 
 
 def test_repository_records_project_revisions_for_create_update_and_history() -> None:

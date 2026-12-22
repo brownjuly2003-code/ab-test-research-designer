@@ -57,7 +57,7 @@ It combines:
 
 ## Project status
 
-This snapshot is the experimental Trialmark prerelease `trialmark-preview-2026-11-29.1`.
+This snapshot is the experimental Trialmark prerelease `trialmark-preview-2026-12-22.1`.
 The stable A/B research designer remains at [v1.3.1](https://github.com/brownjuly2003-code/ab-test-research-designer/releases/tag/v1.3.1).
 Trialmark's CLI and bundle interfaces may change. The examples use synthetic
 data and a published ASOS benchmark. External practitioner adoption has yet
@@ -674,7 +674,7 @@ Environment template:
 - optionally set `AB_WORKSPACE_SIGNING_KEY` to HMAC-sign exported workspace backups and require signed imports on that runtime
 - rate limiting and auth-failure throttling are enabled by default; tune `AB_RATE_LIMIT_*` and `AB_AUTH_FAILURE_*` for stricter or looser local behavior
 - request body guards are enabled by default; tune `AB_MAX_REQUEST_BODY_BYTES` and `AB_MAX_WORKSPACE_BODY_BYTES` if you expect unusually large workspace bundles
-- when the backend is protected, paste the token into the frontend "API session token" field; it stays only in the current browser session and is not baked into the build
+- when the backend is protected, open `/?admin=1`, select **System**, and paste your token into **API session token**. The token stays in this browser tab. The URL controls sidebar visibility only. The backend checks permissions on every protected request.
 
 ### Backend
 
@@ -717,6 +717,19 @@ Vite default:
 ```text
 http://127.0.0.1:5173
 ```
+
+### Keeping a copy of a draft
+
+If the wizard warns that autosave is off or a write failed, select
+**Export draft JSON** before you reload or leave the page. The download
+contains the current form, including unfinished traffic weights. Use
+**Import draft JSON** to resume editing it.
+
+If the browser already holds a draft from an unsupported version, the wizard
+leaves it in place. The download only covers the form on screen. Follow the
+[draft recovery steps](docs/RUNBOOK.md#browser-draft-recovery) to preserve both
+copies. Use a [workspace backup](docs/RUNBOOK.md#workspace-backup-and-restore)
+for saved projects and their history.
 
 ## Public API access
 
@@ -767,22 +780,47 @@ curl -X POST http://127.0.0.1:8008/api/v1/webhooks/WEBHOOK_ID/test \
 
 Generic endpoints receive JSON plus `X-AB-Signature: sha256=...`; Slack subscriptions receive an incoming-webhook payload without signature validation.
 
-For the two-way Slack App, create an app from `slack/app-manifest.yml`, set `AB_SLACK_CLIENT_ID`, `AB_SLACK_CLIENT_SECRET`, and `AB_SLACK_SIGNING_SECRET`, then open `/slack/install`. The app exposes `/ab-test projects`, `/ab-test status <project_id>`, and `/ab-test run <project_id>`.
+For the two-way Slack App, create an app from `slack/app-manifest.yml`, set `AB_SLACK_CLIENT_ID`, `AB_SLACK_CLIENT_SECRET`, and `AB_SLACK_SIGNING_SECRET`, then open `/slack/install`. Use `/ab-test projects` to find project IDs and `/ab-test status <project_id>` to see a summary of the saved analysis. `/ab-test run <project_id>` directs you to **Review → Run analysis** in the web app.
 
 ## Languages
 
-The **legacy** UI ships with seven locales: **English** (default), **Russian**, **German**, **Spanish**, **French**, **Simplified Chinese**, and **Arabic**. Pick a language from the header switcher (the choice persists to `localStorage` under `ab-test:language`) or set `?lang=fr` on the URL to override auto-detection. Arabic also switches the document into `dir="rtl"` so the shell, panels, toasts, and warning callouts follow the reading direction automatically. The experimental evidence Workbench is English-only.
+The **legacy** UI supports English, Russian, German, Spanish, French,
+Simplified Chinese and Arabic. Arabic uses right-to-left layout. The
+experimental evidence Workbench is English-only.
+
+A nonempty `lang` in the URL takes priority. For example, `?lang=fr-CA`
+selects French and an unsupported value such as `?lang=it` selects English.
+If `lang` is absent or empty, the app checks `ab-test:language` in local
+storage, then the browser's language preferences, then defaults to English.
+Regional tags use their primary language.
+
+The app remembers a successful selection, including a URL override, when
+local storage is available. Use the header selector to change languages.
+Remove `lang` from the URL to use the saved choice on the next visit.
+
+If the selected translation fails to load on startup, the app tries English.
+If neither file loads, use **Try again**. A failed switch after startup
+keeps the current language and saved preference.
 
 The backend honors the `Accept-Language` header on export endpoints and localizes the markdown/HTML report headers plus warning and risk strings. Regional tags fall back to their primary language: `fr-CA` -> `fr`, `de-AT` -> `de`, `es-MX` -> `es`, `zh-CN` / `zh-TW` -> `zh`, `ar-SA` / `ar-EG` -> `ar`, and unsupported locales fall back to `en`.
 
+Run both requests from the repository root with the local server on port 8008.
+The first creates a report from the sample project. The second returns German
+Markdown in the JSON `content` field. If the server requires a token, include
+an `Authorization: Bearer <token>` header in both requests.
+
 ```bash
-curl -X POST http://127.0.0.1:8008/api/v1/export/markdown \
-  -H "Accept-Language: de" \
+curl --fail --silent --show-error http://127.0.0.1:8008/api/v1/design \
   -H "Content-Type: application/json" \
-  -d @docs/demo/sample-report.json
+  -H "Accept-Language: de" \
+  --data-binary @docs/demo/sample-project.json |
+curl --fail --silent --show-error http://127.0.0.1:8008/api/v1/export/markdown \
+  -H "Content-Type: application/json" \
+  -H "Accept-Language: de" \
+  --data-binary @-
 ```
 
-Unsupported locales fall back to English. For instructions on adding another locale, see [docs/RUNBOOK.md#adding-a-new-locale](docs/RUNBOOK.md).
+See [Adding a new locale](docs/RUNBOOK.md#adding-a-new-locale) for the translation workflow.
 
 ## Docker
 
@@ -799,71 +837,74 @@ instead. Compose requires this exact commit to stamp `BUILD_INFO.json`.
 docker compose up --build
 ```
 
+Open [the local app](http://127.0.0.1:8008). The examples below use a
+POSIX shell. In PowerShell, set variables with `$env:NAME = 'value'`.
+
 Secure local container mode:
 
 ```bash
-set AB_API_TOKEN=your-secret-token
+export AB_API_TOKEN='your-secret-token'
 docker compose up --build
 ```
 
 Dual-token container mode:
 
 ```bash
-set AB_API_TOKEN=write-secret-token
-set AB_READONLY_API_TOKEN=readonly-secret-token
+export AB_API_TOKEN='write-secret-token'
+export AB_READONLY_API_TOKEN='readonly-secret-token'
 docker compose up --build
 ```
 
 Signed-backup container mode:
 
 ```bash
-set AB_WORKSPACE_SIGNING_KEY=replace-with-a-long-random-secret
+export AB_WORKSPACE_SIGNING_KEY='replace-with-a-long-random-secret'
 docker compose up --build
 ```
 
-Secure Docker verification:
+To include the isolated Compose check in the verification pipeline, select a
+local Docker context and run
 
 ```bash
-cmd /c scripts\verify_all.cmd --with-docker
+python scripts/verify_all.py --with-docker
 ```
 
-Non-destructive Docker verification:
+To run just the Compose check and leave its temporary stack running for
+debugging, use the following command. The verifier prints the loopback URL
+and cleanup command. See the [runbook](docs/RUNBOOK.md#full-verification).
 
 ```bash
 python scripts/verify_docker_compose.py --preserve
 ```
 
-Image publish, registry tagging, rollback, and runtime verification details: [docs/DEPLOY.md](docs/DEPLOY.md)
-
-Then open:
-
-```text
-http://127.0.0.1:8008
-```
+See the [deployment guide](docs/DEPLOY.md) for registry tags, rollback and runtime checks.
 
 ## Verification
 
-Full local pipeline:
+Run the full local pipeline from the repository root.
 
 ```bash
-cmd /c scripts\verify_all.cmd
+python scripts/verify_all.py
 ```
 
-Useful variants:
+On Windows, `cmd /c scripts\verify_all.cmd` accepts the same options.
 
-- `cmd /c scripts\verify_all.cmd --skip-smoke`
-- `cmd /c scripts\verify_all.cmd --skip-build`
-- `cmd /c scripts\verify_all.cmd --with-e2e`
-- `cmd /c scripts\verify_all.cmd --with-e2e --with-lighthouse`
-- `cmd /c scripts\verify_all.cmd --with-docker`
-- `cmd /c scripts\verify_all.cmd --with-docker-preserve`
+- `--skip-smoke` skips the browser smoke test.
+- `--skip-build` reuses an existing frontend build for browser checks.
+- `--with-e2e` runs the Playwright suite.
+- `--with-lighthouse` audits the production build in Chrome.
+- `--with-docker` runs the Docker Compose verification.
+- `--with-docker-preserve` keeps the temporary verification stack for debugging.
 
 The verify pipeline exercises both checksum-only and signed workspace backup roundtrips.
 It also covers rate limiting, auth-throttle, request-size enforcement, and workspace checksum/signature regressions through backend tests.
 
 The JSON bundle carries project definitions, analyses, export history and revisions. For a running experiment's assignments, conversions and saved monitoring plan, use a [database backup](docs/PRODUCTION.md#retention-and-backup).
 
-Workspace backup roundtrip drill:
+To rehearse a restore, generate a sample workspace with two projects, three
+revisions, one analysis and a linked export. The script verifies a restore and
+writes `workspace-backup.json` in the reported artifact directory. You can also
+[validate and import the file through the API](docs/RUNBOOK.md#workspace-backup-and-restore).
 
 ```bash
 python scripts/verify_workspace_backup.py --fixture
@@ -872,7 +913,7 @@ python scripts/verify_workspace_backup.py --fixture
 Signed workspace backup roundtrip drill:
 
 ```bash
-set AB_WORKSPACE_SIGNING_KEY=replace-with-a-long-random-secret
+export AB_WORKSPACE_SIGNING_KEY='replace-with-a-long-random-secret'
 python scripts/verify_workspace_backup.py --fixture
 ```
 
@@ -887,32 +928,45 @@ The backend pytest suite also includes an in-repo p95 latency guard for binary a
 Browser E2E:
 
 ```bash
-cd app/frontend
-npm run test:e2e
+npm --prefix app/frontend run test:e2e
 ```
 
-This command builds the frontend if needed and runs Playwright against a temporary backend-served build on a free local port.
+The runner builds the frontend by default. Add `-- --skip-build` to reuse
+the current build. Regular and admin tests run against separate local backends
+with their own ports, SQLite databases and artifact directories. Find the logs
+and Playwright output under `archive/e2e-runs/`.
+The default limit for Playwright is 20 minutes. See the
+[runbook](docs/RUNBOOK.md#full-verification) to change it.
 
 ## Lighthouse
 
-Build the frontend, start the backend-served dist on port `4174`, and run Lighthouse CI:
+With Chrome installed, build the frontend and run three desktop audits.
 
 ```bash
 npm --prefix app/frontend run build
 python scripts/run_lighthouse_ci.py
 ```
 
-To include Lighthouse in the full local verification flow:
+The runner starts a temporary backend on `127.0.0.1:4174`. Add `--port 0` to
+select a free port. The runner ignores inherited `AB_*` and `LHCI_*` settings.
+Set `CHROME_PATH` if Chrome is outside the usual installation directories.
+The first run may download the pinned Lighthouse CI package through `npx`.
+
+Reports stay on disk in `.lighthouseci/`. Open an HTML report or find the
+representative run in `.lighthouseci/manifest.json`. The GitHub workflow
+archives this directory and uses the representative score for the badge.
+
+To include Lighthouse and Playwright in the full local verification, run
 
 ```bash
-cmd /c scripts\verify_all.cmd --with-e2e --with-lighthouse
+python scripts/verify_all.py --with-e2e --with-lighthouse
 ```
 
-Current Lighthouse thresholds stay strict for accessibility and advisory for other categories:
+Accessibility and best practices can fail the check. Performance and SEO trigger warnings.
 
 - performance `>= 0.85` (`warn`)
 - accessibility `>= 0.90` (`error`)
-- best-practices `>= 0.90` (`warn`)
+- best-practices `>= 0.90` (`error`)
 - seo `>= 0.80` (`warn`)
 
 ## Documentation
@@ -934,9 +988,7 @@ Use the [documentation map](docs/README.md) to choose the right track.
 - frontend API contracts are generated from FastAPI OpenAPI into `app/frontend/src/lib/generated/api-contract.ts`
 - TypeScript strict mode is enabled
 - pytest cache artifacts are disabled via `pytest.ini`
-- the smoke script updates `docs/demo/` screenshots from a real browser flow
-- the smoke flow now verifies the sample import payload before refreshing screenshots
-- the Playwright E2E command builds the frontend if needed, starts a temporary backend-served frontend on a free local port, and cleans it up through `scripts/run_frontend_e2e.py`
+- the verification pipeline saves browser smoke screenshots under `archive/smoke-runs/`. Run `python scripts/run_local_smoke.py` separately to refresh the examples in `docs/demo/`.
 - LLM adapter timeout/retry behavior can be tuned through `.env.example`
 - SQLite busy timeout, journal mode, synchronous mode, and backend log format are configurable through `.env.example`
 - optional write-token auth is available through `AB_API_TOKEN`; the frontend can send it as a browser-session token without baking it into the build

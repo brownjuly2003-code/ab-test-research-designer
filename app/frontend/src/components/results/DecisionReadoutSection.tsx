@@ -2,12 +2,14 @@ import { useState } from "react";
 
 import { t } from "../../i18n";
 import type { DecisionReadoutResponse, DecisionReason } from "../../lib/api";
-import { formatPValue } from "../../lib/formatNumber";
-import { useAnalysisStore } from "../../stores/analysisStore";
-import { useProjectStore } from "../../stores/projectStore";
-import Icon from "../Icon";
+import { formatNonzeroFixed } from "../../lib/formatNumber";
+import ExperimentResultCard from "./ExperimentResultCard";
+import { SRM_THRESHOLD } from "./experimentResultValidation";
 import { formatEffect } from "./formatEffect";
-import { fetchExperimentResult, formatCappedProbabilityPercent, formatSampleProgress, getDisplayedAnalysis } from "./resultsShared";
+import {
+  comparisonPValue, decimalLabel, formatCappedProbabilityPercent, formatSampleProgress, percentLabel
+} from "./resultsShared";
+import { useDisplayedExperiment, useExperimentResult } from "./useExperimentResult";
 
 type Verdict = DecisionReadoutResponse["verdict"];
 type CopyAttempt = {
@@ -23,19 +25,12 @@ const VERDICT_COLORS: Record<Verdict, { accent: string; tint: string }> = {
   no_ship: { accent: "var(--color-danger)", tint: "var(--color-danger-light)" }
 };
 
-function formatNumber(value: number | null | undefined, digits = 4): string {
-  if (value == null) {
-    return "—";
-  }
-  return value.toFixed(digits);
-}
-
 function formatSignedPercent(value: number | null | undefined): string {
   // observed_effect_relative is already a percentage number (e.g. 20.0 -> "+20.00%").
   if (value == null) {
     return "—";
   }
-  return `${value > 0 ? "+" : ""}${value.toFixed(2)}%`;
+  return `${value > 0 ? "+" : ""}${percentLabel(formatNonzeroFixed(value, 2))}`;
 }
 
 function assessmentNote(readout: DecisionReadoutResponse): string | undefined {
@@ -48,45 +43,20 @@ function policySourceLabel(source: string): string {
   return source;
 }
 
-export default function DecisionReadoutSection() {
-  const analysisResult = useAnalysisStore((state) => state.analysisResult);
-  const resultsProjectId = useAnalysisStore((state) => state.resultsProjectId);
-  const selectedHistoryAnalysis = useProjectStore((state) => state.selectedHistoryRun?.analysis ?? null);
-  const selectedHistoryProjectId = useProjectStore((state) => state.selectedHistoryRun?.project_id ?? null);
-  const activeProjectId = useProjectStore((state) => state.activeProjectId);
-
-  const displayedAnalysis = getDisplayedAnalysis(selectedHistoryAnalysis, analysisResult);
-  if (!displayedAnalysis?.report) {
-    return null;
-  }
-  const experimentId = selectedHistoryProjectId ?? resultsProjectId ?? activeProjectId;
-  const variantNames = displayedAnalysis.report.experiment_design?.variants.map((variant) => variant.name) ?? [];
-  return <DecisionReadoutCard key={experimentId ?? undefined} experimentId={experimentId} variantNames={variantNames} />;
+export default function DecisionReadoutSection({ probing = false }: { probing?: boolean }) {
+  const experiment = useDisplayedExperiment();
+  return experiment && <DecisionReadoutCard key={experiment.experimentId} {...experiment} probing={probing} />;
 }
 
-function DecisionReadoutCard({ experimentId, variantNames }: { experimentId: string | null; variantNames: string[] }) {
-  const [decision, setDecision] = useState<DecisionReadoutResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+function DecisionReadoutCard({ experimentId, variantNames, probing }: {
+  experimentId: string | null; variantNames: string[]; probing: boolean;
+}) {
+  const state = useExperimentResult(
+    experimentId, "decision", t("results.decision.serviceUnavailable"), probing
+  );
+  const decision = state.result;
   const [copyAttempt, setCopyAttempt] = useState<CopyAttempt | null>(null);
   const metricType = decision?.policy?.metric_type;
-
-  async function refresh(): Promise<void> {
-    if (!experimentId) {
-      return;
-    }
-    setLoading(true);
-    setError("");
-    setCopyAttempt(null);
-    try {
-      setDecision(await fetchExperimentResult(experimentId, "decision", t("results.decision.serviceUnavailable")));
-    } catch (requestError) {
-      setDecision(null);
-      setError(requestError instanceof Error ? requestError.message : t("results.decision.serviceUnavailable"));
-    } finally {
-      setLoading(false);
-    }
-  }
 
   function armName(arm: number): string {
     return variantNames[arm] ?? `#${arm + 1}`;
@@ -95,7 +65,9 @@ function DecisionReadoutCard({ experimentId, variantNames }: { experimentId: str
   function renderReason(kind: "reason" | "blocker", item: DecisionReason): string {
     const params = item.params ?? {};
     const arm = params.arm != null ? armName(Number(params.arm)) : "";
-    const p = formatPValue(params.p_value as number | undefined, "comparison");
+    // Older decision responses rounded a detected SRM's p-value up to the threshold.
+    const p = item.code === "srm_mismatch" && params.p_value === SRM_THRESHOLD
+      ? decimalLabel(`< ${SRM_THRESHOLD}`) : comparisonPValue(params.p_value as number | undefined);
     if (kind === "reason" && (item.code === "significant_win" || item.code === "significant_loss")
         && params.effect_relative == null) {
       if (typeof params.effect_absolute === "number") {
@@ -112,6 +84,8 @@ function DecisionReadoutCard({ experimentId, variantNames }: { experimentId: str
         metric: params.metric, arms: params.arms.map(armName)
       });
     }
+    // The threshold must stay exact, and each bound must stay on its original side of it.
+    const mwe = params.mwe as number | undefined;
     return t(`results.decision.${kind}.${item.code}`, {
       arm,
       floor: params.floor == null ? "" : String(params.floor),
@@ -120,9 +94,9 @@ function DecisionReadoutCard({ experimentId, variantNames }: { experimentId: str
       probability: formatCappedProbabilityPercent(params.probability as number | undefined),
       threshold: formatCappedProbabilityPercent(params.probability_threshold as number | undefined),
       fraction: formatSampleProgress(params.information_fraction as number | undefined),
-      mwe: formatEffect(params.mwe as number | undefined, metricType, "percentagePoints"),
-      ci_lower: formatEffect(params.ci_lower as number | undefined, metricType, "percentagePoints"),
-      ci_upper: formatEffect(params.ci_upper as number | undefined, metricType, "percentagePoints"),
+      mwe: formatEffect(mwe, metricType, "percentagePoints", mwe),
+      ci_lower: formatEffect(params.ci_lower as number | undefined, metricType, "percentagePoints", mwe),
+      ci_upper: formatEffect(params.ci_upper as number | undefined, metricType, "percentagePoints", mwe),
       metric: params.metric != null ? String(params.metric) : ""
     });
   }
@@ -180,27 +154,12 @@ function DecisionReadoutCard({ experimentId, variantNames }: { experimentId: str
   const copyStatus = copyAttempt?.readout === decision ? copyAttempt.status : null;
   const blockers = decision?.blockers ?? [];
   const reasons = decision?.reasons ?? [];
+  const policyMwe = decision?.policy?.minimum_worthwhile_effect;
 
   return (
-    <div className="card">
-      <h3>{t("results.decision.title")}</h3>
-      <p className="muted">{t("results.decision.description")}</p>
-
-      {experimentId ? (
-        <div className="actions" style={{ marginTop: "var(--space-4)" }}>
-          <button className="btn secondary" type="button" onClick={() => void refresh()} disabled={loading}>
-            {loading ? t("results.decision.refreshing") : t("results.decision.refresh")}
-          </button>
-        </div>
-      ) : (
-        <div className="callout" style={{ marginTop: "var(--space-4)" }}>
-          <Icon name="info" className="icon icon-inline" />
-          <span>{t("results.decision.saveFirst")}</span>
-        </div>
-      )}
-
-      {error ? <div className="error">{error}</div> : null}
-
+    <ExperimentResultCard
+      section="decision" experimentId={experimentId} state={state} beforeRefresh={() => setCopyAttempt(null)}
+    >
       {decision && verdictColors ? (
         <div style={{ marginTop: "var(--space-4)", display: "grid", gap: "var(--space-3)" }}>
           {decision.policy ? (
@@ -209,11 +168,10 @@ function DecisionReadoutCard({ experimentId, variantNames }: { experimentId: str
               <span className="muted">
                 {t("results.decision.policyVersion", { version: decision.policy.version })}
               </span>
-              {decision.policy.require_practical_evidence &&
-              decision.policy.minimum_worthwhile_effect != null ? (
+              {decision.policy.require_practical_evidence && policyMwe != null ? (
                 <span>
                   {t("results.decision.policyMwe", {
-                    mwe: formatEffect(decision.policy.minimum_worthwhile_effect, metricType, "percentagePoints"),
+                    mwe: formatEffect(policyMwe, metricType, "percentagePoints", policyMwe),
                     source: policySourceLabel(decision.policy.mwe_source)
                   })}
                 </span>
@@ -223,7 +181,7 @@ function DecisionReadoutCard({ experimentId, variantNames }: { experimentId: str
               {decision.policy.planned_power != null ? (
                 <span className="muted">
                   {t("results.decision.policyPlannedPower", {
-                    power: formatNumber(decision.policy.planned_power, 2)
+                    power: decimalLabel(String(decision.policy.planned_power))
                   })}
                 </span>
               ) : null}
@@ -299,6 +257,6 @@ function DecisionReadoutCard({ experimentId, variantNames }: { experimentId: str
           </div>
         </div>
       ) : null}
-    </div>
+    </ExperimentResultCard>
   );
 }

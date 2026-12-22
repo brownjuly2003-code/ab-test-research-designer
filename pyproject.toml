@@ -48,6 +48,7 @@ namespaces = true
 [tool.setuptools.package-data]
 "app.backend.app.evidence" = ["contracts/schemas/**/*.json"]
 "app.backend.app.i18n" = ["*.json"]
+"app.backend.app.services.fonts" = ["NotoSansDevanagari-Regular.ttf", "NotoSansDevanagari-Bold.ttf", "OFL.txt"]
 "app.backend.templates" = ["*.yaml"]
 
 [tool.setuptools.exclude-package-data]

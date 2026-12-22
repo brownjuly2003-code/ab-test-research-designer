@@ -72,6 +72,17 @@ def _run_cli(arguments: list[str], environment: dict[str, str]) -> dict[str, Any
     return cast(dict[str, Any], result)
 
 
+def _verify_archive(archive: Path) -> dict[str, Any]:
+    # The CLI's strict offline policy is verify_bundle's default. Reuse the
+    # verifier for both archives and the two mappings in this process.
+    from app.backend.app.evidence.abx import verify_bundle
+
+    result = verify_bundle(archive)
+    if result.get("valid") is not True:
+        raise ValueError(f"{archive.name} failed offline verification: {result.get('errors')}")
+    return result
+
+
 def analysis_guardrails(archive: Path) -> list[dict[str, Any]]:
     """Read recorded guardrail verdicts from a verified analysis bundle.
 
@@ -246,7 +257,7 @@ def run_export(
         ],
         environment,
     )
-    _run_cli(["verify", str(archive), "--offline", "--policy", "strict"], environment)
+    _verify_archive(archive)
     guardrails = analysis_guardrails(archive)
     artifact_names = ["synthetic.tmk", "openlineage.json", "ro-crate-metadata.json"]
     review: dict[str, Any] | None = None
@@ -261,9 +272,7 @@ def run_export(
             ],
             environment,
         )
-        decision = _run_cli(
-            ["verify", str(archive), "--offline", "--policy", "strict"], environment,
-        )
+        decision = _verify_archive(archive)
         review = {
             "verdict": "hold",
             "analysis_bundle_id": analysis["bundle_id"],
@@ -271,18 +280,12 @@ def run_export(
             "decision_archive": "decision.tmk",
         }
         artifact_names.extend(["decision.tmk", "review.md"])
-    commands = [
-        [
-            "export", "openlineage", str(archive),
-            "--out", str(output_dir / "openlineage.json"),
-        ],
-        [
-            "export", "ro-crate", str(archive),
-            "--out", str(output_dir / "ro-crate-metadata.json"),
-        ],
-    ]
-    for arguments in commands:
-        _run_cli(arguments, environment)
+    from app.backend.app.evidence.interop import export_openlineage, export_ro_crate
+
+    for name, export in (("openlineage.json", export_openlineage), ("ro-crate-metadata.json", export_ro_crate)):
+        payload = export(archive)
+        with (output_dir / name).open("xb") as stream:
+            stream.write(payload)
     if review is not None:
         _write_review_md(
             output_dir, review=review, guardrails=guardrails, export_owner=export_owner,

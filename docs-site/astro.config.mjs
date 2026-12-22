@@ -8,6 +8,8 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'AB Test Research Designer',
+      // The docs collection already provides /404 via src/content/docs/404.md.
+      disable404Route: true,
       description:
         'Static codebase docs for the AB_TEST experiment runner, statistical tests, notifier, dashboard, and deployment contracts.',
       social: [

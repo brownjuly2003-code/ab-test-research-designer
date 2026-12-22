@@ -7,7 +7,15 @@ from app.backend.app.i18n import translate
 from app.backend.app.schemas.api import ObservedResultsCount, ResultsResponse
 from app.backend.app.stats.poisson_rate import MAX_POISSON_EVENTS, poisson_rate_test
 
-from .common import _degenerate_response, _verdict
+from .common import (
+    _confidence_percent,
+    _degenerate_response,
+    _format_compared_value,
+    _format_observed_pair,
+    _format_observed_value,
+    _format_p_value_at_alpha,
+    _verdict,
+)
 
 
 def _analyze_count(obs: ObservedResultsCount | None) -> ResultsResponse:
@@ -36,46 +44,47 @@ def _analyze_count(obs: ObservedResultsCount | None) -> ResultsResponse:
 
     return ResultsResponse(
         metric_type="count",
-        observed_effect=round(rate_difference, 6),
-        observed_effect_relative=round(relative_effect, 2) if relative_effect is not None else None,
+        observed_effect=rate_difference,
+        observed_effect_relative=relative_effect,
         control_rate=None,
         treatment_rate=None,
-        ci_lower=round(result["ci_lower"], 6),
-        ci_upper=round(result["ci_upper"], 6),
-        ci_level=round(result["ci_level"], 4),
-        p_value=round(result["p_value"], 6),
-        test_statistic=round(rate_ratio, 4) if rate_ratio is not None else 0.0,
+        ci_lower=result["ci_lower"],
+        ci_upper=result["ci_upper"],
+        ci_level=result["ci_level"],
+        p_value=result["p_value"],
+        test_statistic=rate_ratio if rate_ratio is not None else 0.0,
         is_significant=is_significant,
-        power_achieved=round(result["power_achieved"], 3),
+        power_achieved=result["power_achieved"],
         verdict=_verdict(is_significant, rate_difference, obs.alpha),
-        interpretation=_interpretation_count(result, is_significant),
-        effect_size=round(rate_ratio, 4) if rate_ratio is not None else None,
+        interpretation=_interpretation_count(result, obs.alpha),
+        effect_size=rate_ratio,
         effect_size_label=translate("results.effect_size.rate_ratio"),
     )
 
 
-def _interpretation_count(result: dict[str, Any], is_significant: bool) -> str:
+def _interpretation_count(result: dict[str, Any], alpha: float) -> str:
     significance_text = translate(
         "results.significance.significant"
-        if is_significant
+        if result["is_significant"]
         else "results.significance.not_significant"
     )
+    control, treatment = _format_observed_pair(result["control_rate"], result["treatment_rate"], places=6)
     rate_ratio_text = (
-        f"{result['rate_ratio']:.4f}"
+        _format_compared_value(result["rate_ratio"], 1)
         if result["rate_ratio"] is not None
         else translate("results.count.rate_ratio_undefined")
     )
     return translate(
         "results.interpretation.count",
         {
-            "treatmentRate": f"{result['treatment_rate']:.6f}",
-            "controlRate": f"{result['control_rate']:.6f}",
+            "treatmentRate": treatment,
+            "controlRate": control,
             "rateRatio": rate_ratio_text,
-            "rateDifference": f"{result['rate_difference']:+.6f}",
-            "ciLevel": f"{result['ci_level'] * 100:.1f}",
-            "ciLower": f"{result['ci_lower']:.6f}",
-            "ciUpper": f"{result['ci_upper']:.6f}",
-            "pValue": f"{result['p_value']:.6f}",
+            "rateDifference": _format_observed_value(result["rate_difference"], signed=True, places=6),
+            "ciLevel": _confidence_percent(alpha, keep_decimal=True),
+            "ciLower": _format_observed_value(result["ci_lower"], places=6),
+            "ciUpper": _format_observed_value(result["ci_upper"], places=6),
+            "pValue": _format_p_value_at_alpha(result["p_value"], alpha),
             "significance": significance_text,
         },
     )

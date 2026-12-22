@@ -296,6 +296,31 @@ def test_sizing_exceeds_z_approximation() -> None:
     assert "82" in " ".join(plan["assumptions"])
 
 
+@pytest.mark.parametrize(("baseline", "mde", "corrected"), [
+    (0.1, 1e-15, 1.4127983521828356e36),
+    (1e-200, 10, 1.6682047995350365e203),
+    (math.nextafter(1.0, 0.0), 4e-15, 9.423656569559315e17),
+])
+def test_sizing_keeps_small_effects_in_the_continuity_correction(
+    baseline: float, mde: float, corrected: float,
+) -> None:
+    # Equal-arm pooled and alternative variances followed by CPS at 110-digit precision.
+    plan = calculate_fisher_exact_sample_size(baseline, mde, 0.05, 0.80)
+    assert plan["sample_size_per_variant"] == pytest.approx(corrected, rel=2e-15)
+    assert "Casagrande" in plan["assumptions"][0]
+
+
+def test_exact_sizing_enumerates_rare_failures_when_success_rounds_to_one() -> None:
+    baseline = 0.9090909090909091
+    delta = baseline * 0.1
+    failures = 1 - baseline
+    assert baseline + delta == 1 and failures - delta > 0
+    plan = calculate_fisher_exact_sample_size(baseline, 10, 0.05, 0.80)
+    n = plan["sample_size_per_variant"]
+    assert fisher_exact_power(failures, failures - delta, n - 1, 0.05) < 0.8
+    assert fisher_exact_power(failures, failures - delta, n, 0.05) >= 0.8
+
+
 def test_sizing_falls_back_to_cps_above_cap() -> None:
     # p0 0.05, +20% -> delta 0.01: the z seed is in the thousands, far above the enumeration cap,
     # so the Casagrande-Pike-Smith continuity-corrected formula must kick in and say so.

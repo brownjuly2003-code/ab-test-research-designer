@@ -163,9 +163,43 @@ test("keeps the topbar within narrow viewports", async ({ page }) => {
   }
 });
 
+test("includes visible header labels in accessible names in every language", async ({ page }) => {
+  await page.goto("/");
+  const header = page.getByRole("banner");
+  const language = header.getByRole("combobox");
+  const brand = header.locator("a.brand");
+  const themes = header.getByRole("group").getByRole("button");
+  await expect(themes).toHaveCount(3);
+  for (const locale of ["en", "ru", "de", "es", "fr", "zh", "ar"]) {
+    await language.selectOption(locale);
+    await expect(page.locator("html")).toHaveAttribute("lang", locale);
+    for (const part of [".brand-name", ".brand-tag"]) {
+      const name = (await brand.locator(part).innerText()).trim();
+      expect.soft(await brand.and(header.getByRole("link", { name })).count(), `${locale}: ${name}`).toBe(1);
+    }
+    for (const button of await themes.all()) {
+      const name = (await button.innerText()).trim();
+      expect.soft(await button.and(header.getByRole("button", { name })).count(), `${locale}: ${name}`).toBe(1);
+    }
+  }
+});
+
+test("serves crawler directives as text and describes the experiment planner", async ({ page, request }) => {
+  const robots = await request.get("/robots.txt");
+  expect(robots.status()).toBe(200);
+  expect.soft(robots.headers()["content-type"]).toContain("text/plain");
+  const lines = (await robots.text()).split(/\r?\n/);
+  expect.soft(lines.includes("User-agent: *")).toBe(true);
+  expect.soft(lines.includes("Disallow: /api/")).toBe(true);
+  await page.goto("/");
+  const description = await page.evaluate(
+    () => document.querySelector<HTMLMetaElement>('meta[name="description"]')?.content
+  );
+  expect(description).toMatch(/A\/B/);
+});
+
 test("keeps the landing page free of serious accessibility violations", async ({ page, request }) => {
-  // E2E backends do not enable AB_SEED_DEMO_ON_STARTUP; ensure the landing demos
-  // container is present so the named-region regression is deterministic.
+  // The smoke suite may also run against a backend without seeded demos.
   const existingDemos = await request.get("/api/v1/projects?limit=50");
   expect(existingDemos.ok()).toBeTruthy();
   const existingPayload = (await existingDemos.json()) as {

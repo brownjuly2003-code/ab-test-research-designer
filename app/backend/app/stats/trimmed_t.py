@@ -35,11 +35,13 @@ stdlib-only (the Student-t CDF / quantile come from ``stats.student_t``) and hol
 assembling the response shape lives in the service layer.
 """
 
-from math import isfinite, sqrt
-from statistics import fmean
+from math import isfinite
 from typing import Any
 
-from app.backend.app.stats.student_t import t_cdf, t_ppf, t_sf
+from app.backend.app.stats.intervals import symmetric_test_interval
+from app.backend.app.stats.resampling import common_integer_units
+from app.backend.app.stats.student_t import t_cdf, t_pdf, t_ppf, t_sf
+from app.backend.app.stats.welch import welch_standard_error_df
 
 # Conventional default trimming fraction for Yuen's test (20% from each tail — Wilcox's default).
 DEFAULT_TRIM = 0.2
@@ -54,24 +56,14 @@ def trimmed_sample(values: list[float], tail_count: int) -> list[float]:
     return sorted(values)[tail_count : len(values) - tail_count]
 
 
-def _winsorized_ssd_and_trimmed_mean(values: list[float], g: int) -> tuple[float, float]:
-    """Return ``(SSD_win, trimmed_mean)`` for one arm.
-
-    The g lowest values are pulled up to ``sorted_values[g]`` and the g highest down to
-    ``sorted_values[n−g−1]`` (Winsorization); ``SSD_win`` is the sum of squared deviations of that
-    Winsorized sample about its own mean, and the trimmed mean averages the middle ``n − 2g`` values.
-    With ``g = 0`` this collapses to the ordinary sum of squares and arithmetic mean, so the γ = 0
-    path reduces to Welch's t-test.
-    """
-    middle = trimmed_sample(values, g)
-    if middle[0] == middle[-1]:
-        # A rounded floating-point mean can otherwise give a constant sample a positive SSD.
-        return 0.0, middle[0]
-    trimmed_mean = fmean(middle)
-    winsorized = [middle[0]] * g + middle + [middle[-1]] * g
-    winsorized_mean = fmean(winsorized)
-    ssd = sum((value - winsorized_mean) ** 2 for value in winsorized)
-    return ssd, trimmed_mean
+def _trimmed_mean_variance(middle: list[int], total: int, g: int, unit: int) -> float:
+    """Yuen's SSD_win / (h·(h−1)) in units of unit², using exact Winsorized sums."""
+    h = len(middle)
+    n = h + 2 * g
+    lower, upper = middle[0], middle[-1]
+    winsor_sum = total + g * (lower + upper)
+    winsor_sum_squares = sum(x * x for x in middle) + g * (lower * lower + upper * upper)
+    return (n * winsor_sum_squares - winsor_sum**2) / (n * h * (h - 1) * unit**2)
 
 
 def trimmed_means_t_test(
@@ -112,33 +104,30 @@ def trimmed_means_t_test(
         # Too few untrimmed observations to estimate the variance of a trimmed mean.
         return None
 
-    ssd_control, mean_control = _winsorized_ssd_and_trimmed_mean(control, g_control)
-    ssd_treatment, mean_treatment = _winsorized_ssd_and_trimmed_mean(treatment, g_treatment)
-
-    # Squared standard error of each trimmed mean (Yuen 1974): SSD_win / (h·(h−1)).
-    d_control = ssd_control / (h_control * (h_control - 1))
-    d_treatment = ssd_treatment / (h_treatment * (h_treatment - 1))
-    se_squared = d_control + d_treatment
-
-    effect = mean_treatment - mean_control
-    if se_squared <= 0:
-        # Both arms have zero Winsorized variance: a parametric location test is not evaluable.
-        return None
-
-    standard_error = sqrt(se_squared)
-    test_statistic = effect / standard_error
-
-    # Welch–Satterthwaite degrees of freedom on the per-arm trimmed variance terms.
-    degrees_of_freedom = (se_squared**2) / (
-        (d_control**2) / (h_control - 1) + (d_treatment**2) / (h_treatment - 1)
+    retained, denominator = common_integer_units(
+        trimmed_sample(control, g_control) + trimmed_sample(treatment, g_treatment)
     )
-
+    control_units, treatment_units = retained[:h_control], retained[h_control:]
+    spread = max(control_units[-1] - control_units[0], treatment_units[-1] - treatment_units[0])
+    if spread == 0:
+        return None
+    # A binary unit at most half the span stays representable even for opposite float extremes.
+    unit = 1 << max(0, spread.bit_length() - 2)
+    control_sum, treatment_sum = sum(control_units), sum(treatment_units)
+    standard_error, degrees_of_freedom = welch_standard_error_df(
+        _trimmed_mean_variance(control_units, control_sum, g_control, unit), h_control,
+        _trimmed_mean_variance(treatment_units, treatment_sum, g_treatment, unit), h_treatment,
+    )
+    difference = treatment_sum * h_control - control_sum * h_treatment
+    scaled_effect = difference / (h_control * h_treatment * unit)
+    test_statistic = scaled_effect / standard_error
     p_value = _bounded_probability(2.0 * t_sf(abs(test_statistic), degrees_of_freedom))
 
-    t_critical = t_ppf(1.0 - alpha / 2.0, degrees_of_freedom)
-    margin = t_critical * standard_error
-    ci_lower = effect - margin
-    ci_upper = effect + margin
+    t_critical = -t_ppf(alpha / 2.0, degrees_of_freedom)
+    scaled_lower, scaled_upper = symmetric_test_interval(
+        scaled_effect, standard_error, t_critical, p_value, alpha, lambda t: t_pdf(t, degrees_of_freedom),
+    )
+    original_unit = unit / denominator
 
     # Asymptotic achieved power (descriptive): probability the two-sided test rejects given a
     # non-centrality equal to the observed |t|, approximating the non-central t by a shifted central t
@@ -150,14 +139,14 @@ def trimmed_means_t_test(
 
     return {
         "trim": trim,
-        "control_trimmed_mean": mean_control,
-        "treatment_trimmed_mean": mean_treatment,
+        "control_trimmed_mean": control_sum / (h_control * denominator),
+        "treatment_trimmed_mean": treatment_sum / (h_treatment * denominator),
         "control_effective_n": h_control,
         "treatment_effective_n": h_treatment,
-        "observed_diff": effect,
+        "observed_diff": difference / (h_control * h_treatment * denominator),
         "p_value": p_value,
-        "ci_lower": ci_lower,
-        "ci_upper": ci_upper,
+        "ci_lower": scaled_lower * original_unit,
+        "ci_upper": scaled_upper * original_unit,
         "ci_level": 1.0 - alpha,
         "test_statistic": test_statistic,
         "degrees_of_freedom": degrees_of_freedom,

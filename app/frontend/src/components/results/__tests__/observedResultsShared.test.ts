@@ -22,6 +22,18 @@ function emptyState(): ActualResultsState {
   return buildActualResultsState("continuous", 0.05, null);
 }
 
+it("restores the API default alpha for a saved request that omitted it", () => {
+  const binary = buildActualResultsState("binary", 0.08, {
+    metric_type: "binary", binary: { control_users: 100, control_conversions: 10, treatment_users: 100, treatment_conversions: 13 }
+  });
+  const continuous = buildActualResultsState("continuous", 0.08, {
+    metric_type: "continuous", continuous: { control_mean: 0, control_std: 1, control_n: 2, treatment_mean: 4, treatment_std: 1, treatment_n: 2 }
+  });
+  expect(binary.binary.alpha).toBe("0.05");
+  expect(continuous.continuous.alpha).toBe("0.05");
+  expect(buildActualResultsState("continuous", 0.08, null).continuous.alpha).toBe("0.08");
+});
+
 describe("resolveObservedMetricType", () => {
   it("passes continuous plans through unchanged", () => {
     expect(resolveObservedMetricType("continuous")).toBe("continuous");

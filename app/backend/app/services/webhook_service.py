@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 import httpx
 
 from app.backend.app.errors import ApiError
+from app.backend.app.slack.blocks import escape_slack_text
 
 if TYPE_CHECKING:
     from app.backend.app.repository import ProjectRepository
@@ -369,7 +370,7 @@ class WebhookService:
         project_name = audit_event.get("project_name")
         key_id = audit_event.get("key_id")
         if project_name:
-            return f"Audit event `{audit_event['action']}` for project *{project_name}*."
+            return f"Audit event `{audit_event['action']}` for project *{escape_slack_text(project_name)}*."
         if key_id:
             return f"Audit event `{audit_event['action']}` for key `{key_id}`."
         return f"Audit event `{audit_event['action']}` was recorded."

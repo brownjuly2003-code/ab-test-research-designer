@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 
 import { act } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import DecisionReadoutSection from "../DecisionReadoutSection";
+import LiveStatsSection from "../LiveStatsSection";
+import i18n, { t } from "../../../i18n";
 import { click, findButton, flushEffects, mockBlobDownloadGlobals, renderIntoDocument } from "../../../test/dom";
 import { pendingResponse, resetResultsStores, seedResultsStores } from "./resultsTestUtils";
 import { useAnalysisStore } from "../../../stores/analysisStore";
@@ -52,22 +54,29 @@ async function renderWithDecision(decision: unknown) {
   vi.stubGlobal("fetch", fetchMock);
   const view = await renderIntoDocument(<DecisionReadoutSection />);
   await flushEffects();
-  await click(findButton(view.container, "Synthesize decision"));
+  await click(findButton(view.container, t("results.decision.refresh")));
   await flushEffects();
   await flushEffects();
   return { view, fetchMock };
 }
 
 describe("DecisionReadoutSection", () => {
+  beforeAll(async () => {
+    await i18n.changeLanguage("ru");
+    expect(i18n.resolvedLanguage).toBe("ru");
+    await i18n.changeLanguage("en");
+  });
+
   beforeEach(() => {
     resetResultsStores();
     seedResultsStores();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     resetResultsStores();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    if (i18n.language !== "en") await i18n.changeLanguage("en");
   });
 
   it("renders the synthesize control for a saved experiment", async () => {
@@ -83,6 +92,7 @@ describe("DecisionReadoutSection", () => {
 
   it.each([
     ["success", () => Response.json(shipDecision)],
+    ["throttle", () => new Response(null, { status: 429, headers: { "Retry-After": "30" } })],
     ["error", () => Response.json({ detail: "Experiment A unavailable" }, { status: 503 })]
   ] as const)("ignores a late %s after switching experiments", async (_, oldResponse) => {
     const first = pendingResponse();
@@ -93,6 +103,7 @@ describe("DecisionReadoutSection", () => {
     try {
       await click(findButton(view.container, "Synthesize decision"));
       await act(() => useAnalysisStore.setState({ resultsProjectId: "p-2" }));
+      expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(true);
       const refresh = findButton(view.container, "Synthesize decision");
       await click(refresh);
       expect(fetchMock.mock.calls.map(([url]) => new URL(String(url), document.baseURI).pathname)).toEqual([
@@ -104,6 +115,7 @@ describe("DecisionReadoutSection", () => {
       expect(view.container.textContent).not.toContain("Experiment A unavailable");
       expect(view.container.textContent).not.toContain("Copy as Markdown");
       expect(view.container.textContent).not.toContain("Download .md");
+      expect(view.container.querySelector('[role="status"]')).toBeNull();
       expect(refresh.disabled).toBe(true);
 
       await act(() => second.resolve(Response.json({ ...blockedDecision, experiment_id: "p-2" })));
@@ -117,16 +129,124 @@ describe("DecisionReadoutSection", () => {
   });
 
   it.each([
+    ["malformed result", () => Response.json({ experiment_id: "p-1" }), ""],
+    ["invalid JSON", () => new Response("<html>offline</html>"), ""],
+    ["HTTP code", () => Response.json({ error_code: "not_ready" }, { status: 503 }), " (not_ready)"]
+  ] as const)("translates a late %s on both cards without another read", async (_, response, suffix) => {
+    const stats = pendingResponse();
+    const decision = pendingResponse();
+    const requests = vi.fn<typeof fetch>().mockReturnValueOnce(stats.promise).mockReturnValueOnce(decision.promise);
+    vi.stubGlobal("fetch", requests);
+    const view = await renderIntoDocument(<><LiveStatsSection /><DecisionReadoutSection /></>);
+    try {
+      await click(findButton(view.container, "Refresh live stats"));
+      await click(findButton(view.container, "Synthesize decision"));
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      await act(() => {
+        stats.resolve(response());
+        decision.resolve(response());
+      });
+      const errors = () => Array.from(view.container.querySelectorAll(".error"), el => el.textContent);
+      expect(errors()).toEqual(["Live-статистика недоступна." + suffix, "Итоговое решение недоступно." + suffix]);
+      await act(async () => { await i18n.changeLanguage("en"); });
+      expect(errors()).toEqual(["Live stats unavailable." + suffix, "Decision readout unavailable." + suffix]);
+      expect(requests).toHaveBeenCalledTimes(2);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps a longer decision outage when an in-flight live request hits a shorter shared limit", async () => {
+    const stats = pendingResponse();
+    const requests = vi.fn<typeof fetch>()
+      .mockReturnValueOnce(stats.promise)
+      .mockResolvedValueOnce(Response.json(shipDecision))
+      .mockResolvedValueOnce(new Response(null, { status: 503, headers: { "Retry-After": "60" } }))
+      .mockResolvedValueOnce(Response.json(keepRunningDecision));
+    vi.stubGlobal("fetch", requests);
+    vi.useFakeTimers();
+    const view = await renderIntoDocument(<><LiveStatsSection /><DecisionReadoutSection /></>);
+    try {
+      const refresh = findButton(view.container, "Refresh live stats");
+      const decide = findButton(view.container, "Synthesize decision");
+      await click(refresh);
+      await click(decide);
+      expect(view.container.textContent).toContain("Ship it");
+      await click(decide);
+      expect(view.container.textContent).not.toContain("Ship it");
+      expect(view.container.textContent).not.toContain("Copy as Markdown");
+      await act(() => stats.resolve(new Response(null, { status: 429, headers: { "Retry-After": "30" } })));
+      expect(view.container.textContent).toContain("Service temporarily unavailable");
+      expect(refresh.disabled).toBe(true);
+      expect(decide.disabled).toBe(true);
+      await act(async () => { vi.advanceTimersByTime(30_000); });
+      expect(refresh.disabled).toBe(false);
+      expect(decide.disabled).toBe(true);
+      await act(async () => { vi.advanceTimersByTime(30_000); });
+      expect(decide.disabled).toBe(false);
+      expect(requests).toHaveBeenCalledTimes(3);
+      await click(decide);
+      expect(view.container.textContent).toContain("Keep running");
+      expect(view.container.textContent).not.toContain("Service temporarily unavailable");
+    } finally {
+      vi.useRealTimers();
+      await view.unmount();
+    }
+  });
+
+  it.each([
     ["empty body", () => new Response(null), "Decision readout unavailable."],
     ["incomplete verdict", () => Response.json({ experiment_id: "p-1" }), "Decision readout unavailable."],
     ["unknown confidence", () => Response.json({ ...shipDecision, confidence: "unknown" }), "Decision readout unavailable."],
     ["unknown decision status", () => Response.json({ ...shipDecision, decision_status: "unknown" }), "Decision readout unavailable."],
+    ["shipping an unevaluable primary", () => Response.json({
+      ...shipDecision, decision_status: "not_evaluable"
+    }), "Decision readout unavailable."],
+    ["shipping despite a blocker", () => Response.json({
+      ...shipDecision, blockers: blockedDecision.blockers
+    }), "Decision readout unavailable."],
+    ["continuing despite a blocker", () => Response.json({
+      ...keepRunningDecision, blockers: blockedDecision.blockers
+    }), "Decision readout unavailable."],
+    ["invalid planned power", () => Response.json({
+      ...shipDecision, policy: { planned_power: 1.02 }
+    }), "Decision readout unavailable."],
+    ["invalid policy version", () => Response.json({
+      ...shipDecision, policy: { version: { label: "v1" } }
+    }), "Decision readout unavailable."],
+    ["unknown policy metric", () => Response.json({
+      ...shipDecision, policy: { metric_type: "unknown" }
+    }), "Decision readout unavailable."],
+    ["invalid threshold source", () => Response.json({
+      ...shipDecision, policy: { require_practical_evidence: true, minimum_worthwhile_effect: 2, mwe_source: ["explicit"] }
+    }), "Decision readout unavailable."],
+    ["text in place of a policy flag", () => Response.json({
+      ...shipDecision, policy: { require_practical_evidence: "false", minimum_worthwhile_effect: 2 }
+    }), "Decision readout unavailable."],
+    ["missing required threshold", () => Response.json({
+      ...shipDecision, policy: { require_practical_evidence: true, minimum_worthwhile_effect: null }
+    }), "Decision readout unavailable."],
+    ["invalid treatment index", () => Response.json({
+      ...shipDecision, reasons: [{ code: "significant_win", params: { arm: 0, effect_relative: 20 } }]
+    }), "Decision readout unavailable."],
+    ["invalid per-look floor", () => Response.json({
+      ...keepRunningDecision, reasons: [{ code: "PER_LOOK_N_BELOW_FLOOR", params: { arm: 1, floor: "one" } }]
+    }), "Decision readout unavailable."],
+    ["invalid guardrail metric", () => Response.json({
+      ...blockedDecision, blockers: [{ code: "guardrail_breach", params: { metric: { label: "latency" } } }]
+    }), "Decision readout unavailable."],
     ["invalid blocker", () => Response.json({ ...shipDecision, blockers: [null] }), "Decision readout unavailable."],
     ["invalid guardrail arm", () => Response.json({
       ...blockedDecision, blockers: [{ code: "guardrail_breach", params: { metric: "errors", arms: [0] } }]
     }), "Decision readout unavailable."],
     ["out-of-range win probability", () => Response.json({
       ...shipDecision, reasons: [{ code: "bayesian_win", params: { arm: 1, probability: -0.01 } }]
+    }), "Decision readout unavailable."],
+    ["negative sample fraction", () => Response.json({
+      ...keepRunningDecision, reasons: [{ code: "info_fraction_incomplete", params: { information_fraction: -0.1 } }]
+    }), "Decision readout unavailable."],
+    ["progress beyond the plan", () => Response.json({
+      ...keepRunningDecision, reasons: [{ code: "fixed_horizon_before_planned_read", params: { information_fraction: 1.05 } }]
     }), "Decision readout unavailable."],
     ["non-numeric p-value", () => Response.json({
       ...shipDecision, reasons: [{ code: "significant_win", params: { p_value: "unknown" } }]
@@ -144,6 +264,7 @@ describe("DecisionReadoutSection", () => {
       expect(view.container.querySelector(".error")?.textContent).toBe(message);
       expect(view.container.textContent).not.toContain("Ship it");
       expect(view.container.textContent).not.toContain("Copy as Markdown");
+      expect(view.container.textContent).not.toContain("Download .md");
 
       fetchMock.mockResolvedValueOnce(Response.json(keepRunningDecision));
       await click(findButton(view.container, "Synthesize decision"));
@@ -175,6 +296,7 @@ describe("DecisionReadoutSection", () => {
   it.each([
     [{ effect_relative: null, effect_absolute: 4 }, "4.0000 pp absolute effect, p < 0.001"],
     [{ effect_relative: null }, "p < 0.001"],
+    [{ effect_relative: 0.00012 }, "+0.00012% relative effect, p < 0.001"],
     [{ effect_relative: 20, effect_absolute: 4 }, "+20.00% relative effect, p < 0.001"]
   ] as const)("renders available win evidence in the card and Markdown for %j", async (effects, expected) => {
     const writeText = vi.fn<(markdown: string) => Promise<void>>().mockResolvedValue(undefined);
@@ -197,6 +319,7 @@ describe("DecisionReadoutSection", () => {
   it.each([
     [{ effect_absolute: -3 }, "Treatment is significantly worse than control (-3.0000 absolute effect)."],
     [{}, "Treatment is significantly worse than control."],
+    [{ effect_relative: -0.001 }, "Treatment is significantly worse than control (-0.001% relative effect)."],
     [{ effect_relative: -25 }, "Treatment is significantly worse than control (-25.00% relative effect)."]
   ])("renders available loss evidence in the card and Markdown for %j", async (effects, expected) => {
     const writeText = vi.fn<(markdown: string) => Promise<void>>().mockResolvedValue(undefined);
@@ -227,6 +350,22 @@ describe("DecisionReadoutSection", () => {
         expect(output).toContain('Guardrail "error_rate" worsened beyond its tolerance for Treatment and #4.');
       }
       expect(view.container.textContent).not.toContain("No treatment is a trustworthy improvement");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps the SRM blocker's strict bound in the card and Markdown for an older rounded result", async () => {
+    const writeText = vi.fn<(markdown: string) => Promise<void>>().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const { view } = await renderWithDecision({
+      ...blockedDecision, blockers: [{ code: "srm_mismatch", params: { p_value: 0.001 } }]
+    });
+    try {
+      await click(findButton(view.container, "Copy as Markdown"));
+      for (const output of [view.container.textContent, writeText.mock.calls[0][0]]) {
+        expect(output).toContain("Sample-ratio mismatch (p < 0.001)");
+      }
     } finally {
       await view.unmount();
     }
@@ -296,6 +435,46 @@ describe("DecisionReadoutSection", () => {
       for (const output of [view.container.textContent, markdown]) {
         expect.soft(output).toContain("+20.00% relative effect");
         expect.soft(output).toContain(`CI [0.7737${unit}, 3.2275${unit}] still crosses the minimum worthwhile effect (2.0000${unit})`);
+      }
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("localizes the saved planned power without rounding it or rereading the decision", async () => {
+    const { view, fetchMock } = await renderWithDecision({
+      ...shipDecision, policy: { version: "practical_v1", planned_power: 0.99525 }
+    });
+    try {
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      expect(view.container.textContent).toContain("Плановая мощность 0,99525");
+      await act(async () => { await i18n.changeLanguage("en"); });
+      expect(view.container.textContent).toContain("Planned power: 0.99525");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps the planned power and the practical threshold distinct from rounded bounds", async () => {
+    const writeText = vi.fn<(markdown: string) => Promise<void>>().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const { view } = await renderWithDecision({
+      ...keepRunningDecision,
+      policy: {
+        version: "practical_v1", require_practical_evidence: true, metric_type: "binary",
+        minimum_worthwhile_effect: 2.0000004, mwe_source: "design_mde_pct", planned_power: 0.99525
+      },
+      reasons: [{
+        code: "practical_threshold_uncertain", params: { arm: 1, mwe: 2.0000004, ci_lower: 2, ci_upper: 2.0000005 }
+      }]
+    });
+    try {
+      await click(findButton(view.container, "Copy as Markdown"));
+      expect.soft(view.container.textContent).toContain("Planned power: 0.99525");
+      expect.soft(view.container.textContent).toContain("Minimum worthwhile effect: 2.0000004 pp");
+      for (const output of [view.container.textContent, writeText.mock.calls[0][0]]) {
+        expect.soft(output).toContain("CI [2.0000 pp, 2.0000005 pp] still crosses the minimum worthwhile effect (2.0000004 pp)");
       }
     } finally {
       await view.unmount();
@@ -399,7 +578,7 @@ describe("DecisionReadoutSection", () => {
   });
 
   it.each([
-    [37999, "<95.00%"], [39999, "<100.00%"]
+    [1, "<0.01%"], [37999, "<95.00%"], [39999, "<100.00%"]
   ] as const)("keeps sample progress below the threshold in the card and Markdown at %i users", async (total, label) => {
     const writeText = vi.fn<(markdown: string) => Promise<void>>().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });
@@ -410,6 +589,64 @@ describe("DecisionReadoutSection", () => {
       await click(findButton(view.container, "Copy as Markdown"));
       for (const output of [view.container.textContent, writeText.mock.calls[0][0]]) {
         expect(output).toContain(`Only ${label} of the planned sample`);
+      }
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    [0.9899963203714882, "<99.00%", "medium"],
+    [0.99, "99.00%", "high"],
+    [0.9900060971629198, ">99.00%", "high"]
+  ] as const)("shows %s near the confidence cutoff in the card and Markdown", async (probability, label, confidence) => {
+    const writeText = vi.fn<(markdown: string) => Promise<void>>().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const { view } = await renderWithDecision({
+      ...shipDecision, confidence, reasons: [{ code: "bayesian_win", params: { arm: 1, probability } }]
+    });
+    try {
+      await click(findButton(view.container, "Copy as Markdown"));
+      for (const output of [view.container.textContent, writeText.mock.calls[0][0]]) {
+        expect.soft(output).toContain(`Treatment beats control with probability ${label}`);
+      }
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { decision: shipDecision, label: "+20,00\u00a0% относительного эффекта, p = 0,0014" },
+    { decision: blockedDecision, label: "соотношения выборок (p < 0,001)" },
+    { decision: { ...shipDecision, policy: { version: "practical_v1", metric_type: "binary" }, reasons: [{ code: "significant_win", params: {
+      arm: 1, effect_absolute: 0.00002, p_value: 0.0116
+    } }] }, label: "абсолютная разница 0,00002 п. п., p = 0,0116" },
+    { decision: { ...shipDecision, reasons: [{ code: "bayesian_win", params: { arm: 1, probability: 0.9899963203714882 } }] },
+      label: "с вероятностью <99,00\u00a0%" },
+    { decision: { ...keepRunningDecision, reasons: [{ code: "bayesian_probability_below_threshold",
+      params: { arm: 1, probability: 0.9499608850264429, probability_threshold: 0.95 } }] },
+      label: "ниже требуемого порога 95,00\u00a0%" },
+    { decision: { ...keepRunningDecision, reasons: [{ code: "info_fraction_incomplete",
+      params: { information_fraction: 1 / 40000 } }] },
+      label: "Собрано лишь <0,01\u00a0% запланированной выборки" },
+    { decision: { ...keepRunningDecision, reasons: [{ code: "info_fraction_incomplete",
+      params: { information_fraction: 37999 / 40000 } }] },
+      label: "Собрано лишь <95,00\u00a0% запланированной выборки" },
+    { decision: { ...keepRunningDecision, reasons: [{ code: "info_fraction_incomplete",
+      params: { information_fraction: 39999 / 40000 } }] },
+      label: "Собрано лишь <100,00\u00a0% запланированной выборки" }
+  ])("shows $label in the Russian card and both Markdown exports", async ({ decision, label }) => {
+    await i18n.changeLanguage("ru");
+    const writeText = vi.fn<(markdown: string) => Promise<void>>().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    mockBlobDownloadGlobals();
+    const { view } = await renderWithDecision(decision);
+    try {
+      await click(findButton(view.container, t("results.decision.export.copy")));
+      await click(findButton(view.container, t("results.decision.export.download")));
+      const [[blob]] = vi.mocked(URL.createObjectURL).mock.calls;
+      for (const output of [view.container.textContent, writeText.mock.calls[0][0], await (blob as Blob).text()]) {
+        expect.soft(output).toContain(label);
       }
     } finally {
       await view.unmount();

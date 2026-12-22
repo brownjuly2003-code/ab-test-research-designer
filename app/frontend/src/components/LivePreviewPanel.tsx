@@ -1,20 +1,32 @@
 import { useTranslation } from "react-i18next";
 
 import type { CalculationResponse } from "../lib/experiment";
-import { formatCount } from "../lib/formatNumber";
-import { plannedDesignSize } from "../lib/plannedDesign";
+import { formatCount, formatDailyTraffic, formatReductionPercent } from "../lib/formatNumber";
+import { plannedDesignSize, sampleSizeBasis } from "../lib/plannedDesign";
 import Spinner from "./Spinner";
 
 type LivePreviewPanelProps = {
   result: CalculationResponse | null;
+  trafficSplit?: number[];
   isLoading: boolean;
   error: string | null;
 };
 
-export default function LivePreviewPanel({ result, isLoading, error }: LivePreviewPanelProps) {
+export default function LivePreviewPanel({ result, trafficSplit, isLoading, error }: LivePreviewPanelProps) {
   const { t } = useTranslation();
   // With interim looks the preview shows the sequential maximum, like the report will.
   const planned = result ? plannedDesignSize(result) : null;
+  const basis = result ? sampleSizeBasis(result, trafficSplit) : "unknown";
+  const sampleSizeTitle = t({
+    average: "results.sensitivityOverview.sampleSizeBreakdown.average",
+    perVariant: "livePreview.sampleSizeTitle",
+    unknown: "livePreview.sampleSize"
+  }[basis]);
+  const sampleSizeUnit = t({
+    average: "livePreview.averageUsersPerVariant",
+    perVariant: "livePreview.usersPerVariant",
+    unknown: "livePreview.users"
+  }[basis]);
   const hasCupedEstimate = result?.cuped_sample_size_per_variant !== null && result?.cuped_sample_size_per_variant !== undefined;
   const hasClusterDesign =
     result?.design_effect !== null &&
@@ -48,12 +60,12 @@ export default function LivePreviewPanel({ result, isLoading, error }: LivePrevi
         <>
           <div className="live-preview-cards">
             <div className="live-preview-card">
-              <span className="preview-title">{t("livePreview.sampleSizeTitle")}</span>
+              <span className="preview-title">{sampleSizeTitle}</span>
               <span className="preview-value">{formatCount(planned.sampleSizePerVariant)}</span>
               <span className="preview-unit">
                 {planned.sequential
-                  ? `${t("livePreview.usersPerVariant")} · ${t("results.sequentialDesign.maximumLabel")}`
-                  : t("livePreview.usersPerVariant")}
+                  ? `${sampleSizeUnit} · ${t("results.sequentialDesign.maximumLabel")}`
+                  : sampleSizeUnit}
               </span>
             </div>
             <div className="live-preview-card">
@@ -69,19 +81,19 @@ export default function LivePreviewPanel({ result, isLoading, error }: LivePrevi
               <div className="live-preview-card">
                 <span className="preview-title">{t("livePreview.cupedTitle")}</span>
                 <span className="preview-value">{result.cuped_sample_size_per_variant != null ? formatCount(result.cuped_sample_size_per_variant) : ""}</span>
-                <span className="preview-unit">{t("livePreview.usersPerVariant")}</span>
+                <span className="preview-unit">{sampleSizeUnit}</span>
               </div>
             ) : null}
             {result.results.allocated_daily_traffic !== null && result.results.allocated_daily_traffic !== undefined ? (
               <div className="live-preview-card">
                 <span className="preview-title">{t("livePreview.allocatedTrafficTitle")}</span>
-                <span className="preview-value">{formatCount(Math.round(result.results.allocated_daily_traffic))}</span>
+                <span className="preview-value">{formatDailyTraffic(result.results.allocated_daily_traffic)}</span>
                 <span className="preview-unit">{t("livePreview.allocatedTrafficUnit")}</span>
               </div>
             ) : null}
           </div>
           {hasCupedEstimate && result.cuped_variance_reduction_pct !== null && result.cuped_variance_reduction_pct !== undefined ? (
-            <span className="preview-badge">{t("livePreview.varianceReductionBadge", { pct: result.cuped_variance_reduction_pct })}</span>
+            <span className="preview-badge">{t("livePreview.varianceReductionBadge", { pct: formatReductionPercent(result.cuped_variance_reduction_pct) })}</span>
           ) : null}
           {result.bonferroni_note ? <span className="preview-badge">{t("livePreview.bonferroniBadge")}</span> : null}
           {hasClusterDesign ? (
@@ -94,9 +106,9 @@ export default function LivePreviewPanel({ result, isLoading, error }: LivePrevi
             </span>
           ) : null}
         </>
-      ) : (
+      ) : !isLoading ? (
         <span className="live-preview-message">{t("livePreview.emptyHint")}</span>
-      )}
+      ) : null}
     </div>
   );
 }

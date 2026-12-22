@@ -33,8 +33,8 @@ from app.backend.app.evidence.protocol_io import freeze
 from app.backend.app.evidence.report import render_report_html
 from app.backend.app.evidence.runs import CompletedEvidenceRun
 from app.backend.app.evidence.stats_kernel import StatsKernelBuild
-from app.backend.app.main import create_app
 from app.backend.app.repository import ProjectRepository
+from app.backend.tests.evidence_run_fixtures import create_workbench_app
 
 ASOS_FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "evidence" / "asos"
 SOURCE_PATH = ASOS_FIXTURE_ROOT / "d53f0e.parquet"
@@ -290,21 +290,6 @@ def test_cli_decide_reports_approval_quorum_unmet_when_the_policy_wants_two(
     assert not destination.exists()
 
 
-def _api_environment(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    database_path: Path,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("AB_DATABASE_URL", raising=False)
-    monkeypatch.setenv("AB_DB_PATH", str(database_path))
-    monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
-    monkeypatch.setenv("AB_ADMIN_TOKEN", ADMIN_TOKEN)
-    for name in ("AB_API_TOKEN", "AB_READONLY_API_TOKEN"):
-        monkeypatch.delenv(name, raising=False)
-    get_settings.cache_clear()
-
-
 def _issue_key(client: TestClient, *, role: str | None) -> str:
     payload: dict[str, Any] = {"name": "decider", "scope": "write"}
     if role is not None:
@@ -339,10 +324,10 @@ def test_api_key_role_records_role_source_credential(
     artifact_root = tmp_path / ".trialmark" / "artifacts"
     run = _analysis_run(_supported_protocol())
     _persist(database_path, artifact_root, run)
-    _api_environment(monkeypatch, tmp_path, database_path)
 
     try:
-        with TestClient(create_app()) as client:
+        app = create_workbench_app(monkeypatch, database_path, admin_token=ADMIN_TOKEN)
+        with TestClient(app) as client:
             key = _issue_key(client, role=POLICY_ROLE)
             response = _decide_over_http(client, run.run_id, key)
             assert response.status_code == 201, response.text
@@ -363,10 +348,10 @@ def test_api_key_without_a_role_records_role_source_policy_default(
     artifact_root = tmp_path / ".trialmark" / "artifacts"
     run = _analysis_run(_supported_protocol())
     _persist(database_path, artifact_root, run)
-    _api_environment(monkeypatch, tmp_path, database_path)
 
     try:
-        with TestClient(create_app()) as client:
+        app = create_workbench_app(monkeypatch, database_path, admin_token=ADMIN_TOKEN)
+        with TestClient(app) as client:
             key = _issue_key(client, role=None)
             response = _decide_over_http(client, run.run_id, key)
             assert response.status_code == 201, response.text
@@ -386,10 +371,10 @@ def test_api_key_with_an_unlisted_role_is_role_not_permitted(
     artifact_root = tmp_path / ".trialmark" / "artifacts"
     run = _analysis_run(_supported_protocol())
     _persist(database_path, artifact_root, run)
-    _api_environment(monkeypatch, tmp_path, database_path)
 
     try:
-        with TestClient(create_app()) as client:
+        app = create_workbench_app(monkeypatch, database_path, admin_token=ADMIN_TOKEN)
+        with TestClient(app) as client:
             key = _issue_key(client, role="impostor")
             response = _decide_over_http(client, run.run_id, key)
             assert response.status_code == 403, response.text
@@ -414,10 +399,10 @@ def test_api_decision_reports_approval_quorum_unmet_with_409(
     artifact_root = tmp_path / ".trialmark" / "artifacts"
     run = _analysis_run(_quorum_protocol())
     _persist(database_path, artifact_root, run)
-    _api_environment(monkeypatch, tmp_path, database_path)
 
     try:
-        with TestClient(create_app()) as client:
+        app = create_workbench_app(monkeypatch, database_path, admin_token=ADMIN_TOKEN)
+        with TestClient(app) as client:
             key = _issue_key(client, role=POLICY_ROLE)
             response = _decide_over_http(client, run.run_id, key)
             assert response.status_code == 409, response.text
@@ -484,10 +469,10 @@ def test_report_html_names_the_role_source(
     artifact_root = tmp_path / ".trialmark" / "artifacts"
     run = _analysis_run(_supported_protocol())
     _persist(database_path, artifact_root, run)
-    _api_environment(monkeypatch, tmp_path, database_path)
 
     try:
-        with TestClient(create_app()) as client:
+        app = create_workbench_app(monkeypatch, database_path, admin_token=ADMIN_TOKEN)
+        with TestClient(app) as client:
             key = _issue_key(client, role=POLICY_ROLE)
             response = _decide_over_http(client, run.run_id, key)
             assert response.status_code == 201, response.text

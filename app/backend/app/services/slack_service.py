@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 
 from app.backend.app.errors import ApiError
-from app.backend.app.slack.blocks import project_status_blocks
+from app.backend.app.slack.blocks import escape_slack_text, project_status_blocks
 
 if TYPE_CHECKING:
     from app.backend.app.repository import ProjectRepository
@@ -22,12 +22,18 @@ class SlackService:
     ) -> None:
         self.repository = repository
         self.bot_token = bot_token
-        self.client = client or httpx.Client(timeout=10.0, follow_redirects=False)
+        self._client = client
         self._owns_client = client is None
 
+    @property
+    def client(self) -> httpx.Client:
+        if self._client is None:
+            self._client = httpx.Client(timeout=10.0, follow_redirects=False)
+        return self._client
+
     def close(self) -> None:
-        if self._owns_client:
-            self.client.close()
+        if self._owns_client and self._client is not None:
+            self._client.close()
 
     def save_installation(
         self,
@@ -81,12 +87,12 @@ class SlackService:
         return data
 
     def build_projects_response(self) -> dict[str, Any]:
-        projects = self.repository.list_projects(include_archived=False)
+        projects = self.repository.query_projects(status="active", limit=10)["projects"]
         if not projects:
             return {"response_type": "ephemeral", "text": "No active projects found."}
         lines = [
-            f"*{project['project_name']}* `{project['id']}`"
-            for project in projects[:10]
+            f"*{escape_slack_text(project['project_name'])}* `{project['id']}`"
+            for project in projects
         ]
         return {"response_type": "ephemeral", "text": "\n".join(lines)}
 
@@ -94,11 +100,10 @@ class SlackService:
         project = self.repository.get_project(project_id)
         if project is None:
             return {"response_type": "ephemeral", "text": f"Project `{project_id}` was not found."}
-        history = self.repository.get_project_history(project_id, analysis_limit=1, export_limit=1)
-        analysis_run = history["analysis_runs"][0] if history and history["analysis_runs"] else None
+        analysis_run = self.repository.get_latest_analysis_run(project_id)
         return {
             "response_type": "ephemeral",
-            "text": f"Status for {project['project_name']}",
+            "text": f"Status for {escape_slack_text(project['project_name'])}",
             "blocks": project_status_blocks(project, analysis_run),
         }
 
@@ -110,9 +115,12 @@ class SlackService:
         if command == "status" and len(parts) >= 2:
             return self.build_status_response(parts[1])
         if command == "run" and len(parts) >= 2:
+            project_id = parts[1]
+            if self.repository.get_project(project_id) is None:
+                return {"response_type": "ephemeral", "text": f"Project `{project_id}` was not found."}
             return {
                 "response_type": "ephemeral",
-                "text": f"Analysis run queued for `{parts[1]}`.",
+                "text": "Open the project in the web app, go to *Review*, and select *Run analysis*.",
             }
         return {
             "response_type": "ephemeral",

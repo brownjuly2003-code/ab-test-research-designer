@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { messageText } from "../../hooks/useToast";
 import type { ObservedResultsAnalysisResponse, ResultsAnalysisResponse, ResultsRequestPayload } from "../../lib/experiment";
 import { apiUrl } from "../../lib/experiment";
 import { useAnalysisStore } from "../../stores/analysisStore";
@@ -48,6 +49,9 @@ export default function ObservedResultsSection({ onResultsAnalysisChange }: Obse
   const [resultsSaving, setResultsSaving] = useState(false);
   const [resultsError, setResultsError] = useState("");
   const [resultsSaveMessage, setResultsSaveMessage] = useState("");
+
+  // The store can release a save on a token change before the request settles.
+  if (resultsSaving && !isSavingProject) setResultsSaving(false);
 
   // Keep the last completed result available for saving while the user edits the next calculation.
   useLayoutEffect(() => {
@@ -148,8 +152,6 @@ export default function ObservedResultsSection({ onResultsAnalysisChange }: Obse
       if (revision === formRevision.current) {
         setResultsError(error instanceof Error ? error.message : t("results.observedResults.validation.saveUnavailable"));
       }
-    } finally {
-      if (revision === formRevision.current) setResultsSaving(false);
     }
   }
 
@@ -169,11 +171,12 @@ export default function ObservedResultsSection({ onResultsAnalysisChange }: Obse
       canMutateBackend={canMutateBackend}
       isReadOnlySession={isReadOnlySession}
       canUseCompute={canUseCompute}
-      backendMutationMessage={backendMutationMessage}
+      backendMutationMessage={messageText(backendMutationMessage)}
       activeProject={activeProject}
       selectedHistoryRun={selectedHistoryRun}
       canSaveObservedResults={canSaveObservedResults}
       resultsAnalysis={resultsAnalysis}
+      resultsRequest={resultsRequest}
       resultsLoading={resultsLoading}
       resultsSaving={resultsSaving}
       resultsError={resultsError || (savedAnalysisUnavailable ? t("results.observedResults.validation.analysisUnavailable") : "")}

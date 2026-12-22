@@ -5,6 +5,7 @@ asserted without real sleeps or network lookups. Every test drives the public
 surface: enqueue via ``log_audit_entry``, delivery via ``run_due_deliveries``.
 """
 
+import json
 import sys
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -335,13 +336,18 @@ def test_slack_payload_is_built_without_signature() -> None:
         return httpx.Response(200)
 
     service = _service(repository, handler, clock=clock)
-    _log_event(repository)
+    repository.log_audit_entry(
+        action="project.update", actor="admin_token", request_id=None, ip_address=None,
+        project_id="project-1", project_name="R&D <Phase 'A'>",
+    )
     clock.advance(0.001)
 
     assert service.run_due_deliveries() == 1
     assert "X-AB-Signature" not in captured[0].headers
-    body = captured[0].content.decode("utf-8")
-    assert '"blocks"' in body
+    body = json.loads(captured[0].content)
+    summary = "Audit event `project.update` for project *R&amp;D &lt;Phase 'A'&gt;*."
+    assert body["text"] == summary
+    assert body["blocks"][0]["text"]["text"] == summary
     (delivery,) = _deliveries(repository, subscription["id"])
     assert delivery["status"] == "delivered"
 

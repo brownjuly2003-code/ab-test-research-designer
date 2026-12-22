@@ -18,9 +18,8 @@ two Poisson rates (the person-time / incidence-rate-ratio test in epidemiology).
 
 Source (verified against the literature at implementation time, not from memory): Sahai & Khurshid,
 *Statistics in Epidemiology* (the conditional binomial test for the ratio of two Poisson rates);
-Gu, Ng, Tang & Schucany (2008), "Testing the ratio of two Poisson rates". The reported effect is the
-rate ratio with a log-normal Wald interval (``Var(log RR) ≈ 1/x_c + 1/x_t``); like Fisher, the
-**p-value is exact** while the interval is the large-sample companion, clearly framed as descriptive.
+Gu, Ng, Tang & Schucany (2008), "Testing the ratio of two Poisson rates". The reported interval is a
+descriptive large-sample Wald interval for the rate difference. The rate ratio is reported separately.
 
 **Assumption (stated honestly).** This is correct when the unit of analysis is the *event over
 exposure* and arrivals are independent (no overdispersion, no within-user clustering). For clustered
@@ -29,11 +28,17 @@ would be anti-conservative there. The module is stdlib-only and holds pure funct
 response shape lives in the service layer.
 """
 
-from math import ceil, exp, isfinite, lgamma, log, sqrt
+from fractions import Fraction
+from math import ceil, exp, fsum, hypot, isfinite, lgamma, log, log1p, sqrt
 from statistics import NormalDist
+from sys import float_info
 from typing import Any
 
 from app.backend.app.constants import MAX_SUPPORTED_VARIANTS
+from app.backend.app.stats.binary import (
+    two_sided_normal_critical,
+    two_sided_normal_power,
+)
 
 _STANDARD_NORMAL = NormalDist()
 
@@ -50,9 +55,28 @@ def _bounded_probability(value: float) -> float:
     return min(1.0, max(0.0, value))
 
 
-def _binomial_logpmf(k: int, n: int, p: float) -> float:
-    log_coefficient = lgamma(n + 1) - lgamma(k + 1) - lgamma(n - k + 1)
-    return log_coefficient + k * log(p) + (n - k) * log(1.0 - p)
+def _conditional_p_value(events: int, total: int, exposure: float, other_exposure: float) -> float:
+    """Enumerate the binomial tail in log space, using the smaller-exposure arm."""
+    ratio = exposure / other_exposure
+    log_common = -log1p(ratio)
+    # A subnormal ratio has already lost significant digits; its logarithm need not.
+    log_ratio = log(ratio) if ratio >= float_info.min else log(exposure) - log(other_exposure)
+    log_rare = log_ratio + log_common
+    log_factorial = lgamma(total + 1)
+
+    def log_mass(k: int) -> float:
+        coefficient = log_factorial - (lgamma(k + 1) + lgamma(total - k + 1))
+        return coefficient + (k * log_rare + (total - k) * log_common)
+
+    observed = log_mass(events)
+    cutoff = observed + log(_RELATIVE_TOLERANCE)
+    mode = int((total + 1) * (ratio / (1 + ratio)))
+    if log_mass(mode) <= cutoff:
+        return 1.0  # Even the most probable outcome belongs to this tail.
+    # Scale by the observed mass so several subnormal tail terms can still add up.
+    masses = map(log_mass, range(total + 1))
+    tail = fsum(exp(mass - observed) for mass in masses if mass <= cutoff)
+    return _bounded_probability(exp(observed + log(tail)))
 
 
 def poisson_rate_test(
@@ -72,8 +96,8 @@ def poisson_rate_test(
     """
     if not 0 < alpha < 1:
         raise ValueError("alpha must be between 0 and 1")
-    if control_exposure <= 0 or treatment_exposure <= 0:
-        raise ValueError("exposures must be positive")
+    if not all(isfinite(t) and t > 0 for t in (control_exposure, treatment_exposure)):
+        raise ValueError("exposures must be positive and finite")
     if control_events < 0 or treatment_events < 0:
         raise ValueError("event counts must be non-negative")
 
@@ -81,47 +105,43 @@ def poisson_rate_test(
     if total_events == 0:
         return None
 
-    exposure_share = treatment_exposure / (control_exposure + treatment_exposure)
-
-    # Exact two-sided p-value: sum the binomial mass of every split no more likely than observed.
-    observed_logpmf = _binomial_logpmf(treatment_events, total_events, exposure_share)
-    threshold = exp(observed_logpmf) * _RELATIVE_TOLERANCE
-    p_value = 0.0
-    for k in range(total_events + 1):
-        probability = exp(_binomial_logpmf(k, total_events, exposure_share))
-        if probability <= threshold:
-            p_value += probability
-    p_value = _bounded_probability(p_value)
-
-    control_rate = control_events / control_exposure
-    treatment_rate = treatment_events / treatment_exposure
-    rate_difference = treatment_rate - control_rate
-    rate_ratio = (treatment_rate / control_rate) if control_events > 0 else None
+    # Subtract the rates before rounding either one. For example, 1 / 0.07 and
+    # 3 / 0.21 are equal for the supplied decimal exposures.
+    control_rate = control_events / Fraction(str(control_exposure))
+    treatment_rate = treatment_events / Fraction(str(treatment_exposure))
+    difference = treatment_rate - control_rate
+    range_error = "Poisson rate estimates exceed the finite numeric range for these exposures"
+    try:
+        rate_difference = float(difference)
+        rate_ratio = float(treatment_rate / control_rate) if control_events else None
+        relative_effect = float(100 * difference / control_rate) if control_events else None
+        control_estimate, treatment_estimate = float(control_rate), float(treatment_rate)
+    except OverflowError as exc:
+        raise ValueError(range_error) from exc
 
     # Wald CI for the rate difference (Poisson variance Var(x/t) = x/t^2), descriptive companion to
     # the exact p-value.
-    z_critical = _STANDARD_NORMAL.inv_cdf(1.0 - alpha / 2.0)
-    difference_standard_error = sqrt(
-        control_events / control_exposure**2 + treatment_events / treatment_exposure**2
+    z_critical = two_sided_normal_critical(alpha)
+    difference_standard_error = hypot(
+        sqrt(control_events) / control_exposure, sqrt(treatment_events) / treatment_exposure
     )
-    if difference_standard_error > 0:
-        ci_lower = rate_difference - z_critical * difference_standard_error
-        ci_upper = rate_difference + z_critical * difference_standard_error
-        standardized = abs(rate_difference) / difference_standard_error
-        power_achieved = _STANDARD_NORMAL.cdf(
-            standardized - z_critical
-        ) + _STANDARD_NORMAL.cdf(-z_critical - standardized)
-    else:
-        ci_lower = ci_upper = rate_difference
-        power_achieved = 0.0
+    ci_lower = rate_difference - z_critical * difference_standard_error
+    ci_upper = rate_difference + z_critical * difference_standard_error
+    if not (isfinite(ci_lower) and isfinite(ci_upper)):
+        raise ValueError(range_error)
 
-    relative_effect = (rate_difference / control_rate * 100.0) if control_rate > 0 else None
+    standardized = abs(rate_difference) / difference_standard_error
+    power_achieved = two_sided_normal_power(standardized, z_critical)
+    if control_exposure <= treatment_exposure:
+        p_value = _conditional_p_value(control_events, total_events, control_exposure, treatment_exposure)
+    else:
+        p_value = _conditional_p_value(treatment_events, total_events, treatment_exposure, control_exposure)
 
     return {
         "p_value": p_value,
-        "control_rate": control_rate,
-        "treatment_rate": treatment_rate,
-        "rate_ratio": rate_ratio if (rate_ratio is None or isfinite(rate_ratio)) else None,
+        "control_rate": control_estimate,
+        "treatment_rate": treatment_estimate,
+        "rate_ratio": rate_ratio,
         "rate_difference": rate_difference,
         "relative_effect": relative_effect,
         "ci_lower": ci_lower,
@@ -173,32 +193,48 @@ def calculate_poisson_rate_sample_size(
     if not 2 <= variants_count <= MAX_SUPPORTED_VARIANTS:
         raise ValueError(f"variants_count must be between 2 and {MAX_SUPPORTED_VARIANTS}")
 
-    rate_ratio = 1.0 + mde_pct / 100
-    treatment_rate = baseline_rate * rate_ratio
-    pi_null = 0.5
-    pi_alternative = rate_ratio / (1.0 + rate_ratio)
+    uplift = mde_pct / 100
+    mde_absolute = baseline_rate * uplift
+    if not isfinite(mde_absolute) or mde_absolute <= 0:
+        raise ValueError("Poisson absolute MDE must be positive and finite")
+    rate_ratio = 1.0 + uplift
+    pi_alternative = rate_ratio / (2.0 + uplift)
 
     comparison_count = max(1, variants_count - 1)
     adjusted_alpha = alpha / comparison_count
-    z_alpha = _STANDARD_NORMAL.inv_cdf(1 - adjusted_alpha / 2)
+    z_alpha = two_sided_normal_critical(adjusted_alpha)
     z_power = _STANDARD_NORMAL.inv_cdf(power)
 
-    total_events = ceil(
-        (
-            z_alpha * sqrt(pi_null * (1 - pi_null))
-            + z_power * sqrt(pi_alternative * (1 - pi_alternative))
-        )
-        ** 2
-        / ((pi_alternative - pi_null) ** 2)
+    # For d = uplift, r = sqrt(1 + d), the event threshold is
+    # sqrt(m) >= (z_alpha * (2 + d) + 2 * z_power * r) / d.
+    # Use 2 + d = 2r + (d / (r + 1))^2 to retain tiny shifts from 1/2
+    # and avoid cancellation when the two quantiles are opposites.
+    root_ratio = sqrt(rate_ratio)
+    root_events = max(
+        0.0,
+        2 * (z_alpha + z_power) * root_ratio / uplift + z_alpha * uplift / (root_ratio + 1) ** 2,
     )
-    exposure_per_variant = total_events / (baseline_rate + treatment_rate)
-    sample_size_per_variant = ceil(exposure_per_variant / exposure_per_user)
+    event_target = root_events * root_events
+    if not isfinite(event_target):
+        raise ValueError("Poisson event count is too large to be finite")
+    total_events = max(1, ceil(event_target))
+    # The sum of the two rates may overflow even for a finite exposure.
+    exposure_per_variant = total_events / (2.0 + uplift) / baseline_rate
+    user_target = exposure_per_variant / exposure_per_user
+    if not isfinite(user_target):
+        raise ValueError("Poisson sample size is too large to be finite")
+    sample_size_per_variant = max(1, ceil(user_target))
+
+    split_label = f"{pi_alternative:.4f}"
+    if split_label == "0.5000":
+        split_label = f"1/2 + {uplift / (2 * (2 + uplift)):.6g}"
+    exposure_label = f"{exposure_per_variant:,.1f}" if exposure_per_variant >= 0.1 else f"{exposure_per_variant:.6g}"
 
     return {
         "metric_type": "count",
         "baseline_value": baseline_rate,
         "mde_pct": mde_pct,
-        "mde_absolute": baseline_rate * (mde_pct / 100),
+        "mde_absolute": mde_absolute,
         "alpha": alpha,
         "adjusted_alpha": adjusted_alpha,
         "power": power,
@@ -210,8 +246,8 @@ def calculate_poisson_rate_sample_size(
             (
                 "Poisson rate plan sized through the conditional test the analyzer runs: "
                 f"~{total_events:,} total events across both arms make the conditional binomial "
-                f"split (1/2 vs RR/(1+RR) = {pi_alternative:.4f}) detectable, i.e. "
-                f"{exposure_per_variant:,.1f} exposure units per variant at "
+                f"split (1/2 vs RR/(1+RR) = {split_label}) detectable, i.e. "
+                f"{exposure_label} exposure units per variant at "
                 f"{exposure_per_user:g} per user (Gu et al. 2008)."
             ),
             (

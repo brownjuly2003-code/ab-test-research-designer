@@ -10,6 +10,7 @@ from app.backend.app.http_runtime import build_runtime_summary
 from app.backend.app.http_utils import (
     AUTH_READ_ONLY_METHODS,
     get_auth_mode,
+    get_effective_auth_mode,
     resolve_client_identity,
 )
 from app.backend.app.redaction import mask_inline_credentials
@@ -96,39 +97,13 @@ def create_system_router(
         return True, f"{root} (writable; created on first run)"
 
     def _readiness_auth_mode() -> str:
-        """The auth posture as an operator would state it, with "open" reserved for open.
-
-        `get_auth_mode` answers a narrower question -- which of the two shared
-        tokens and the API keys are in play -- so it returns "open" for a
-        deployment held by the admin token alone, or by AB_PUBLIC_DEMO, even
-        though `http_runtime.auth_enabled` is true in both and anonymous
-        mutations already answer 401. On a readiness probe that would be a lie
-        in the dangerous direction, so those two cases get their own names.
-
-        Production without AB_ALLOW_INSECURE_PRODUCTION never reports "open"
-        either (I-02, docs/specs/production-auth.md R4): `auth_enabled` is true
-        there whatever the key table holds, so a keys-only deployment whose key
-        rows were deleted outside the API reports "closed" — shut, with no
-        usable credential left — instead of "open".
-
-        The API-key lookup is a database read; readyz already reads the database
-        for its storage checks, and a failure there must not turn a readiness
-        answer into a 500, so it degrades to "no keys" rather than propagating.
-        """
+        # Storage failures already appear in the readiness checks. Keep returning
+        # them even if the API-key lookup also fails.
         try:
             api_keys_enabled = repository.has_api_keys()
         except Exception:  # pragma: no cover - storage failure already reported above
             api_keys_enabled = False
-        mode = get_auth_mode(settings.api_token, settings.readonly_api_token, api_keys_enabled)
-        if mode != "open":
-            return mode
-        if settings.admin_token:
-            return "admin_only"
-        if settings.public_demo:
-            return "public_demo"
-        if settings.is_production and not settings.allow_insecure_production:
-            return "closed"
-        return "open"
+        return get_effective_auth_mode(settings, api_keys_enabled)
 
     @router.get("/readyz", response_model=ReadinessResponse)
     def readyz(response: Response) -> ReadinessResponse:

@@ -12,6 +12,8 @@ import math
 import warnings
 from statistics import NormalDist
 
+from app.backend.app.stats.binary import two_sided_normal_critical
+
 _NORMAL = NormalDist()
 _LARGE_DF = 1e6
 _BETACF_MAX_ITER = 200
@@ -70,11 +72,11 @@ def _betacf(a: float, b: float, x: float) -> float:
     return h
 
 
-def _betainc_regularized(a: float, b: float, x: float) -> float:
+def _betainc_regularized(a: float, b: float, x: float, *, scale: float = 1.0) -> float:
     if x <= 0.0:
         return 0.0
     if x >= 1.0:
-        return 1.0
+        return scale
     log_bt = (
         math.lgamma(a + b)
         - math.lgamma(a)
@@ -82,10 +84,54 @@ def _betainc_regularized(a: float, b: float, x: float) -> float:
         + a * math.log(x)
         + b * math.log(1.0 - x)
     )
-    bt = math.exp(log_bt)
     if x < (a + 1.0) / (a + b + 2.0):
-        return bt * _betacf(a, b, x) / a
-    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+        fraction = _betacf(a, b, x)
+        if log_bt < -700:
+            # Apply every factor before rounding a subnormal probability.
+            return math.exp(log_bt + math.log(scale * fraction / a))
+        return scale * (math.exp(log_bt) * fraction / a)
+    return scale * (1.0 - math.exp(log_bt) * _betacf(b, a, 1.0 - x) / b)
+
+
+def t_pdf(value: float, df: float) -> float:
+    """Student-t density with the same large-df limit as the CDF and quantile."""
+    if not math.isfinite(df) or df <= 0 or df >= _LARGE_DF:
+        return _NORMAL.pdf(value)
+    log_density = (
+        math.lgamma((df + 1) / 2) - math.lgamma(df / 2)
+        - 0.5 * math.log(df * math.pi) - (df + 1) / 2 * math.log1p(value * value / df)
+    )
+    return math.exp(log_density)
+
+
+def _t_tail(value: float, df: float, *, scale: float) -> float:
+    """Scaled two-sided tail for a finite value and finite positive df."""
+    square = value * value
+    if math.isinf(square):
+        # I_x(a, 1/2) = x^a / (a B(a, 1/2)) to relative O(x) here. The
+        # logarithm of x is representable even if x = df / (df + t²) is not.
+        a = df / 2
+        log_tail = (
+            a * (math.log(df) - 2 * math.log(abs(value)))
+            + math.lgamma(a + 0.5) - math.lgamma(a + 1) - math.lgamma(0.5) + math.log(scale)
+        )
+        return math.exp(log_tail)
+
+    denominator = df + square
+    x = df / denominator
+    if x > (df + 2) / (df + 5):
+        # Compute 1−x directly on the complementary beta branch, including near t=0.
+        return scale * (1 - _betainc_regularized(0.5, df / 2, square / denominator))
+    return _betainc_regularized(df / 2, 0.5, x, scale=scale)
+
+
+def two_sided_t_p_value(value: float, df: float) -> float:
+    """P(|T| >= |value|), preserving subnormal probabilities in both tails."""
+    if not math.isfinite(df) or df <= 0 or df >= _LARGE_DF:
+        return math.erfc(abs(value) / math.sqrt(2.0))
+    if math.isinf(value):
+        return 0.0
+    return _t_tail(value, df, scale=1.0)
 
 
 def t_cdf(value: float, df: float) -> float:
@@ -100,8 +146,7 @@ def t_cdf(value: float, df: float) -> float:
         return _NORMAL.cdf(value)
     if not math.isfinite(value):
         return 0.0 if value < 0 else 1.0
-    x = df / (df + value * value)
-    half = 0.5 * _betainc_regularized(df / 2.0, 0.5, x)
+    half = _t_tail(value, df, scale=0.5)
     return 1.0 - half if value >= 0 else half
 
 
@@ -118,8 +163,7 @@ def t_sf(value: float, df: float) -> float:
         return 0.5 * math.erfc(value / math.sqrt(2.0))
     if not math.isfinite(value):
         return 1.0 if value < 0 else 0.0
-    x = df / (df + value * value)
-    half = 0.5 * _betainc_regularized(df / 2.0, 0.5, x)
+    half = _t_tail(value, df, scale=0.5)
     return half if value >= 0 else 1.0 - half
 
 
@@ -138,7 +182,13 @@ def f_sf(f_value: float, df1: float, df2: float) -> float:
         raise ValueError("F degrees of freedom must be positive and finite")
     if f_value <= 0:
         return 1.0
-    x = df2 / (df1 * f_value + df2)
+    scaled_f = df1 * f_value
+    denominator = scaled_f + df2
+    x = df2 / denominator
+    # On the complementary beta branch compute 1-x from F directly. For a
+    # small positive F, x can round to one while the lower tail is measurable.
+    if x > (df2 + 2) / (df1 + df2 + 4):
+        return 1.0 - _betainc_regularized(df1 / 2.0, df2 / 2.0, scaled_f / denominator)
     return _betainc_regularized(df2 / 2.0, df1 / 2.0, x)
 
 
@@ -171,3 +221,39 @@ def t_ppf(probability: float, df: float) -> float:
         else:
             hi = mid
     return 0.5 * (lo + hi)
+
+
+def two_sided_t_critical(alpha: float, df: float, *, scale: float = 1.0) -> float:
+    """Positive Welch critical value times a positive scale, or infinity on overflow."""
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must be between 0 and 1")
+    if not math.isfinite(df) or df <= 0 or df >= _LARGE_DF:
+        return two_sided_normal_critical(alpha) * scale
+    # Even a Cauchy quantile is inside t_ppf's bracket at these levels (Welch df >= 1).
+    if alpha >= 1e-8:
+        return -t_ppf(alpha / 2, df) * scale
+
+    # The two-sided tail is I_x(a, 1/2), with a=df/2 and x=df/(df+t²).
+    # On [0,x], the beta integrand's (1-u)^(-1/2) factor lies between
+    # 1 and (1-x)^(-1/2). These bounds bracket log(x) even if x underflows.
+    a = df / 2
+    log_factor = math.lgamma(a + 0.5) - math.lgamma(a + 1) - math.lgamma(0.5)
+    log_alpha = math.log(alpha)
+    upper = (log_alpha - log_factor) / a
+    lower = upper + 0.5 * math.log(-math.expm1(upper)) / a
+    for _ in range(60):
+        mid = (lower + upper) / 2
+        if mid == lower or mid == upper:
+            break
+        x = math.exp(mid)
+        log_tail = log_factor + a * mid + 0.5 * math.log(-math.expm1(mid)) + math.log(_betacf(a, 0.5, x))
+        if log_tail < log_alpha:
+            lower = mid
+        else:
+            upper = mid
+    log_x = (lower + upper) / 2
+    log_critical = 0.5 * (math.log(df) + math.log(-math.expm1(log_x)) - log_x)
+    try:
+        return math.exp(log_critical + math.log(scale))
+    except OverflowError:
+        return math.inf

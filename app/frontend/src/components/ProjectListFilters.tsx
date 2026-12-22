@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ProjectMetricTypeFilter } from "./sidebar/useProjectFilters";
@@ -27,22 +26,7 @@ export default function ProjectListFilters({
   onClearFilters,
 }: ProjectListFiltersProps) {
   const { t } = useTranslation();
-  const [draftQuery, setDraftQuery] = useState(query);
-  const hasActiveFilters = query.trim().length > 0 || status !== "active" || metricType !== "all" || sortBy !== "updated_desc";
-
-  useEffect(() => {
-    setDraftQuery(query);
-  }, [query]);
-
-  useEffect(() => {
-    const timeoutId = window.setTimeout(() => {
-      if (draftQuery !== query) {
-        onQueryChange(draftQuery);
-      }
-    }, 300);
-
-    return () => window.clearTimeout(timeoutId);
-  }, [draftQuery, onQueryChange, query]);
+  const hasActiveFilters = query.length > 0 || status !== "active" || metricType !== "all" || sortBy !== "updated_desc";
 
   return (
     <fieldset
@@ -76,8 +60,8 @@ export default function ProjectListFilters({
           id="saved-projects-search"
           type="text"
           placeholder={t("projectListFilters.searchPlaceholder")}
-          value={draftQuery}
-          onChange={(event) => setDraftQuery(event.target.value)}
+          value={query}
+          onChange={(event) => onQueryChange(event.target.value)}
         />
       </div>
       <div

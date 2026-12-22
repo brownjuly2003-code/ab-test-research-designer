@@ -1,26 +1,27 @@
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
 import { useTranslation } from "react-i18next";
 
 import { slackInstallUrl } from "../../lib/api";
+import { lazyPanel } from "../PanelRecovery";
 import { useSlackStatus } from "./useSlackStatus";
 
-const ApiKeyManager = lazy(() => import("../ApiKeyManager"));
-const WebhookManager = lazy(() => import("../WebhookManager"));
+const ApiKeyManager = lazyPanel(() => import("../ApiKeyManager"));
+const WebhookManager = lazyPanel(() => import("../WebhookManager"));
 
 export default function ApiKeysTab() {
   const { t } = useTranslation();
   const { status: slackStatus, error: slackStatusError, loading: slackStatusLoading } = useSlackStatus();
 
   return (
-    <Suspense
-      fallback={
+    <>
+      <Suspense fallback={
         <div className="card">
           <h3>{t("sidebarPanel.apiKeysFallback.title")}</h3>
-          <p className="muted">{t("sidebarPanel.apiKeysFallback.loading")}</p>
+          <p className="muted" role="status">{t("sidebarPanel.apiKeysFallback.loading")}</p>
         </div>
-      }
-    >
-      <ApiKeyManager />
+      }>
+        <ApiKeyManager />
+      </Suspense>
       <div className="card" data-testid="slack-app-tile">
         <div className="section-heading">
           <div>
@@ -64,7 +65,14 @@ export default function ApiKeysTab() {
           </button>
         </div>
       </div>
-      <WebhookManager />
-    </Suspense>
+      <Suspense fallback={
+        <div className="card">
+          <h3>{t("webhooks.title")}</h3>
+          <p className="muted" role="status">{t("webhooks.loading")}</p>
+        </div>
+      }>
+        <WebhookManager />
+      </Suspense>
+    </>
   );
 }

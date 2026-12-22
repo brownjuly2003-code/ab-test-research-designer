@@ -6,6 +6,7 @@ frequentist/Bayesian/SRM output; the sequential-crossing and information-fractio
 hand-built live-stats dict where engineering a crossing through the real planner is awkward.
 """
 
+import math
 import sys
 from pathlib import Path
 
@@ -185,7 +186,7 @@ def test_nonsignificant_primary_test_with_interval_excluding_zero(control, treat
     design = _binary_design(traffic_split=split)
     live = build_live_stats("e", design, _aggregates(_arm(0, *control), _arm(1, *treatment)))
     analysis = live["comparisons"][0]["analysis"]
-    assert analysis["p_value"] == pytest.approx(0.050399)
+    assert analysis["p_value"] == pytest.approx(0.05039928287148234, abs=1e-14)
     assert not analysis["is_significant"]
     assert analysis["ci_lower"] > 0 or analysis["ci_upper"] < 0
 
@@ -359,6 +360,57 @@ def _ok_comparison(
     }
 
 
+@pytest.mark.parametrize(("users", "control", "treatment", "probability", "verdict", "confidence"), [
+    (11_098, 5966, 5793, 0.009996665739696076, "no_ship", "high"),
+    (11_098, 5793, 5966, 0.9900033342603039, "ship", "high"),
+    (11_217, 5858, 5981, 0.950002550351797, "ship", "medium"),
+    (200_060_554, 100_025_161, 100_001_894, 0.00999999980334683, "no_ship", "high"),
+])
+def test_large_binary_posteriors_preserve_decision_thresholds(
+    users: int, control: int, treatment: int, probability: float, verdict: str, confidence: str,
+) -> None:
+    # High-precision beta integrals and a hypergeometric sum for the largest sample.
+    design = _binary_design(mde_pct=35)
+    design["metrics"].update(baseline_value=0.005, alpha=0.2, power=0.6)
+    live = build_live_stats("e", design, _aggregates(_arm(0, users, control), _arm(1, users, treatment)))
+    decision = synthesize_decision(live, project_payload=design)
+    assert (decision["verdict"], decision["confidence"]) == (verdict, confidence)
+    assert live["comparisons"][0]["probability_treatment_beats_control"] == pytest.approx(
+        probability, rel=0, abs=1e-14,
+    )
+
+
+@pytest.mark.parametrize(("control", "treatment", "confidence"), [
+    (2, 21, "high"),
+    (110_000_000_000_000, 990_000_000_000_003, "medium"),
+])
+def test_sparse_binary_loss_keeps_the_exact_probability_and_confidence(
+    control: int, treatment: int, confidence: str,
+) -> None:
+    design = _binary_design(traffic_split=[control, treatment], mde_pct=800)
+    live = build_live_stats("e", design, _aggregates(_arm(0, control, 1), _arm(1, treatment, 0)))
+    # P(Beta(1, treatment+1) > Beta(2, control)) is E[(1 - control_rate)^(treatment+1)].
+    total = control + treatment
+    expected = control * (control + 1) / ((total + 1) * (total + 2))
+    assert live["comparisons"][0]["probability_treatment_beats_control"] == expected
+    decision = synthesize_decision(live, project_payload=design)
+    assert decision["verdict"] == "no_ship"
+    assert "significant_loss" in _codes(decision["reasons"])
+    assert decision["confidence"] == confidence
+
+
+@pytest.mark.parametrize(("probability", "confidence"), [
+    (math.nextafter(0.01, 0.0), "high"),
+    (0.01, "high"),
+    (math.nextafter(0.01, 1.0), "medium"),
+])
+def test_loss_confidence_uses_the_inclusive_one_percent_cutoff(probability: float, confidence: str) -> None:
+    comparison = _ok_comparison(arm=1, effect=-3.0, significant=True, prob=probability, seq_sig=None)
+    decision = synthesize_decision(_live_stats(comparisons=[comparison], sequential={"status": "fixed_horizon"}))
+    assert decision["verdict"] == "no_ship"
+    assert decision["confidence"] == confidence
+
+
 def test_significant_loss_with_undefined_relative_change_reports_absolute_effect() -> None:
     comparison = _ok_comparison(arm=1, effect=-3.0, significant=True, prob=None, seq_sig=None, effect_relative=None)
     stats = _live_stats(comparisons=[comparison], sequential={"status": "fixed_horizon"})
@@ -529,6 +581,58 @@ def test_guardrail_blocker_identifies_only_treatments_that_breached() -> None:
 
 
 # --- practical significance policy (ADR 0001 / audit F-07) ------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("users", "mde_pct", "threshold", "verdict", "reason"),
+    [
+        (10_000, 31.0108448, 3.10108448, "no_ship", "practical_threshold_uncertain"),
+        (5_000, 27.285518, 2.7285518, "ship", "practical_threshold_met"),
+    ],
+)
+def test_decision_compares_the_unrounded_design_threshold(
+    users: int, mde_pct: float, threshold: float, verdict: str, reason: str,
+) -> None:
+    # 10% vs 14%. Rounding the MWE to six places moves it across the Newcombe lower bound.
+    decision = _decide(
+        _binary_design(mde_pct=mde_pct),
+        _arm(0, users, users // 10),
+        _arm(1, users, users * 14 // 100),
+    )
+    assert decision["verdict"] == verdict
+    practical = decision["evidence"]["winning_arms"][0]["practical"]
+    params = next(item["params"] for item in decision["reasons"] if item["code"] == reason)
+    assert decision["policy"]["minimum_worthwhile_effect"] == practical["mwe"] == params["mwe"] == threshold
+    assert (params["ci_lower"] >= threshold) == (verdict == "ship")
+
+
+@pytest.mark.parametrize(
+    ("metric_type", "inputs", "threshold"),
+    [
+        ("continuous", {"baseline_value": 0.00001, "mde_pct": 1}, 1e-7),
+        ("binary", {"minimum_worthwhile_effect": 1e-9}, 1e-7),
+        ("binary", {"baseline_value": 0.1, "mde_pct": 20}, 2.0),
+    ],
+)
+def test_practical_threshold_stays_active_and_accepts_exact_equality(
+    metric_type: str, inputs: dict, threshold: float,
+) -> None:
+    comparison = _ok_comparison(
+        arm=1, effect=threshold * 1.5, significant=True, prob=0.99, seq_sig=None,
+        ci_lower=threshold, ci_upper=threshold * 2,
+    )
+    live = _live_stats(comparisons=[comparison], sequential={"status": "fixed_horizon", "information_fraction": 1.0})
+    live["metric_type"] = metric_type
+    live["decision_policy_inputs"] = inputs
+    met = synthesize_decision(live)
+    assert met["policy"]["minimum_worthwhile_effect"] == threshold
+    assert met["verdict"] == "ship"
+    assert "practical_threshold_met" in _codes(met["reasons"])
+
+    comparison["analysis"]["ci_lower"] = threshold / 2
+    uncertain = synthesize_decision(live)
+    assert uncertain["verdict"] == "no_ship"
+    assert "practical_threshold_uncertain" in _codes(uncertain["reasons"])
 
 
 def test_trivial_but_significant_effect_does_not_ship() -> None:

@@ -1,5 +1,11 @@
 {
   "app": {
+    "panelLoadFailed": "Impossible de charger cette section. Vérifiez votre connexion et rechargez la page.",
+    "exportBeforeReload": "Le brouillon de cet onglet risque d’être perdu. Exportez-le avant de recharger la page dans votre navigateur.",
+    "copyResultsBeforeReload": "Copiez les résultats non enregistrés avant de recharger la page. Le brouillon exporté ne contient pas ces modifications.",
+    "reloadPage": "Recharger la page",
+    "loadingProjects": "Chargement des outils du projet…",
+    "loadingResults": "Chargement des résultats…",
     "skipToMainContent": "Passer au contenu principal",
     "eyebrow": "Planificateur d'expériences locales",
     "title": "Concepteur de recherche pour tests A/B",
@@ -7,7 +13,8 @@
     "helpLink": "Théorie",
     "language": {
       "label": "Langue",
-      "ariaLabel": "Language preference",
+      "ariaLabel": "Choisir la langue",
+      "loadFailed": "Impossible de charger la langue sélectionnée. Réessayez.",
       "options": {
         "en": "Anglais",
         "ru": "Russe",
@@ -22,12 +29,12 @@
       "label": "Thème",
       "ariaLabel": "Préférence de thème",
       "buttonAria": {
-        "light": "Thème lumière",
+        "light": "Thème clair",
         "dark": "Thème sombre",
-        "system": "Thème système"
+        "system": "Automatique selon le thème du système"
       },
       "options": {
-        "light": "Lumière",
+        "light": "Clair",
         "dark": "Sombre",
         "system": "Auto"
       }
@@ -45,6 +52,7 @@
         "tokenLabel": "Clé API (session uniquement, jamais enregistrée)",
         "info": "Votre clé reste dans le stockage de la session du navigateur et est effacée lorsque vous fermez cet onglet.",
         "useLocal": "Utilisez plutôt local",
+        "storageFailed": "Impossible de modifier les paramètres du fournisseur dans cet onglet. Les suggestions externes sont suspendues. Vérifiez le stockage du navigateur et réessayez.",
         "tokenRequiredFallback": "Jeton requis - retour aux suggestions locales"
       }
     }
@@ -67,6 +75,10 @@
     }
   },
   "wizardReview": {
+    "harmIncrease": "hausse défavorable",
+    "harmDecrease": "baisse défavorable",
+    "binaryGuardrail": "{{name}} (binaire, référence {{rate}} %, {{harm}}, tolérance {{margin}} %)",
+    "continuousGuardrail": "{{name}} (continue, moyenne {{mean}}, écart type {{std}}, {{harm}}, tolérance {{margin}} %)",
     "title": "Examiner les entrées",
     "savedProjectTitle": "Révision d'un projet enregistré",
     "newDraftTitle": "Réviser un nouveau brouillon",
@@ -173,6 +185,7 @@
         "long_test_possible": "Test long possible",
         "holdout_fraction": "Fraction de holdout",
         "mutually_exclusive_experiments": "Expériences mutuellement exclusives",
+        "n_looks": "Nombre d’analyses prévues, analyse finale comprise",
         "analysis_mode": "Cadre d'analyse",
         "desired_precision": "Précision souhaitée",
         "credibility": "Niveau de crédibilité"
@@ -242,7 +255,8 @@
     },
     "interimAnalyses": {
       "title": "Analyses intermédiaires",
-      "tooltip": "Nombre de fois où vous prévoyez de vérifier les résultats au cours de l'expérience. 1 conserve le test standard à horizon fixe. 2-5 permet une surveillance séquentielle du groupe O'Brien-Fleming avec des limites d'arrêt précoces.",
+      "tooltip": "Comptez aussi l’analyse finale. Choisissez 1 pour un horizon fixe ou de 2 à 20 pour un suivi séquentiel avec les seuils d’arrêt d’O’Brien et Fleming.",
+      "total": "{{total}} avec l’analyse finale",
       "options": {
         "1": "1 - Horizon fixe (pas d'analyses intermédiaires)",
         "2": "2 - Un intérim + final",
@@ -298,29 +312,52 @@
       "updateProject": "Mettre à jour le projet"
     },
     "validation": {
+      "invalidDraftFormat": "La structure ou les types de données du fichier JSON ne correspondent pas au format de l’expérience.",
+      "invalidDraftJson": "Le fichier du brouillon contient une erreur de syntaxe JSON.",
       "projectNameRequired": "Le nom du projet est requis.",
       "changeDescriptionRequired": "La description du changement est requise.",
-      "trafficSplitPositive": "La répartition du trafic doit contenir au moins deux poids positifs.",
+      "trafficSplitPositive": "La répartition du trafic doit contenir au moins deux poids entiers positifs.",
       "trafficSplitLength": "La longueur de répartition du trafic doit correspondre au nombre de variantes.",
-      "expectedDailyTrafficPositive": "Le trafic quotidien attendu doit être supérieur à 0.",
+      "expectedDailyTrafficPositive": "Le trafic quotidien attendu doit être un entier positif.",
       "audienceShareRange": "La part d'audience du test doit être comprise entre 0 et 1.",
       "variantsCountRange": "Le nombre de variantes doit être un nombre entier compris entre 2 et 10.",
       "primaryMetricRequired": "Le nom de la métrique principale est obligatoire.",
       "binaryBaselineRange": "La valeur de base binaire doit être comprise entre 0 et 1.",
       "continuousBaselinePositive": "La valeur de référence continue doit être supérieure à 0.",
+      "ratioBaselinePositive": "La valeur de référence d’une métrique de ratio doit être supérieure à 0.",
+      "countBaselinePositive": "La valeur de référence d’une métrique de comptage doit être supérieure à 0.",
+      "exposurePerUserPositive": "L’exposition par utilisateur doit être supérieure à 0.",
       "mdePositive": "MDE % doit être supérieur à 0.",
       "alphaRange": "Alpha doit être compris entre 0 et 1.",
       "powerRange": "La puissance doit être comprise entre 0 et 1.",
       "continuousStdPositive": "Les métriques continues nécessitent un développement standard positif.",
+      "ratioStdPositive": "Les métriques de ratio nécessitent un écart-type positif.",
+      "numeratorName": "Indiquez le nom de la métrique du numérateur (100 caractères maximum).",
+      "denominatorName": "Indiquez le nom de la métrique du dénominateur (100 caractères maximum).",
+      "distinctRatioMetrics": "Utilisez des métriques différentes pour le numérateur et le dénominateur.",
+      "tostMarginPositive": "Indiquez une marge d’équivalence positive pour le test TOST.",
+      "plannedTestMismatch": "Choisissez une méthode d’analyse compatible avec cette métrique.",
+      "clusterSizeMin": "La taille moyenne des grappes doit être d’au moins 1.",
+      "iccRange": "Le coefficient de corrélation intraclasse (ICC) doit être compris entre 0 et 1 inclus.",
+      "mutuallyExclusiveMax": "Le nombre d’expériences mutuellement exclusives ne peut pas dépasser 100.",
       "cupedStdPositive": "Le développement standard préalable au test CUPED doit être positif.",
       "cupedCorrelationRange": "La corrélation CUPED doit être comprise entre -1 et 1.",
-      "desiredPrecisionPositive": "La précision souhaitée doit être supérieure à 0 en mode bayésien.",
+      "desiredPrecisionPositive": "La précision souhaitée doit être supérieure à 0.",
+      "analysisMode": "Choisissez une analyse fréquentiste ou bayésienne.",
+      "lookCount": "Choisissez de 1 à 20 analyses, analyse finale comprise.",
+      "sequentialAlpha": "L’analyse séquentielle exige un alpha d’au moins 0,0001 par comparaison.",
+      "sequentialPowerMax": "La puissance maximale en analyse séquentielle est de 0,999999.",
+      "sequentialPowerMin": "En analyse séquentielle, la puissance doit dépasser la moitié de l’alpha par comparaison.",
       "credibilityRange": "La crédibilité doit être comprise entre 0,5 et 1.",
       "guardrailsMax": "Les métriques de garde-corps ne peuvent pas dépasser 3 éléments.",
       "guardrailNameRequired": "Les noms de métriques de garde-corps sont obligatoires.",
+      "guardrailNameLength": "Le nom d’une métrique de garde-fou ne peut pas dépasser 100 caractères.",
+      "guardrailMargin": "La tolérance de la métrique de garde-fou doit être positive ou nulle.",
+      "guardrailDirection": "Indiquez dans quel sens la métrique de garde-fou se détériore.",
       "guardrailBinaryBaselineRange": "Les garde-corps binaires nécessitent un % de base compris entre 0 et 100.",
       "guardrailContinuousFields": "Les garde-corps continus nécessitent une moyenne de base et une évolution standard positive.",
       "guardrailMetricType": "Le type de métrique de garde-corps doit être binaire ou continu.",
+      "primaryMetricType": "La métrique principale doit être de type binaire, continu, ratio ou comptage.",
       "metricType": "Le type de métrique doit être binaire ou continu.",
       "holdoutFractionRange": "La fraction de holdout doit être comprise entre 0 et 1.",
       "mutuallyExclusiveMin": "Les expériences mutuellement exclusives doivent être un entier d'au moins 1."
@@ -340,13 +377,16 @@
       "import_project": "Restaurer à partir d'une sauvegarde d'espace de travail"
     },
     "demos": {
+      "openFailed": "Impossible d’ouvrir cette démo.",
+      "showMore": "Voir plus de démos",
+      "unavailable": "Impossible de charger les projets de démonstration.",
       "heading": "Explorer les projets de démonstration",
       "subtitle": "Expériences préchargées avec analyses enregistrées — ouvrez-en une pour voir le rapport complet.",
       "analyzed": "Analyse enregistrée",
       "open": "Ouvrir la démo",
       "opening": "Ouverture…",
       "durationDays_one": "{{count}} jour",
-      "durationDays_other": "{{count}} jours"
+      "durationDays": "{{count}} jours"
     },
     "facts": "10 analyseurs statistiques · 4 types de métriques · séquentiel & bayésien · 7 langues"
   },
@@ -423,7 +463,7 @@
         "duration": "Durée : {{value}} jours",
         "warnings": "Avertissements : {{value}}",
         "powerCurvesTitle": "Courbes de puissance",
-        "powerCurvesSubtitle": "Chaque ligne affiche la taille de l'échantillon par variante sur les points MDE à la puissance configurée du projet.",
+        "powerCurvesSubtitle": "Chaque courbe indique la taille d’échantillon nécessaire pour différentes valeurs de MDE à la puissance fixée pour le projet.",
         "sensitivityTitle": "Grille de sensibilité",
         "sensitivitySubtitle": "Matrices de durée par projet pour MDE et combinaisons de puissance, calculées sans analyses intermédiaires (horizon fixe).",
         "sensitivityUnavailable": "Données de sensibilité indisponibles.",
@@ -520,21 +560,24 @@
       "intervalHalfWidth": "intervalle demi-largeur."
     },
     "sequentialDesign": {
+      "incomplete": "Les seuils d’arrêt de cette analyse sont incomplets.",
       "unavailable": "Les limites séquentielles ne sont pas configurées pour l'analyse actuelle.",
       "title": "Conception séquentielle de groupe (O'Brien-Fleming)",
       "adjustedSampleSize": "Taille de l'échantillon ajustée :",
       "perVariant": "par variante",
       "maximumLabel": "maximum séquentiel",
       "fixedHorizonCompanion": "Calculé sans analyses intermédiaires (horizon fixe) ; le plan ci-dessus est le maximum du plan séquentiel.",
-      "moreThanFixedHorizon": "plus qu'un horizon fixe",
+      "moreThanFixedHorizon": "{{percent}} de plus qu’à horizon fixe",
       "columns": {
-        "look": "Regarder",
+        "look": "Analyse",
         "infoFraction": "Fraction d'information",
-        "cumulativeAlphaSpent": "Sperme. α dépensé",
-        "zBoundary": "Limite Z",
-        "stopIf": "Arrêtez si |Z| ≥"
+        "cumulativeAlphaSpent": "Dépense cumulée d’α",
+        "lowerBoundary": "Limite basse de Z",
+        "upperBoundary": "Limite haute de Z"
       },
-      "footer": "Arrêtez-vous tôt à tout examen prévu si la statistique Z absolue observée dépasse la limite. Sinon, passez à l’analyse suivante."
+      "cumulativeSample": "Effectif cumulé",
+      "chartLabel": "Limites d’O’Brien et Fleming pour {{looks}}",
+      "footer": "Lors d’une analyse intermédiaire prévue, arrêtez le test si la valeur observée de Z est inférieure à la limite basse ou supérieure à la limite haute."
     },
     "srmCheck": {
       "title": "Le trafic s’est-il réparti comme prévu ?",
@@ -786,7 +829,11 @@
       },
       "sampleSizeBreakdown": {
         "title": "Répartition de la taille de l'échantillon",
-        "description": "Exemple d'exigence par variante affiché à côté de l'allocation de trafic configurée."
+        "description": "La part de trafic est indiquée pour chaque variante. Les effectifs approximatifs répartissent l’échantillon total prévu selon ces parts.",
+        "average": "Moyenne par variante",
+        "variant": "Variante {{index}}",
+        "share": "{{share}} du trafic",
+        "users": "{{value}} utilisateurs"
       },
       "calculationSummary": {
         "title": "Résumé du calcul",
@@ -795,6 +842,7 @@
         "mdePct": "MDE%",
         "mdeAbsolute": "MDE absolu",
         "alpha": "Alpha",
+        "adjustedAlpha": "Alpha ajusté",
         "power": "Pouvoir"
       },
       "assumptions": {
@@ -819,15 +867,14 @@
       }
     },
     "panel": {
-      "sensitivityUnavailableHistorical": "L'analyse de sensibilité n'est pas disponible pour les instantanés historiques.",
+      "sensitivityUnavailableHistorical": "Les données enregistrées pour cette exécution sont insuffisantes pour une analyse de sensibilité.",
       "sensitivityUnavailableCurrentDraft": "L’analyse de sensibilité n’est pas disponible pour la version actuelle.",
       "sensitivityUnavailable": "Analyse de sensibilité indisponible.",
       "sensitivityUnavailableForConfiguration": "Analyse de sensibilité non disponible pour cette configuration.",
       "backendReadOnly": "Le backend s'exécute en mode lecture seule.",
       "runAnalysisBeforeExportingReport": "Exécutez une analyse avant d’exporter un rapport.",
-      "saveProjectBeforePdf": "Enregistrez le projet et conservez un instantané d'analyse avant d'exporter un PDF..",
+      "saveSnapshotBeforeExport": "Enregistrez un instantané de cette analyse pour l’exporter au format PDF, CSV ou Excel.",
       "runAnalysisBeforeExportingProjectData": "Exécutez une analyse avant d’exporter les données du projet.",
-      "saveProjectBeforeProjectData": "Enregistrez le projet avant d'exporter les données CSV ou Excel.",
       "runAnalysisBeforeStandaloneExport": "Exécutez une analyse avant d’exporter le rapport complet.",
       "standaloneExportFailed": "L'exportation du rapport complet a échoué.",
       "savedSnapshot": "Instantané enregistré",
@@ -878,19 +925,19 @@
         "manual": "Manuel",
         "execution": "Exécution"
       },
-      "variantsCount_one": "Variante {{count}}",
-      "variantsCount_other": "Variantes de {{count}}",
-      "cellsCount_one": "Cellule {{count}}",
-      "cellsCount_other": "Cellules {{count}}",
-      "looksCount_one": "Look {{count}}",
-      "looksCount_other": "{{count}} ressemble",
-      "warningsCount_one": "Avertissement {{count}}",
-      "warningsCount_other": "Avertissements {{count}}",
-      "metricsCount_one": "Métrique {{count}}",
-      "metricsCount_other": "Métriques {{count}}",
-      "itemsCount_one": "Article {{count}}",
-      "itemsCount_other": "Articles {{count}}",
-      "credibilityInterval": "Intervalle {{percent}}%",
+      "variantsCount_one": "{{count}} variante",
+      "variantsCount": "{{count}} variantes",
+      "cellsCount_one": "{{count}} cellule",
+      "cellsCount": "{{count}} cellules",
+      "looksCount_one": "{{count}} analyse",
+      "looksCount": "{{count}} analyses",
+      "warningsCount_one": "{{count}} avertissement",
+      "warningsCount": "{{count}} avertissements",
+      "metricsCount_one": "{{count}} métrique",
+      "metricsCount": "{{count}} métriques",
+      "itemsCount_one": "{{count}} élément",
+      "itemsCount": "{{count}} éléments",
+      "credibilityInterval": "Intervalle {{percent}}",
       "noAnalysisYet": "Aucune analyse pour l'instant. Terminez l’assistant et exécutez d’abord le flux backend déterministe.",
       "stages": {
         "tocLabel": "Sections de résultats",
@@ -966,6 +1013,11 @@
       "srmOk": "Équilibré",
       "srmDetected": "Écart",
       "srmInsufficient": "Données insuffisantes",
+      "srmExplanation": {
+        "ok": "La répartition du trafic est conforme aux prévisions.",
+        "srm_detected": "La répartition diffère des prévisions (p < 0,001). Vérifiez l’affectation et le suivi des événements avant de vous fier aux résultats.",
+        "insufficient_data": "Il y a encore trop peu d’expositions pour vérifier la répartition du trafic."
+      },
       "comparisonTitle": "{{treatment}} vs {{control}}",
       "comparisonPending": "Pas encore assez de données pour un test.",
       "armExposures": "{{exposed}} exposés · {{converted}} convertis",
@@ -1331,8 +1383,14 @@
     "title": "Graphique indisponible",
     "description": "Le rendu a échoué. Les données brutes sont présentées ci-dessous pour inspection."
   },
+  "backendAccess": {
+    "checking": "Vérification des droits d’écriture en cours. Vous pouvez continuer à modifier le brouillon.",
+    "unavailable": "Le serveur est indisponible. Les opérations d’écriture restent désactivées jusqu’au rétablissement des contrôles d’état et des diagnostics.",
+    "unconfirmed": "Les droits d’accès au serveur restent à confirmer. Actualisez les diagnostics ou saisissez un jeton d’API pour cette session du navigateur.",
+    "readOnly": "Cette session est en lecture seule. Les outils de calcul, l’analyse et l’exportation de rapports restent disponibles. Un jeton avec des droits d’écriture est nécessaire pour enregistrer, importer un espace de travail ou modifier des projets."
+  },
   "toastSystem": {
-    "dismissAriaLabel": "Ignorer le toast",
+    "dismissAriaLabel": "Fermer la notification",
     "close": "Fermer"
   },
   "chartExport": {
@@ -1343,7 +1401,9 @@
     "png": "PNG",
     "errors": {
       "imageRenderFailed": "Le rendu de l'image graphique a échoué.",
-      "canvasUnavailable": "Le contexte Canvas 2D n’est pas disponible."
+      "canvasUnavailable": "Le contexte Canvas 2D n’est pas disponible.",
+      "chartUnavailable": "Le graphique n’est pas disponible au téléchargement.",
+      "downloadFailed": "Impossible de télécharger le graphique. Réessayez."
     }
   },
   "inlineConfirmButton": {
@@ -1362,6 +1422,11 @@
       "importedDraftFrom": "Brouillon importé de {{fileName}}. Enregistrez-le pour créer un nouvel enregistrement de projet local.",
       "restoredBrowserDraft": "Brouillon de navigateur non enregistré restauré.",
       "templateLoaded": "Modèle {{templateName}} chargé dans l'assistant.",
+      "draftStorageUnavailable": "L’enregistrement automatique est désactivé. Le navigateur n’a pas pu lire votre brouillon. Exportez vos modifications avant de quitter cette page.",
+      "draftWriteFailed": "Impossible d’enregistrer le brouillon dans ce navigateur. Exportez vos modifications avant de quitter cette page.",
+      "draftCorrupt": "Le brouillon enregistré contenait du JSON invalide. Importez une sauvegarde ou recommencez.",
+      "retryAt": "Trop de requêtes. Réessayez à {{time}}.",
+      "serviceRetryAt": "Service temporairement indisponible. Réessayez à {{time}}.",
       "draftNotSavedStorageFull": "Brouillon non enregistré - stockage du navigateur saturé.",
       "analysisCompletedGeneric": "Analyse terminée. Le résultat déterministe et le conseil IA optionnel sont affichés ci-dessous.",
       "analysisCompletedUnsavedDraft": "Analyse terminée pour les modifications du brouillon. Enregistrez le projet pour conserver cet instantané d'analyse.",
@@ -1422,8 +1487,8 @@
     "description": "Commencez à partir d'une configuration intégrée et ajustez les champs de l'assistant avant d'enregistrer ou d'exécuter une analyse.",
     "close": "Fermer",
     "loading": "Chargement des modèles...",
-    "usageCount_one": "Utilisation de {{count}}",
-    "usageCount_other": "{{count}} utilise",
+    "usageCount_one": "{{count}} utilisation",
+    "usageCount": "{{count}} utilisations",
     "builtInTemplate": "Modèle intégré",
     "savedTemplate": "Modèle enregistré",
     "useTemplateAriaLabel": "Utiliser le modèle {{name}}",
@@ -1521,7 +1586,8 @@
     "common": {
       "notRecordedYet": "Pas encore enregistré",
       "unknownMetric": "métrique inconnue",
-      "daysShort": "{{value}}d"
+      "refreshFailed": "Échec de l’actualisation. Les dernières données chargées sont affichées.",
+      "daysShort": "{{value}} j"
     },
     "tabs": {
       "projects": "Projets",
@@ -1555,7 +1621,13 @@
       "save": "Enregistrer le jeton",
       "clear": "Effacer le jeton",
       "configured": "Jeton configuré",
-      "notStored": "Aucun jeton stocké"
+      "notStored": "Aucun jeton stocké",
+      "checking": "Vérification du jeton auprès du serveur…",
+      "unconfirmed": "Le jeton est enregistré pour cette session du navigateur. Le serveur n’a pas encore confirmé l’accès.",
+      "open": "Le serveur est en accès libre. Aucun jeton de session n’est nécessaire.",
+      "writer": "Jeton accepté. Vous avez accès en écriture pour cette session.",
+      "readOnly": "Jeton accepté. Vous avez uniquement accès en lecture pour cette session.",
+      "cleared": "Le jeton a été supprimé de cette session du navigateur."
     },
     "adminToken": {
       "title": "Jeton d'administrateur de clé API",
@@ -1569,6 +1641,12 @@
       "disabled": "Accès administrateur désactivé"
     },
     "workspaceBackup": {
+      "paused": "Importation en pause.",
+      "resume": "Reprendre l’importation",
+      "cancel": "Annuler l’importation",
+      "validationUnconfirmed": "La validation de la sauvegarde n’a pas pu être confirmée. Aucune donnée n’a été importée.",
+      "importUnconfirmed": "L’importation n’a pas pu être confirmée. Vérifiez vos projets avant de réessayer pour éviter les doublons.",
+      "accessChanged": "Importation de l’espace de travail interrompue. Vérifiez vos droits d’écriture et sélectionnez à nouveau le fichier.",
       "title": "Sauvegarde de l'espace de travail",
       "systemDescription": "Exportez ou importez l'espace de travail complet de SQLite, y compris les projets enregistrés, l'historique, les exportations et les révisions.",
       "projectsDescription": "Enregistrez tout votre espace de travail dans un fichier ou restaurez-le depuis une sauvegarde.",
@@ -1649,17 +1727,16 @@
       "title": "Tableau d'état de l'espace de travail",
       "description": "Résumé en un coup d'œil de la couverture du projet enregistré, de la profondeur de l'instantané et de la synchronisation du brouillon actuel.",
       "savedCount_one": "{{count}} enregistré",
-      "savedCount_other": "{{count}} enregistré",
-      "withSnapshotsCount_one": "{{count}} avec instantanés",
-      "withSnapshotsCount_other": "{{count}} avec instantanés",
+      "savedCount": "{{count}} enregistrés",
+      "withSnapshotsCount": "{{count}} avec instantanés",
       "draftChanged": "Brouillon modifié",
       "sqliteWritable": "SQLite inscriptible",
       "readOnlyApi": "Lecture seule API",
       "snapshotCoverage": "{{ready}} prêt | {{withoutSavedAnalysis}} sans analyse enregistrée",
       "exportCoverage_one": "{{count}} exporté au moins une fois",
-      "exportCoverage_other": "{{count}} exporté au moins une fois",
-      "revisionDepth_one": "Projet {{count}} avec plusieurs révisions enregistrées",
-      "revisionDepth_other": "Projets {{count}} avec plusieurs révisions enregistrées",
+      "exportCoverage": "{{count}} exportés au moins une fois",
+      "revisionDepth_one": "{{count}} projet avec plusieurs révisions enregistrées",
+      "revisionDepth": "{{count}} projets avec plusieurs révisions enregistrées",
       "labels": {
         "savedProjects": "Projets enregistrés",
         "archivedProjects": "Projets archivés",
@@ -1685,8 +1762,7 @@
       "allProjects": "Tous les projets",
       "unavailable": "Journal d'audit indisponible.",
       "loading": "Chargement du journal d'audit...",
-      "showingEntries_one": "Affichage de {{visible}} de l'entrée {{total}}.",
-      "showingEntries_other": "Affichage des entrées {{visible}} sur {{total}}.",
+      "showingEntries": "Entrées affichées ({{visible}} sur {{total}})",
       "workspace": "Espace de travail",
       "unknownActor": "inconnu",
       "noEntries": "Aucune entrée d'audit enregistrée pour le moment.",
@@ -1728,8 +1804,8 @@
       "summary": "Affichage de {{analysisVisible}} des exécutions d'analyse {{analysisTotal}} et de {{exportVisible}} des événements d'exportation {{exportTotal}}.",
       "closeOpenedSnapshot": "Fermer l'instantané ouvert",
       "analysisRunsTitle": "Exécutions d'analyse",
-      "warningsCount_one": "Avertissement {{count}}",
-      "warningsCount_other": "Avertissements {{count}}",
+      "warningsCount_one": "{{count}} avertissement",
+      "warningsCount": "{{count}} avertissements",
       "aiAdvice": "Conseils en IA",
       "opened": "Ouvert",
       "openSnapshot": "Ouvrir un instantané",
@@ -1768,14 +1844,13 @@
       "loading": "Chargement...",
       "load": "Charger les projets enregistrés",
       "savedCount_one": "{{count}} enregistré",
-      "savedCount_other": "{{count}} enregistré",
-      "withoutSavedAnalysisCount_one": "{{count}} sans analyse enregistrée",
-      "withoutSavedAnalysisCount_other": "{{count}} sans analyse enregistrée",
-      "shownExperiments_one": "Expérience {{count}} présentée.",
-      "shownExperiments_other": "Expériences {{count}} présentées.",
+      "savedCount": "{{count}} enregistrés",
+      "withoutSavedAnalysisCount": "{{count}} sans analyse enregistrée",
+      "shownExperiments_one": "{{count}} expérience affichée.",
+      "shownExperiments": "{{count}} expériences affichées.",
       "compareDescription": "Sélectionnez 2 à 5 projets enregistrés avec des instantanés pour ouvrir le tableau de bord de comparaison.",
       "selectedForComparison_one": "{{count}} sélectionné",
-      "selectedForComparison_other": "{{count}} sélectionné",
+      "selectedForComparison": "{{count}} sélectionnés",
       "currentComparison": "Comparaison actuelle : {{baseProject}} vs {{candidateProject}}.",
       "currentDashboard": "Tableau de bord actuel : projets {{count}}.",
       "comparisonUnavailable": "Comparaison de projets indisponible.",
@@ -1783,8 +1858,8 @@
       "updatedAt": "{{timestamp}} mis à jour",
       "savedAt": "Enregistré {{timestamp}}",
       "analyzedAt": "Analysé {{timestamp}}",
-      "revisionsCount_one": "Révision {{count}}",
-      "revisionsCount_other": "Révisions {{count}}",
+      "revisionsCount_one": "{{count}} révision",
+      "revisionsCount": "{{count}} révisions",
       "exportedAt": "Exporté {{timestamp}}",
       "noExportsYet": "Aucune exportation pour l'instant",
       "loadedInWizard": "Chargé dans l'assistant",
@@ -1834,6 +1909,8 @@
       "verifyingAdminToken": "Vérification du jeton d'administrateur pour la gestion des clés API...",
       "adminTokenAccepted": "Jeton d'administrateur accepté pour la gestion des clés API dans cette session de navigateur.",
       "adminTokenVerificationFailed": "La vérification du jeton d'administrateur a échoué.",
+      "apiTokenStorageFailed": "Impossible de modifier le jeton API de cette session de navigateur.",
+      "adminTokenStorageFailed": "Impossible de modifier le jeton administrateur de cette session de navigateur.",
       "adminTokenCleared": "Jeton d'administrateur effacé de cette session de navigateur."
     },
     "slackApp": {
@@ -1857,6 +1934,9 @@
     "error": "Aperçu indisponible",
     "sampleSizeTitle": "Taille d'échantillon par variante",
     "usersPerVariant": "utilisateurs / variante",
+    "averageUsersPerVariant": "utilisateurs par variante en moyenne",
+    "sampleSize": "Taille d’échantillon",
+    "users": "utilisateurs",
     "durationTitle": "Durée estimée",
     "durationMeta": "selon le trafic actuel",
     "cupedTitle": "Taille d'échantillon CUPED",
@@ -1865,7 +1945,7 @@
     "emptyHint": "Ajustez le trafic ou les métriques pour voir une estimation en direct.",
     "underOneDay": "< 1 jour",
     "days_one": "{{count}} jour",
-    "days_other": "{{count}} jours",
+    "days": "{{count}} jours",
     "allocatedTrafficTitle": "Trafic quotidien alloué",
     "allocatedTrafficUnit": "utilisateurs / jour après holdout",
     "clusterDesignBadge": "Effet de plan {{deff}} · {{clusters}} clusters de ~{{size}} par bras"

@@ -1,19 +1,23 @@
-import { lazy, Suspense, useEffect, useRef, useState, type ChangeEvent } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 
 import sampleProject from "../fixtures/sample-project.json";
-import { useToast, type ToastType } from "../hooks/useToast";
+import { useRetryMessage } from "../hooks/useRetryMessage";
+import { messageText, useToast, type ToastType } from "../hooks/useToast";
 import { t } from "../i18n";
+import { getLlmSessionConfig } from "../lib/api/client";
 import {
-  buildApiPayload,
-  buildDraftTransferFile,
   hydrateLoadedPayload,
+  invalidDraftFormat,
+  invalidDraftJson,
   parseImportedDraft,
   sections,
+  serializeProjectDraft,
   setSectionFieldValue,
   stepLabels,
   validateStep,
   type DraftFieldValue,
   type ExportFormat,
+  type FullPayload,
   type FullPayloadSectionKey
 } from "../lib/experiment";
 import { useAnalysisStore } from "../stores/analysisStore";
@@ -23,52 +27,31 @@ import { useThemeStore } from "../stores/themeStore";
 import { useWizardStore } from "../stores/wizardStore";
 import EmptyState from "./EmptyState";
 import ErrorBoundary from "./ErrorBoundary";
+import { exportDraftFile, lazyPanel } from "./PanelRecovery";
 import ProgressBar from "./ProgressBar";
-import ResultsPanel from "./ResultsPanel";
 import ShortcutHelp from "./ShortcutHelp";
 import ToastSystem from "./ToastSystem";
 import WizardDraftStep from "./WizardDraftStep";
 import WizardReviewStep from "./WizardReviewStep";
+import { translateValidationIssue } from "./wizardValidation";
 import styles from "./WizardDraftStep.module.css";
 
-// Lazy-loaded modal: opened on demand, keeps the main bundle under the size budget.
-const TemplateGallery = lazy(() => import("./TemplateGallery"));
+const ResultsPanel = lazyPanel(() => import("./ResultsPanel"));
+const TemplateGallery = lazyPanel(() => import("./TemplateGallery"));
 
 const sampleProjectDraft = parseImportedDraft(JSON.stringify(sampleProject));
+const draftWarnings = {
+  unavailable: "wizardPanel.status.draftStorageUnavailable",
+  full: "wizardPanel.status.draftNotSavedStorageFull",
+  nearFull: "wizardPanel.status.draftWriteFailed",
+  cleared: "wizardPanel.status.draftCorrupt"
+};
 
-function downloadJson(content: string, filename: string) {
-  const blob = new Blob([content], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  URL.revokeObjectURL(url);
-}
-
-function currentDisplayedAnalysis() {
+// Read-only sessions can still use the stateless calculators.
+function isBlocked(capability: "canUseCompute" | "canMutateBackend"): boolean {
   const analysis = useAnalysisStore.getState();
   const project = useProjectStore.getState();
-  return project.selectedHistoryRun?.analysis ?? analysis.getPersistableAnalysis();
-}
-
-function blockMutations(): boolean {
-  const analysis = useAnalysisStore.getState();
-  const project = useProjectStore.getState();
-  if (project.canMutateBackend) {
-    return false;
-  }
-  analysis.clearFeedback();
-  analysis.showError(project.backendMutationMessage || t("results.panel.backendReadOnly"), "warning");
-  return true;
-}
-
-// Stateless calculators stay available to read-only sessions (public demo);
-// they only need a confirmed reachable backend.
-function blockCompute(): boolean {
-  const analysis = useAnalysisStore.getState();
-  const project = useProjectStore.getState();
-  if (project.canUseCompute) {
+  if (project[capability]) {
     return false;
   }
   analysis.clearFeedback();
@@ -90,7 +73,7 @@ function updateDraftSection(section: FullPayloadSectionKey, key: string, value: 
   const nextDraft = setSectionFieldValue(draftStore.draft, section, key, value);
   project.clearProjectError();
   draftStore.updateDraft(nextDraft);
-  project.markDraftChanged(JSON.stringify(buildApiPayload(nextDraft)));
+  project.markDraftChanged(serializeProjectDraft(nextDraft));
   analysis.invalidateResults();
   analysis.validateDraft(nextDraft);
 }
@@ -107,29 +90,25 @@ function startNewDraft() {
   useWizardStore.getState().openWizard();
 }
 
-// Mirrors the sidebar's load-project flow so the public landing can open the
-// seeded demos without the operator surface (`?admin=1`).
+// A guest needs the saved analysis, but never the operator's revision list.
 async function openDemoProject(projectId: string, projectName: string) {
   const analysis = useAnalysisStore.getState();
-  const project = useProjectStore.getState();
   analysis.clearFeedback();
-  const loaded = await project.loadProject(projectId);
-  if (!loaded) {
-    return;
+  let openedDraft: FullPayload | undefined;
+  const loaded = await useProjectStore.getState().loadProject(projectId, (record) => {
+    openedDraft = hydrateLoadedPayload(record.payload);
+    useDraftStore.getState().replaceDraft(openedDraft, { markDirty: true });
+    analysis.clearAnalysis();
+    analysis.showLoadedProject(String(record.project_name ?? projectName));
+    useWizardStore.getState().openWizard();
+  }, { guest: true });
+  function canOpenSnapshot() {
+    const project = useProjectStore.getState();
+    // Only a new calculation supersedes a saved report. Other actions share the error banner.
+    return project.activeProjectId === projectId && useDraftStore.getState().draft === openedDraft &&
+      !project.selectedHistoryRun && !useAnalysisStore.getState().analysisAttempted;
   }
-  useDraftStore.getState().replaceDraft(hydrateLoadedPayload(loaded.payload), { markDirty: true });
-  analysis.clearAnalysis();
-  // Surface the demo's saved readout immediately: open the latest recorded
-  // analysis run instead of leaving the results panel empty until a re-run.
-  const latestRun = useProjectStore.getState().projectHistory?.analysis_runs[0];
-  if (latestRun) {
-    useProjectStore.getState().openHistoryRun(latestRun.id);
-  }
-  analysis.showStatus(
-    t("sidebarPanel.status.loadedProjectIntoWizard", { projectName: String(loaded.project_name ?? projectName) }),
-    "info"
-  );
-  useWizardStore.getState().openWizard();
+  if (loaded) await useProjectStore.getState().openDemoSnapshot(loaded, canOpenSnapshot);
 }
 
 function loadExampleDraft() {
@@ -144,23 +123,6 @@ function loadExampleDraft() {
   useWizardStore.getState().openWizard();
 }
 
-function exportDraftFile() {
-  const analysis = useAnalysisStore.getState();
-  const draftStore = useDraftStore.getState();
-  useProjectStore.getState().clearProjectError();
-  analysis.clearFeedback();
-  const safeName = String(draftStore.draft.project.project_name ?? "experiment-draft")
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "") || "experiment-draft";
-  downloadJson(
-    JSON.stringify(buildDraftTransferFile(draftStore.draft), null, 2),
-    `${safeName}.json`
-  );
-  analysis.showStatus(t("wizardPanel.status.draftExported"), "success");
-}
-
 async function importDraftFromFile(event: ChangeEvent<HTMLInputElement>) {
   const file = event.target.files?.[0];
   if (!file) {
@@ -170,17 +132,29 @@ async function importDraftFromFile(event: ChangeEvent<HTMLInputElement>) {
   const draftStore = useDraftStore.getState();
   const project = useProjectStore.getState();
   const wizard = useWizardStore.getState();
+  const isCurrent = () => {
+    const current = useDraftStore.getState();
+    return current.draft === draftStore.draft && current.draftGeneration === draftStore.draftGeneration &&
+      useProjectStore.getState().activeProjectId === project.activeProjectId;
+  };
   wizard.setImportingDraft(true);
   project.clearProjectError();
   analysis.clearFeedback();
   try {
-    draftStore.replaceDraft(draftStore.parseImportedDraftText(await file.text()), { markDirty: true });
+    const text = await file.text();
+    if (!isCurrent()) return;
+    draftStore.replaceDraft(draftStore.parseImportedDraftText(text), { markDirty: true });
     analysis.clearAnalysis();
     project.resetProjectSelection();
-    analysis.showStatus(t("wizardPanel.status.importedDraftFrom", { fileName: file.name }), "success");
+    const fileName = file.name;
+    analysis.showStatus(() => t("wizardPanel.status.importedDraftFrom", { fileName }), "success");
     wizard.openWizard();
   } catch (error) {
-    analysis.showError(error instanceof Error ? error.message : t("wizardPanel.errors.unexpectedDraftImport"), "error");
+    if (!isCurrent()) return;
+    const issue = error instanceof Error && (error.message === invalidDraftJson || error.message === invalidDraftFormat)
+      ? error.message
+      : null;
+    analysis.showError(() => issue ? translateValidationIssue(issue) : t("wizardPanel.errors.unexpectedDraftImport"));
   } finally {
     event.target.value = "";
     wizard.setImportingDraft(false);
@@ -188,27 +162,30 @@ async function importDraftFromFile(event: ChangeEvent<HTMLInputElement>) {
 }
 
 async function runAnalysisFlow() {
-  if (blockCompute()) {
+  if (isBlocked("canUseCompute")) {
     return;
   }
   const analysis = useAnalysisStore.getState();
-  const draftStore = useDraftStore.getState();
+  const { draft, draftGeneration } = useDraftStore.getState();
   const project = useProjectStore.getState();
-  const llmProvider = typeof window === "undefined"
-    ? "local"
-    : String(window.sessionStorage.getItem("ab_llm_provider") ?? "").trim().toLowerCase();
-  const llmToken = typeof window === "undefined"
-    ? ""
-    : String(window.sessionStorage.getItem("ab_llm_token") ?? "").trim();
+  const { provider: llmProvider, token: llmToken } = getLlmSessionConfig();
   project.clearProjectError();
-  const result = await analysis.runAnalysis(draftStore.draft);
-  if (!result) {
+  const result = await analysis.runAnalysis(draft);
+  const isCurrent = () => {
+    const currentDraft = useDraftStore.getState();
+    return currentDraft.draft === draft && currentDraft.draftGeneration === draftGeneration &&
+      useAnalysisStore.getState().analysisResult === result;
+  };
+  if (!result || !isCurrent()) {
     return;
   }
   if ((llmProvider === "openai" || llmProvider === "anthropic") && llmToken.length === 0) {
     analysis.showStatus(t("app.preferences.llm.tokenRequiredFallback"), "warning");
   }
-  const outcome = await project.persistAnalysisSnapshot(draftStore.draft, result);
+  const outcome = await project.persistAnalysisSnapshot(result, project.writeSession);
+  if (!outcome || !isCurrent()) {
+    return;
+  }
   analysis.linkResultToProject(outcome.projectId, outcome.analysisRunId);
   analysis.showStatus(
     outcome.message,
@@ -220,12 +197,12 @@ async function runAnalysisFlow() {
 async function saveProjectFlow() {
   const analysis = useAnalysisStore.getState();
   const draftStore = useDraftStore.getState();
-  if (blockMutations() || !analysis.ensureValidForm(draftStore.draft)) {
+  if (isBlocked("canMutateBackend") || !analysis.ensureValidForm(draftStore.draft)) {
     return;
   }
   analysis.clearFeedback();
-  const persistedAnalysis = analysis.getPersistableAnalysis();
-  const currentAnalysisRunId = analysis.resultsAnalysisRunId;
+  const { analysisResult, resultsAnalysisRunId: currentAnalysisRunId } = analysis;
+  const persistedAnalysis = analysis.getPersistableAnalysis(analysisResult);
   const outcome = await useProjectStore.getState().saveProject(
     draftStore.draft,
     persistedAnalysis,
@@ -234,8 +211,13 @@ async function saveProjectFlow() {
   if (!outcome) {
     return;
   }
-  if (outcome.savedProjectId) {
-    analysis.linkResultToProject(outcome.savedProjectId, outcome.analysisRunId);
+  const currentAnalysis = useAnalysisStore.getState();
+  if (
+    outcome.savedProjectId && persistedAnalysis &&
+    currentAnalysis.analysisResult === analysisResult &&
+    currentAnalysis.resultsAnalysisRunId === currentAnalysisRunId
+  ) {
+    currentAnalysis.linkResultToProject(outcome.savedProjectId, outcome.analysisRunId);
   }
   analysis.showStatus(
     outcome.message,
@@ -245,28 +227,13 @@ async function saveProjectFlow() {
   );
 }
 
-function clearHistoryRunSelection() {
-  const analysis = useAnalysisStore.getState();
-  const project = useProjectStore.getState();
-  if (!project.clearHistoryRunSelection()) {
-    return;
-  }
-  analysis.clearFeedback();
-  analysis.showStatus(
-    analysis.results.report
-      ? t("results.panel.returnedToCurrentAnalysis")
-      : t("results.panel.closedSnapshotPreview"),
-    "info"
-  );
-}
-
 async function exportReportFlow(format: ExportFormat) {
-  if (blockCompute()) {
+  if (isBlocked("canUseCompute")) {
     return;
   }
   const analysis = useAnalysisStore.getState();
   const project = useProjectStore.getState();
-  const displayedAnalysis = currentDisplayedAnalysis();
+  const displayedAnalysis = project.selectedHistoryRun?.analysis ?? analysis.getPersistableAnalysis();
   if (!displayedAnalysis?.report) {
     analysis.clearFeedback();
     analysis.showError(t("results.panel.runAnalysisBeforeExportingReport"), "info");
@@ -274,31 +241,33 @@ async function exportReportFlow(format: ExportFormat) {
   }
   analysis.clearFeedback();
   const exportProjectId = project.selectedHistoryRun?.project_id ?? analysis.resultsProjectId;
-  const linkedRunId =
-    project.selectedHistoryRun?.id ??
-    analysis.resultsAnalysisRunId ??
-    (project.activeProjectId === exportProjectId ? project.activeProject?.last_analysis_run_id ?? null : null);
+  const linkedRunId = project.selectedHistoryRun?.id ?? analysis.resultsAnalysisRunId;
   await showAsyncStatus(project.exportReport(displayedAnalysis.report, format, exportProjectId, linkedRunId), "success");
 }
 
-export function GlobalSideEffects() {
+export function GlobalSideEffects({ admin }: { admin: boolean }) {
   const hydrateTheme = useThemeStore((state) => state.hydrateTheme);
   const toggleTheme = useThemeStore((state) => state.toggleTheme);
   const draftStorageWarning = useDraftStore((state) => state.draftStorageWarning);
-  const draftStorageMessage = useDraftStore((state) => state.draftStorageMessage);
   const clearDraftStorageWarning = useDraftStore((state) => state.clearDraftStorageWarning);
   const { toasts, addToast, removeToast } = useToast();
+  const accessToastId = useRef("");
+  const tokenToastId = useRef("");
+  const dismissToast = useCallback((id: string) => {
+    if (id === accessToastId.current) accessToastId.current = "";
+    if (id === tokenToastId.current) tokenToastId.current = "";
+    removeToast(id);
+  }, [removeToast]);
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const lastStatusToastRef = useRef("");
-  const lastAnalysisErrorToastRef = useRef("");
   const lastProjectErrorToastRef = useRef("");
-  const lastStorageWarningToastRef = useRef("");
-  const storageWarningToastIdRef = useRef<string | null>(null);
   const statusMessage = useAnalysisStore((state) => state.statusMessage);
+  const formatStatus = useAnalysisStore((state) => state.formatStatus);
   const statusToastType = useAnalysisStore((state) => state.statusToastType);
-  const analysisError = useAnalysisStore((state) => state.analysisError);
-  const errorToastType = useAnalysisStore((state) => state.errorToastType);
   const projectError = useProjectStore((state) => state.projectError);
+  const pending = useProjectStore(state => state.workspaceRetry);
+  const checkingAccess = useProjectStore(state => state.loadingDiagnostics);
+  const wait = useRetryMessage(pending?.deadline ?? null);
 
   useEffect(() => {
     hydrateTheme();
@@ -310,11 +279,13 @@ export function GlobalSideEffects() {
       useWizardStore.getState().setShowOnboarding(false);
       useAnalysisStore.getState().showStatus(t("wizardPanel.status.restoredBrowserDraft"), "info");
     }
-    void useProjectStore.getState().refreshBackendState();
-  }, [hydrateTheme]);
+    // The guest landing fetches its own filtered demo cards in EmptyState.
+    void useProjectStore.getState().refreshBackendState({ includeProjects: admin });
+  }, [admin, hydrateTheme]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
       const target = event.target;
       const isFormField =
         target instanceof HTMLInputElement ||
@@ -322,11 +293,6 @@ export function GlobalSideEffects() {
         target instanceof HTMLSelectElement;
       const ctrl = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
-      if (event.key === "Escape" && shortcutHelpOpen) {
-        event.preventDefault();
-        setShortcutHelpOpen(false);
-        return;
-      }
       if (!ctrl && isFormField) {
         return;
       }
@@ -372,10 +338,11 @@ export function GlobalSideEffects() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [shortcutHelpOpen, toggleTheme]);
+  }, [toggleTheme]);
 
   useEffect(() => {
-    if (!statusMessage || !statusToastType) {
+    // Bootstrap can clear a previous session's status before this render's effects run.
+    if (!statusMessage || !statusToastType || statusMessage !== useAnalysisStore.getState().statusMessage) {
       lastStatusToastRef.current = "";
       return;
     }
@@ -384,20 +351,32 @@ export function GlobalSideEffects() {
       return;
     }
     lastStatusToastRef.current = toastKey;
-    addToast(statusToastType, statusMessage);
-  }, [statusMessage, statusToastType, addToast]);
+    const id = addToast(statusToastType, formatStatus ?? statusMessage);
+    if (formatStatus === useProjectStore.getState().apiTokenStatus) tokenToastId.current = id;
+  }, [statusMessage, formatStatus, statusToastType, addToast]);
 
-  useEffect(() => {
-    if (!analysisError) {
-      lastAnalysisErrorToastRef.current = "";
-      return;
+  // A second shortcut can clear and reissue the same warning in one React batch.
+  useEffect(() => useAnalysisStore.subscribe(({ analysisError, formatError, errorToastType }, previous) => {
+    if (analysisError && (analysisError !== previous.analysisError || formatError !== previous.formatError ||
+        errorToastType !== previous.errorToastType)) {
+      if (errorToastType === "warning" && formatError === useProjectStore.getState().backendMutationMessage) {
+        accessToastId.current ||= addToast("warning", formatError, 0);
+      } else {
+        addToast(errorToastType ?? "error", formatError ?? analysisError, 0);
+      }
     }
-    if (lastAnalysisErrorToastRef.current === analysisError) {
-      return;
+  }), [addToast]);
+
+  useEffect(() => useProjectStore.subscribe(({ backendMutationMessage, apiTokenStatus }, previous) => {
+    const analysis = useAnalysisStore.getState();
+    if (apiTokenStatus !== previous.apiTokenStatus) {
+      if (tokenToastId.current) dismissToast(tokenToastId.current);
+      if (analysis.formatStatus === previous.apiTokenStatus) analysis.clearFeedback();
     }
-    lastAnalysisErrorToastRef.current = analysisError;
-    addToast(errorToastType ?? "error", analysisError, 0);
-  }, [analysisError, errorToastType, addToast]);
+    if (backendMutationMessage === previous.backendMutationMessage) return;
+    if (accessToastId.current) dismissToast(accessToastId.current);
+    if (analysis.formatError === previous.backendMutationMessage) analysis.clearFeedback();
+  }), [dismissToast]);
 
   useEffect(() => {
     if (!projectError) {
@@ -411,29 +390,6 @@ export function GlobalSideEffects() {
     addToast("error", projectError, 0);
   }, [projectError, addToast]);
 
-  useEffect(() => {
-    if (!draftStorageWarning || !draftStorageMessage) {
-      lastStorageWarningToastRef.current = "";
-      if (storageWarningToastIdRef.current) {
-        removeToast(storageWarningToastIdRef.current);
-        storageWarningToastIdRef.current = null;
-      }
-      return;
-    }
-    const toastKey = `${draftStorageWarning}:${draftStorageMessage}`;
-    if (lastStorageWarningToastRef.current === toastKey) {
-      return;
-    }
-    lastStorageWarningToastRef.current = toastKey;
-    if (storageWarningToastIdRef.current) {
-      removeToast(storageWarningToastIdRef.current);
-    }
-    storageWarningToastIdRef.current = addToast(
-      draftStorageWarning === "full" ? "warning" : "info",
-      draftStorageMessage
-    );
-  }, [draftStorageWarning, draftStorageMessage, addToast, removeToast]);
-
   return (
     <>
       <input
@@ -444,19 +400,38 @@ export function GlobalSideEffects() {
         aria-label={t("wizardPanel.aria.importDraftFile")}
         onChange={importDraftFromFile}
       />
-      {draftStorageWarning === "full" && draftStorageMessage ? (
-        <div className="error" role="alert">
-          {t("wizardPanel.status.draftNotSavedStorageFull")} {draftStorageMessage}
-          <button className="btn secondary" onClick={clearDraftStorageWarning}>{t("wizardPanel.dismiss")}</button>
+      {draftStorageWarning ? (
+        <div className={`error ${styles.full}`} role="alert">
+          {t(draftWarnings[draftStorageWarning])}
+          <div className="actions">
+            {draftStorageWarning !== "cleared" && (
+              <button className="btn secondary" onClick={exportDraftFile}>{t("wizardReview.exportDraft")}</button>
+            )}
+            <button className="btn ghost" onClick={clearDraftStorageWarning}>{t("wizardPanel.dismiss")}</button>
+          </div>
         </div>
       ) : null}
+      {pending && (
+        <div className={`callout actions ${styles.full}`}>
+          <span role="status">
+            {t("sidebarPanel.workspaceBackup.paused")} <bdi>{pending.fileName}</bdi> {wait}
+          </span>
+          <button type="button" className="btn secondary" disabled={checkingAccess || !!wait}
+            onClick={() => void showAsyncStatus(pending.resume(), "success")}>
+            {t("sidebarPanel.workspaceBackup.resume")}
+          </button>
+          <button type="button" className="btn ghost" onClick={pending.cancel}>
+            {t("sidebarPanel.workspaceBackup.cancel")}
+          </button>
+        </div>
+      )}
       {shortcutHelpOpen ? <ShortcutHelp onClose={() => setShortcutHelpOpen(false)} /> : null}
-      <ToastSystem toasts={toasts} onDismiss={removeToast} />
+      <ToastSystem toasts={toasts} onDismiss={dismissToast} />
     </>
   );
 }
 
-export function OnboardingPanel() {
+export function OnboardingPanel({ admin }: { admin: boolean }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   async function importWorkspaceFromFile(event: ChangeEvent<HTMLInputElement>) {
@@ -465,11 +440,11 @@ export function OnboardingPanel() {
       return;
     }
     event.target.value = "";
-    if (blockMutations()) {
+    if (isBlocked("canMutateBackend")) {
       return;
     }
     useAnalysisStore.getState().clearFeedback();
-    await showAsyncStatus(useProjectStore.getState().importWorkspace(await file.text()), "success");
+    await showAsyncStatus(useProjectStore.getState().importWorkspace(file, { refreshSidebar: admin }), "success");
   }
 
   return (
@@ -486,7 +461,7 @@ export function OnboardingPanel() {
         onNewExperiment={startNewDraft}
         onLoadExample={loadExampleDraft}
         onImportProject={() => inputRef.current?.click()}
-        onOpenDemo={(projectId, projectName) => void openDemoProject(projectId, projectName)}
+        onOpenDemo={openDemoProject}
       />
     </>
   );
@@ -501,17 +476,21 @@ export default function WizardPanel() {
   const draftStore = useDraftStore();
   const analysis = useAnalysisStore();
   const project = useProjectStore();
+  const retry = analysis.analysisAttempted ? null : project.demoSnapshotRetry;
+  const wait = useRetryMessage(retry?.deadline ?? null);
   const stepHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const [templateGalleryOpen, setTemplateGalleryOpen] = useState(false);
+  const [fieldTouches, setFieldTouches] = useState(() => ({
+    draftGeneration: draftStore.draftGeneration,
+    fields: new Set<string>()
+  }));
+  if (fieldTouches.draftGeneration !== draftStore.draftGeneration) {
+    setFieldTouches({ draftGeneration: draftStore.draftGeneration, fields: new Set<string>() });
+  }
   const form = draftStore.draft;
-  const displayedAnalysis = currentDisplayedAnalysis();
-  const stepErrors = stepLabels.reduce<Record<number, boolean>>((current, _label, index) => {
-    current[index] = validateStep(index, form).length > 0;
-    return current;
-  }, {});
+  const stepIssues = stepLabels.map((_, index) => validateStep(index, form));
   const isReviewStep = step >= sections.length;
   const current = sections[Math.min(step, sections.length - 1)];
-  const uiError = analysis.analysisError || project.projectError;
   const translatedStepLabels = [
     t("wizard.steps.1"),
     t("wizard.steps.2"),
@@ -524,6 +503,12 @@ export default function WizardPanel() {
   useEffect(() => {
     stepHeadingRef.current?.focus();
   }, [step]);
+
+  function touchField(fieldId: string) {
+    setFieldTouches(current => current.fields.has(fieldId)
+      ? current
+      : { ...current, fields: new Set(current.fields).add(fieldId) });
+  }
 
   function handleApplyTemplate(nextDraft: typeof form, templateName: string) {
     project.clearProjectError();
@@ -538,6 +523,14 @@ export default function WizardPanel() {
   return (
     <section className="panel">
       <ProgressBar currentStep={step} totalSteps={stepLabels.length - 1} />
+      {retry && (
+        <div className="callout actions">
+          <span role="status">{t("sidebarPanel.projectHistory.unavailable")} {wait}</span>
+          <button className="btn secondary" type="button" disabled={!!wait} onClick={retry.resume}>
+            {t("sidebarPanel.projectHistory.openSnapshot")}
+          </button>
+        </div>
+      )}
       <div className={styles.steps}>
         {translatedStepLabels.map((label, index) => {
           const isActive = index === step;
@@ -557,7 +550,7 @@ export default function WizardPanel() {
               onClick={() => setStep(index)}
             >
               {index + 1}. {label}
-              {stepErrors[index] ? <span className={styles["error-dot"]} aria-label={t("wizardPanel.aria.stepHasErrors")} /> : null}
+              {stepIssues[index].length > 0 ? <span className={styles["error-dot"]} aria-label={t("wizardPanel.aria.stepHasErrors")} /> : null}
             </button>
           );
         })}
@@ -573,8 +566,9 @@ export default function WizardPanel() {
           canMutateBackend={project.canMutateBackend}
           isReadOnlySession={project.isReadOnlySession}
           canUseCompute={project.canUseCompute}
-          backendMutationMessage={project.backendMutationMessage}
+          backendMutationMessage={messageText(project.backendMutationMessage)}
           validationErrors={analysis.validationErrors}
+          fieldTouches={{ fields: fieldTouches.fields, onTouch: touchField }}
           importingDraft={importingDraft}
           loading={analysis.isAnalyzing}
           saving={project.isSavingProject}
@@ -596,8 +590,8 @@ export default function WizardPanel() {
           canMutateBackend={project.canMutateBackend}
           isReadOnlySession={project.isReadOnlySession}
           canUseCompute={project.canUseCompute}
-          backendMutationMessage={project.backendMutationMessage}
-          validationErrors={analysis.validationErrors}
+          backendMutationMessage={messageText(project.backendMutationMessage)}
+          validationErrors={analysis.validationErrors.length ? analysis.validationErrors : stepIssues[sections.length]}
           importingDraft={importingDraft}
           loading={analysis.isAnalyzing}
           saving={project.isSavingProject}
@@ -610,25 +604,12 @@ export default function WizardPanel() {
         />
       )}
       <ErrorBoundary>
-        <ResultsPanel
-          results={analysis.results}
-          displayedAnalysis={displayedAnalysis}
-          loading={analysis.isAnalyzing}
-          canMutateBackend={project.canMutateBackend}
-          backendMutationMessage={project.backendMutationMessage}
-          activeProject={project.activeProject}
-          projectHistory={project.projectHistory}
-          selectedHistoryRun={project.selectedHistoryRun}
-          projectComparison={project.projectComparison}
-          loadingProjectHistory={project.loadingProjectHistory}
-          statusMessage={analysis.statusMessage}
-          error={uiError}
-          onClearHistorySelection={clearHistoryRunSelection}
-          onExportReport={(format) => void exportReportFlow(format)}
-        />
+        <Suspense fallback={<p className="status" role="status">{t("app.loadingResults")}</p>}>
+          <ResultsPanel />
+        </Suspense>
       </ErrorBoundary>
       {templateGalleryOpen ? (
-        <Suspense fallback={<div className="status" aria-busy={true} />}>
+        <Suspense fallback={<p className="status" role="status">{t("templateGallery.loading")}</p>}>
           <TemplateGallery
             onClose={() => setTemplateGalleryOpen(false)}
             onApplyTemplate={handleApplyTemplate}

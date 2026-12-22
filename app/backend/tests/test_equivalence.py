@@ -71,6 +71,44 @@ def test_ci_equivalence_duality() -> None:
 # --- structural properties ------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("effect", [-1.0, 0.0, 1.0])
+def test_tost_interval_at_adjacent_alpha(effect: float) -> None:
+    margin = 3 + abs(effect)
+    args = (0, 1, 2, effect, 1, 2, margin)
+    p = _run(*args)["p_value"]
+    for alpha in (math.nextafter(p, 0), p, math.nextafter(p, 1)):
+        result = _run(*args, alpha)
+        assert result["is_equivalent"] is (p < alpha)
+        for sign, endpoint in ((-1, -result["ci_lower"]), (1, result["ci_upper"])):
+            if sign * effect < 0:
+                continue  # Only the near margin binds; at zero both margins bind.
+            assert (endpoint < margin) == (p < alpha)
+            assert (endpoint == margin) == (p == alpha)
+
+
+@pytest.mark.parametrize("scale", [1e-200, 1e200])
+def test_tost_preserves_inference_across_units(scale: float) -> None:
+    result = _run(0, scale, 2, scale, scale, 2, 4 * scale)
+    assert result is not None
+    # Two equal-variance arms of size 2 give SE = scale and Student df = 2.
+    assert result["degrees_of_freedom"] == pytest.approx(2)
+    assert result["p_value"] == pytest.approx((1 - 3 / math.sqrt(11)) / 2, rel=1e-9)
+    critical = 0.9 * math.sqrt(2 / (1 - 0.9**2))
+    assert result["ci_lower"] / scale == pytest.approx(1 - critical, rel=1e-8)
+    assert result["ci_upper"] / scale == pytest.approx(1 + critical, rel=1e-8)
+    assert result["cohens_d"] == pytest.approx(1)
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_tost_large_sample_preserves_both_one_sided_tails(direction: int) -> None:
+    n = 1_000_001
+    se = math.sqrt(2 / n)
+    result = _run(0, 1, n, direction * se, 1, n, 10 * se)
+    for field, z in (("p_lower", 10 + direction), ("p_upper", 10 - direction)):
+        assert result[field] == pytest.approx(math.erfc(z / math.sqrt(2)) / 2, rel=1e-13, abs=0)
+    assert result["p_value"] == max(result["p_lower"], result["p_upper"])
+
+
 def test_arm_swap_symmetry() -> None:
     # Swapping the arms negates the effect and the CI but leaves the TOST p-value and the equivalence
     # decision unchanged (the margin is symmetric).
@@ -183,6 +221,30 @@ def test_sizing_second_frozen_case() -> None:
     assert plan["sample_size_per_variant"] == 1713
 
 
+def test_sizing_avoids_overflow_before_dividing_by_the_margin() -> None:
+    plan = calculate_tost_sample_size(1e308, 1e308, 5, 0.05, 0.80)
+    n = plan["sample_size_per_variant"]
+    assert n == 6852
+    assert tost_power(n - 1, 1e308, 5e306, 0.05) < 0.80 <= tost_power(n, 1e308, 5e306, 0.05)
+
+
+def test_sizing_preserves_a_subnormal_relative_margin() -> None:
+    # The percentage divided by 100 alone would round down to zero.
+    percent = math.ulp(0.0)
+    margin = 1e308 * percent / 100
+    plan = calculate_tost_sample_size(1e308, 1, percent, 0.05, 0.80)
+    assert plan["equivalence_margin_absolute"] == pytest.approx(margin, rel=1e-15, abs=0)
+    assert plan["sample_size_per_variant"] == pytest.approx(
+        2 * ((1.6448536269514727 + 1.2815515655446004) / margin) ** 2, rel=2e-15,
+    )
+
+
+@pytest.mark.parametrize(("baseline", "percent"), [(math.ulp(0.0), 1), (1e308, 200)])
+def test_sizing_rejects_unrepresentable_absolute_margin(baseline: float, percent: float) -> None:
+    with pytest.raises(ValueError, match="margin must be positive and finite"):
+        calculate_tost_sample_size(baseline, 1, percent, 0.05, 0.80)
+
+
 def test_sizing_returns_minimal_n() -> None:
     plan = calculate_tost_sample_size(
         baseline_mean=1.0, std_dev=0.10, equivalence_margin_pct=5.0, alpha=0.05, power=0.80
@@ -190,6 +252,28 @@ def test_sizing_returns_minimal_n() -> None:
     n = plan["sample_size_per_variant"]
     assert tost_power(n, 0.10, 0.05, 0.05) >= 0.80
     assert tost_power(n - 1, 0.10, 0.05, 0.05) < 0.80
+
+
+@pytest.mark.parametrize(("power", "expected_size"), [
+    (0.99999, 294), (0.9999999999999998, 777), (0.9999999999999999, 790),
+])
+def test_sizing_preserves_the_target_near_one(power: float, expected_size: int) -> None:
+    plan = calculate_tost_sample_size(1.0, 0.10, 5.0, 0.05, power)
+    assert plan["sample_size_per_variant"] == expected_size
+
+    # 80-digit normal reference: z_alpha = sqrt(2) * erfinv(1 - 2 * alpha).
+    # Evaluate the probability of failing either side without rounding power to a float near one.
+    z_alpha = 1.6448536269514727
+    beta_at_size = math.erfc((0.5 * math.sqrt(expected_size / 2) - z_alpha) / math.sqrt(2))
+    beta_at_previous = math.erfc((0.5 * math.sqrt((expected_size - 1) / 2) - z_alpha) / math.sqrt(2))
+    assert beta_at_size <= 1 - power < beta_at_previous
+
+
+def test_tost_power_rounds_the_two_sided_probability_once() -> None:
+    # Correctly rounded central probabilities from an 80-digit normal reference.
+    assert [tost_power(n, 0.10, 0.05, 0.05) for n in (777, 790, 820)] == [
+        0.9999999999999998, 0.9999999999999999, 1.0,
+    ]
 
 
 def test_sizing_power_uses_level_alpha_not_half() -> None:

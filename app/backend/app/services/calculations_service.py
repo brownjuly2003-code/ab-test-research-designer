@@ -1,5 +1,7 @@
 import math
 from collections.abc import Sequence
+from decimal import Decimal
+from fractions import Fraction
 from statistics import NormalDist, StatisticsError
 from typing import Any
 
@@ -11,15 +13,23 @@ from app.backend.app.stats.bayesian import (
     bayesian_sample_size_binary,
     bayesian_sample_size_continuous,
 )
-from app.backend.app.stats.binary import calculate_binary_sample_size
+from app.backend.app.stats.binary import (
+    binary_planning_rates,
+    calculate_binary_sample_size,
+    two_sided_normal_critical,
+)
 from app.backend.app.stats.cluster import inflate_for_cluster_design
 from app.backend.app.stats.continuous import (
+    absolute_continuous_effect,
     calculate_continuous_sample_size,
     calculate_cuped_theta,
     calculate_cuped_variance_reduction,
 )
 from app.backend.app.stats.duration import estimate_experiment_duration_days
-from app.backend.app.stats.equivalence import calculate_tost_sample_size
+from app.backend.app.stats.equivalence import (
+    calculate_tost_sample_size,
+    tost_power_quantile,
+)
 from app.backend.app.stats.fisher_exact import calculate_fisher_exact_sample_size
 from app.backend.app.stats.mann_whitney import calculate_mann_whitney_sample_size
 from app.backend.app.stats.poisson_rate import calculate_poisson_rate_sample_size
@@ -36,6 +46,16 @@ def _validate_variant_configuration(variants_count: int, traffic_split: list[int
         raise ValueError("traffic_split length must match variants_count")
 
 
+def sequential_design_sizes(calculations: dict[str, Any]) -> dict[str, int] | None:
+    """Return the sequential maximum only when the snapshot has all three figures."""
+    per_variant = calculations.get("sequential_adjusted_sample_size")
+    total = calculations.get("sequential_total_sample_size")
+    days = calculations.get("sequential_duration_days")
+    if per_variant is None or total is None or days is None:
+        return None
+    return {"sample_size_per_variant": per_variant, "total_sample_size": total, "estimated_duration_days": days}
+
+
 def planned_design_size(calculations: dict[str, Any]) -> dict[str, Any]:
     """The size and duration the experiment has to be planned for.
 
@@ -48,8 +68,8 @@ def planned_design_size(calculations: dict[str, Any]) -> dict[str, Any]:
     """
     results = calculations["results"]
     clusters_per_variant = calculations.get("clusters_per_variant")
-    sequential_duration_days = calculations.get("sequential_duration_days")
-    if sequential_duration_days is None:
+    sequential = sequential_design_sizes(calculations)
+    if sequential is None:
         return {
             "sequential": False,
             "sample_size_per_variant": results["sample_size_per_variant"],
@@ -57,32 +77,45 @@ def planned_design_size(calculations: dict[str, Any]) -> dict[str, Any]:
             "estimated_duration_days": results["estimated_duration_days"],
             "clusters_per_variant": clusters_per_variant,
         }
-    sequential_sample_size = calculations["sequential_adjusted_sample_size"]
     avg_cluster_size = calculations.get("avg_cluster_size")
     if clusters_per_variant is not None and avg_cluster_size:
-        clusters_per_variant = math.ceil(sequential_sample_size / avg_cluster_size)
+        clusters_per_variant = math.ceil(sequential["sample_size_per_variant"] / Fraction(str(avg_cluster_size)))
     return {
         "sequential": True,
-        "sample_size_per_variant": sequential_sample_size,
-        "total_sample_size": calculations["sequential_total_sample_size"],
-        "estimated_duration_days": sequential_duration_days,
+        **sequential,
         "clusters_per_variant": clusters_per_variant,
     }
 
 
-def sequential_plan_note(calculations: dict[str, Any]) -> str | None:
+def sequential_plan_note(calculations: dict[str, Any], *, use_total_sample: bool = False) -> str | None:
     """The sentence that tells a reader the quoted plan is the sequential maximum and names
-    the fixed-horizon design it is compared with; ``None`` for a fixed-horizon plan."""
-    if not planned_design_size(calculations)["sequential"]:
+    the fixed-horizon design it is compared with, when the snapshot has those details."""
+    if sequential_design_sizes(calculations) is None:
         return None
-    results = calculations["results"]
+    boundaries = calculations.get("sequential_boundaries")
+    inflation = calculations.get("sequential_inflation_factor")
+    results = calculations.get("results")
+    if (
+        not isinstance(boundaries, list) or len(boundaries) < 2
+        or not isinstance(inflation, (int, float)) or not 1 <= inflation < math.inf
+        or not isinstance(results, dict)
+    ):
+        return None
+    fixed_n = results.get("sample_size_per_variant")
+    fixed_days = results.get("estimated_duration_days")
+    if not isinstance(fixed_n, int) or not isinstance(fixed_days, int):
+        return None
+    fixed_sample = translate("report.users_per_variant", {"count": f"{fixed_n:,}"})
+    if use_total_sample:
+        total = results.get("total_sample_size")
+        fixed_sample = translate("report.users_in_total", {"count": f"{total:,}"}) if isinstance(total, int) else f"n={fixed_n:,}"
     return translate(
         "report.sequential_plan_note",
         {
-            "n_looks": len(calculations["sequential_boundaries"]),
-            "pct": f"{(calculations['sequential_inflation_factor'] - 1) * 100:.1f}",
-            "fixed_sample_size_per_variant": f"{results['sample_size_per_variant']:,}",
-            "fixed_duration_days": results["estimated_duration_days"],
+            "n_looks": len(boundaries),
+            "pct": f"{(inflation - 1) * 100:.1f}",
+            "fixed_sample": fixed_sample,
+            "fixed_duration_days": fixed_days,
         },
     )
 
@@ -96,10 +129,12 @@ def _fraction(value: Any) -> float | None:
 
 def binary_sensitivity_candidates(baseline: float, current_mde: float, candidates: list[float]) -> list[float]:
     """Omit hypothetical uplifts reaching 100% conversion. Keep the design's MDE for normal validation."""
-    return [
-        mde for mde in candidates
-        if mde == current_mde or baseline + baseline * (mde / 100) < 1
-    ]
+    feasible = []
+    for mde in candidates:
+        _, variant_rate = binary_planning_rates(baseline, baseline * (mde / 100))
+        if mde == current_mde or 0 < variant_rate < 1:
+            feasible.append(mde)
+    return feasible
 
 
 def power_curve_sample_sizes(
@@ -148,32 +183,38 @@ def power_curve_sample_sizes(
     equivalence = summary.get("planned_test") == "tost"
 
     def z_power(power: float) -> float:
-        return dist.inv_cdf(1 - (1 - power) / 2 if equivalence else power)
+        return tost_power_quantile(power) if equivalence else dist.inv_cdf(power)
 
     try:
-        z_alpha = dist.inv_cdf(1 - alpha if equivalence else 1 - alpha / 2)
+        z_alpha = -dist.inv_cdf(alpha) if equivalence else two_sided_normal_critical(alpha)
         z_computed = z_alpha + z_power(computed_power)
         if z_computed <= 0:
             return None
-        return [
-            max(1, round(sample_size * ((z_alpha + z_power(power)) / z_computed) ** 2))
-            for power in powers
-        ]
-    except (StatisticsError, TypeError):
-        # A level at or beyond 0 or 1 (an alpha too small to tell from zero included).
+        minimum = 2 if equivalence else 1
+        sizes = []
+        for power in powers:
+            if power == computed_power:
+                sizes.append(sample_size)  # Preserve the saved integer even above 2**53.
+                continue
+            # As in sizing, a nonpositive required drift already meets the target.
+            drift = max(0.0, z_alpha + z_power(power))
+            sizes.append(max(minimum, round(sample_size * (drift / z_computed) ** 2)))
+        return sizes
+    except (StatisticsError, TypeError, OverflowError):
+        # Includes a legacy per-comparison alpha that underflowed in the Bonferroni correction.
         return None
 
 
 def allocated_traffic_fraction(
     holdout_fraction: float | None, mutually_exclusive_experiments: int | None
-) -> float:
+) -> Fraction:
     """The share of the effective traffic a holdout and mutually exclusive tests leave.
 
     It slows the accrual and leaves the sample size alone, so it scales durations only.
     """
-    holdout = float(holdout_fraction) if holdout_fraction is not None else 0.0
+    holdout = Fraction(str(holdout_fraction)) if holdout_fraction is not None else Fraction(0)
     me_count = int(mutually_exclusive_experiments) if mutually_exclusive_experiments is not None else 1
-    return (1.0 - holdout) / me_count
+    return (1 - holdout) / me_count
 
 
 def _build_bonferroni_note(variants_count: int, adjusted_alpha: float | None) -> str | None:
@@ -260,7 +301,7 @@ def calculate_experiment_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         # An equivalence plan is driven by the margin, not the MDE (the assumptions say so), but
         # the summary still echoes the user's MDE fields for a uniform response shape.
         calculation_summary["mde_pct"] = payload["mde_pct"]
-        calculation_summary["mde_absolute"] = payload["baseline_value"] * (payload["mde_pct"] / 100)
+        calculation_summary["mde_absolute"] = absolute_continuous_effect(payload["baseline_value"], payload["mde_pct"])
     elif metric_type in ("continuous", "ratio"):
         if planned_test != "z_test":
             raise ValueError(f"Unsupported planned_test for {metric_type} metrics: {planned_test}")
@@ -405,6 +446,7 @@ def calculate_experiment_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         "clusters_per_variant": clusters_per_variant,
         "bayesian_sample_size_per_variant": None,
         "bayesian_credibility": None,
+        "bayesian_desired_precision": None,
         "bayesian_note": None,
         "sequential_boundaries": None,
         "sequential_inflation_factor": None,
@@ -433,7 +475,8 @@ def calculate_experiment_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         )
         cuped_summary = calculate_continuous_sample_size(
             baseline_mean=payload["baseline_value"],
-            std_dev=cuped_std,
+            std_dev=payload["std_dev"],
+            residual_std_dev=cuped_std,
             mde_pct=payload["mde_pct"],
             alpha=payload["alpha"],
             power=payload["power"],
@@ -443,12 +486,12 @@ def calculate_experiment_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         if cluster_design and avg_cluster_size is not None and icc is not None:
             # The design effect applies to the CUPED-reduced size too; leaving it individual-level
             # next to an inflated primary would understate it.
-            cuped_summary["sample_size_per_variant"] = inflate_for_cluster_design(
+            cuped_summary = inflate_for_cluster_design(
                 individual_sample_size_per_variant=cuped_summary["sample_size_per_variant"],
                 avg_cluster_size=avg_cluster_size,
                 icc=icc,
                 variants_count=variants_count,
-            )["sample_size_per_variant"]
+            )
         cuped_duration = estimate_experiment_duration_days(
             sample_size_per_variant=cuped_summary["sample_size_per_variant"],
             expected_daily_traffic=payload["expected_daily_traffic"],
@@ -457,38 +500,39 @@ def calculate_experiment_metrics(payload: dict[str, Any]) -> dict[str, Any]:
             traffic_allocation_fraction=traffic_allocation_fraction,
             total_sample_size=cuped_summary["total_sample_size"],
         )
-        result["cuped_std"] = round(cuped_std, 4)
+        # Keep the established four decimals for larger values without
+        # rounding small-scale measurements or signed coefficients to zero.
+        result["cuped_std"] = round(cuped_std, 4) if cuped_std >= 1 else cuped_std
         result["cuped_sample_size_per_variant"] = cuped_summary["sample_size_per_variant"]
-        result["cuped_variance_reduction_pct"] = round(variance_reduction * 100, 1)
+        result["cuped_variance_reduction_pct"] = variance_reduction * 100
         result["cuped_duration_days"] = float(cuped_duration["estimated_duration_days"])
-        result["cuped_theta"] = round(
-            calculate_cuped_theta(
-                outcome_std=payload["std_dev"],
-                pre_experiment_std=payload["cuped_pre_experiment_std"],
-                correlation=payload["cuped_correlation"],
-            ),
-            4,
+        result["cuped_theta"] = calculate_cuped_theta(
+            outcome_std=payload["std_dev"],
+            pre_experiment_std=payload["cuped_pre_experiment_std"],
+            correlation=payload["cuped_correlation"],
         )
 
     # The Bayesian precision companion exists for the proportion/mean estimators only; a count
     # metric has no std_dev to feed the continuous branch (schema-level count arrives with 2.2).
+    desired_precision = payload.get("desired_precision")
     if (
         payload.get("analysis_mode") == "bayesian"
-        and payload.get("desired_precision") is not None
+        and desired_precision is not None
         and metric_type in ("binary", "continuous", "ratio")
     ):
+        credibility = payload.get("credibility", 0.95)
         if metric_type == "binary":
             bayesian_sample_size = bayesian_sample_size_binary(
                 baseline_rate=payload["baseline_value"],
-                desired_precision=payload["desired_precision"] / 100,
-                credibility=payload.get("credibility", 0.95),
+                desired_precision=desired_precision / 100,
+                credibility=credibility,
             )
             precision_unit = "pp"
         else:
             bayesian_sample_size = bayesian_sample_size_continuous(
                 std_dev=payload["std_dev"],
-                desired_precision=payload["desired_precision"],
-                credibility=payload.get("credibility", 0.95),
+                desired_precision=desired_precision,
+                credibility=credibility,
             )
             precision_unit = "units"
 
@@ -503,11 +547,13 @@ def calculate_experiment_metrics(payload: dict[str, Any]) -> dict[str, Any]:
             )["sample_size_per_variant"]
 
         result["bayesian_sample_size_per_variant"] = bayesian_sample_size
-        result["bayesian_credibility"] = payload.get("credibility", 0.95)
+        result["bayesian_credibility"] = credibility
+        result["bayesian_desired_precision"] = desired_precision
+        credibility_pct = (Decimal(str(credibility)) * 100).normalize()
+        precision_label = str(desired_precision).removesuffix(".0")
         result["bayesian_note"] = (
             f"Bayesian estimate: N={bayesian_sample_size:,} per variant gives a "
-            f"{payload.get('credibility', 0.95) * 100:.0f}% credible interval half-width <= "
-            f"{payload['desired_precision']:g} {precision_unit}."
+            f"{credibility_pct:f}% credible interval half-width <= {precision_label} {precision_unit}."
         )
 
     if n_looks > 1:

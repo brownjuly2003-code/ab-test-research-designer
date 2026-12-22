@@ -208,6 +208,45 @@ def test_hodges_lehmann_recovers_known_shift() -> None:
     assert result["ci_lower"] <= delta <= result["ci_upper"]
 
 
+def test_location_shift_averages_the_exact_middle_differences() -> None:
+    # Rounding 2**53 + 1 before averaging it with -2**53 + 1 halves the shift.
+    limit = float(2**53)
+    control, treatment = [-1.0, -1.0], [-limit, limit]
+    forward = mann_whitney_u_test(control, treatment)
+    reverse = mann_whitney_u_test(treatment, control)
+    assert forward is not None and reverse is not None
+    assert forward["hodges_lehmann_shift"] == 1
+    assert reverse["hodges_lehmann_shift"] == -1
+
+
+def test_location_shift_ignores_overflow_outside_the_interval() -> None:
+    # One pair differs by 2e308. Both CI endpoints and the median are finite.
+    result = mann_whitney_u_test([-1e308] + [0.0] * 20, [1e308] + [1.0] * 20)
+    assert result is not None
+    assert result["ci_lower"] == result["hodges_lehmann_shift"] == result["ci_upper"] == 1
+
+
+def test_location_shift_rejects_an_unrepresentable_interval_endpoint() -> None:
+    with pytest.raises(ValueError, match="finite numeric range"):
+        mann_whitney_u_test([-1e308, 0.0], [1.0, 1e308])
+
+
+def test_centered_rank_power_preserves_small_alpha() -> None:
+    result = mann_whitney_u_test([1, 4], [2, 3], alpha=1e-18)
+    assert result is not None
+    assert result["test_statistic"] == 0
+    assert result["power_achieved"] == pytest.approx(1e-18, rel=1e-12, abs=0)
+
+
+def test_asymptotic_rank_probability_keeps_the_last_two_sided_tail_bit() -> None:
+    # Complete separation gives z = 38.486976..., where each individual tail
+    # rounds to zero, but their sum still rounds to the smallest positive float.
+    n = 988
+    result = mann_whitney_u_test(list(range(n)), list(range(n, 2 * n)))
+    assert result is not None
+    assert result["p_value"] == math.ulp(0.0)
+
+
 def test_significant_shift_ci_excludes_zero() -> None:
     result = mann_whitney_u_test(
         [float(i) for i in range(30)], [float(i) + 6.0 for i in range(30)]
@@ -352,6 +391,17 @@ def test_sizing_assumptions_state_are_basis_and_worst_case() -> None:
     assert str(MANN_WHITNEY_ARE_LOWER_BOUND) in text
     # ceil(252 / 0.864) = 292 - the honest worst-case bound must be spelled out.
     assert "292" in text
+
+
+def test_sizing_rounds_the_hodges_lehmann_bound_up_after_division() -> None:
+    from app.backend.app.stats.continuous import calculate_continuous_sample_size
+
+    inputs = (100, 3_000_074, 1, 0.05, 0.8)
+    parametric_n = calculate_continuous_sample_size(*inputs)["sample_size_per_variant"]
+    # At this scale n / 0.864 can round down to an integer before ceil sees the remainder.
+    worst_case = (parametric_n * 125 + 107) // 108
+    plan = calculate_mann_whitney_sample_size(*inputs)
+    assert f"{worst_case:,} per variant" in " ".join(plan["assumptions"])
 
 
 def test_sizing_multivariant_applies_bonferroni() -> None:

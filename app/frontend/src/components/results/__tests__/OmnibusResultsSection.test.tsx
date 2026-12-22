@@ -12,7 +12,7 @@ const groupsInput = [
   "5.9 6.3 6.7 5.5 6.1 6.4 7.2"
 ].join("\n");
 const welchResult = {
-  test_type: "welch_anova", test_statistic: 20.6234, df_numerator: 2, df_denominator: 13.2251,
+  test_type: "welch_anova", test_statistic: 20.6234, df_numerator: 2, df_denominator: 13.2250716024,
   p_value: 0.000086, is_significant: true, effect_size: 0.6578, effect_size_label: "eta squared (η²)",
   num_groups: 3, n_total: 24,
   group_summaries: [
@@ -97,9 +97,60 @@ describe("OmnibusResultsSection", () => {
 
       expect(view.container.textContent).toContain("At least one group differs");
       expect(view.container.textContent).toContain("eta squared");
+      const dfLabel = Array.from(view.container.querySelectorAll(".card > strong"))
+        .find(element => element.textContent === i18n.t("results.omnibusResults.results.degreesOfFreedom"));
+      expect(dfLabel?.nextElementSibling?.textContent).toBe("2 · 13.2251");
       // per-group summary table rendered (mean column value, formatStat 4 sig figs: 5.4375 -> "5.438")
       expect(view.container.querySelector("table")).not.toBeNull();
       expect(view.container.textContent).toContain("5.438");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps small nonzero Welch statistics and group summaries visible", async () => {
+    const result = {
+      ...welchResult,
+      test_statistic: 4.999999998158454e-13, effect_size: 2.4999999990786023e-13,
+      p_value: 0.9999994999777754, is_significant: false,
+      df_numerator: 1, df_denominator: 2, n_total: 4, num_groups: 2,
+      group_summaries: [
+        { n: 2, mean: 2e-6, std: 1.4142135623730952e-6 },
+        { n: 2, mean: 2.0000009999999997e-6, std: 1.414213562373095e-6 }
+      ]
+    };
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(result)));
+    const view = await renderIntoDocument(<OmnibusResultsSection />);
+    try {
+      await changeValue(view.container.querySelector("textarea")!, "1e-6 3e-6\n1.000001e-6 3.000001e-6");
+      await click(findButton(view.container, "Run omnibus test"));
+      const cardValues = Array.from(
+        view.container.querySelectorAll(".card > strong + div"), element => element.textContent
+      );
+      expect(cardValues).toContain("5e-13");
+      expect(cardValues).toContain("2.5e-13");
+      expect(Array.from(view.container.querySelectorAll("tbody tr:first-child td"), cell => cell.textContent))
+        .toEqual(["1", "2", "0.000002", "0.000001414"]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps small nonzero medians visible alongside the Kruskal–Wallis mean ranks", async () => {
+    const result = {
+      ...kruskalResult,
+      group_summaries: kruskalResult.group_summaries.map(summary => ({ ...summary, median: summary.median * 1e-8 }))
+    };
+    const scaledGroups = groupsInput.split("\n")
+      .map(line => line.split(" ").map(value => Number(value) * 1e-8).join(" ")).join("\n");
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(result)));
+    const view = await renderIntoDocument(<OmnibusResultsSection />);
+    try {
+      await changeValue(view.container.querySelector("select")!, "kruskal_wallis");
+      await changeValue(view.container.querySelector("textarea")!, scaledGroups);
+      await click(findButton(view.container, "Run omnibus test"));
+      expect(Array.from(view.container.querySelectorAll("tbody tr:first-child td"), cell => cell.textContent))
+        .toEqual(["1", "8", "5.4e-8", "5.375"]);
     } finally {
       await view.unmount();
     }

@@ -5,12 +5,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from app.backend.app.config import get_settings
 from app.backend.app.main import create_app
+from app.backend.app.repository import ProjectRepository, SQLiteBackend
 from app.backend.app.slack.signature import build_slack_signature
 
 
@@ -224,6 +226,71 @@ def test_slack_projects_command_returns_ephemeral_list(monkeypatch) -> None:
     assert payload["response_type"] == "ephemeral"
     assert "Checkout redesign" in payload["text"]
     get_settings.cache_clear()
+
+
+def test_slack_projects_command_fetches_only_the_ten_most_recent_active_projects(monkeypatch, tmp_path) -> None:
+    db_path = tmp_path / "slack.sqlite3"
+    _configure_slack(monkeypatch, db_path)
+    repository = ProjectRepository(str(db_path))
+    active = [
+        repository.create_project({"project": {"project_name": f"Project {index}"}})
+        for index in range(12)
+    ]
+    archived = repository.create_project({"project": {"project_name": "Archived project"}})
+    repository.archive_project(archived["id"])
+    expected = sorted(active, key=lambda project: (project["updated_at"], project["id"]), reverse=True)[:10]
+
+    statements: list[str] = []
+    connect = SQLiteBackend._connect
+
+    def traced_connect(self):
+        connection = connect(self)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(SQLiteBackend, "_connect", traced_connect)
+    body = b"team_id=T123&text=projects"
+    try:
+        with TestClient(create_app()) as client:
+            response = client.post("/slack/commands", content=body, headers=_signed_headers(body))
+    finally:
+        get_settings.cache_clear()
+
+    assert response.status_code == 200
+    assert response.json()["text"].splitlines() == [
+        f"*{project['project_name']}* `{project['id']}`" for project in expected
+    ]
+    project_reads = [
+        " ".join(sql.lower().split()) for sql in statements
+        if "from projects" in sql.lower() and "projects.project_name" in sql.lower()
+    ]
+    assert len(project_reads) == 1
+    assert " limit 10 " in project_reads[0]
+    assert not any("from slack_installations" in sql.lower() for sql in statements)
+
+
+@pytest.mark.parametrize("has_project", [True, False], ids=["active-project", "missing-project"])
+def test_slack_run_command_reports_where_to_run_analysis(monkeypatch, tmp_path, has_project: bool) -> None:
+    db_path = tmp_path / "slack.sqlite3"
+    _configure_slack(monkeypatch, db_path)
+    project_id = "missing-project"
+    expected = "Project `missing-project` was not found."
+    if has_project:
+        repository = ProjectRepository(str(db_path))
+        project = repository.create_project({"project": {"project_name": "Checkout redesign"}})
+        project_id = project["id"]
+        expected = "Open the project in the web app, go to *Review*, and select *Run analysis*."
+    body = f"team_id=T123&text=run+{project_id}".encode()
+
+    try:
+        with TestClient(create_app()) as client:
+            response = client.post("/slack/commands", content=body, headers=_signed_headers(body))
+    finally:
+        get_settings.cache_clear()
+
+    assert response.status_code == 200
+    assert response.json() == {"response_type": "ephemeral", "text": expected}
+
 
 def test_slack_commands_reject_oversized_body_with_content_length(monkeypatch) -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"

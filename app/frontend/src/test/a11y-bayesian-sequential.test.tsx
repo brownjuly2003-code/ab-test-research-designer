@@ -29,7 +29,7 @@ import {
 } from "../components/results/__tests__/resultsTestUtils";
 import { cloneInitialState } from "../lib/experiment";
 import { useDraftStore } from "../stores/draftStore";
-import { flushEffects, renderIntoDocument } from "./dom";
+import { flushEffects, openAccordion, renderIntoDocument } from "./dom";
 
 describe("Bayesian and sequential results accessibility", () => {
   beforeEach(() => {
@@ -72,6 +72,8 @@ describe("Bayesian and sequential results accessibility", () => {
       await flushEffects();
       await flushEffects();
 
+      expect(view.container.querySelector('[data-testid="posterior-plot-mock"]')).toBeNull();
+      await openAccordion(view.container, "Bayesian posterior");
       expect(view.container.querySelector('[data-testid="posterior-plot-mock"]')).not.toBeNull();
     } finally {
       await view.unmount();
@@ -96,6 +98,8 @@ describe("Bayesian and sequential results accessibility", () => {
       await flushEffects();
       await flushEffects();
 
+      expect(view.container.querySelector('[data-testid="sequential-boundary-chart-mock"]')).toBeNull();
+      await openAccordion(view.container, "Sequential design");
       expect(view.container.querySelector('[data-testid="sequential-boundary-chart-mock"]')).not.toBeNull();
     } finally {
       await view.unmount();

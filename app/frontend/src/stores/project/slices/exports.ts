@@ -7,18 +7,21 @@ import {
   exportReportRequest,
   recordProjectExportRequest
 } from "../../../lib/api";
+import type { ExportFormat } from "../../../lib/experiment";
 import { downloadFile, resolveErrorMessage } from "../helpers";
 import type {
   ApplyStoreUpdate,
   ProjectStoreActions,
-  ProjectStoreGet,
-  SyncPersistedProject
+  ProjectStoreGet
 } from "../types";
+import type { ChangeProjectList } from "./crud";
 
 export function createExportsActions(
   applyStoreUpdate: ApplyStoreUpdate,
   get: ProjectStoreGet,
-  syncPersistedProject: SyncPersistedProject
+  changeProjectList: ChangeProjectList,
+  captureProjectSelection: () => () => boolean,
+  getSessionVersion: () => number
 ): Pick<
   ProjectStoreActions,
   | "compareProjects"
@@ -27,64 +30,134 @@ export function createExportsActions(
   | "exportProjectPdf"
   | "exportProjectData"
 > {
+  let latestComparisonRequest = 0;
+
+  function beginComparison(comparingProjectId: string | null) {
+    const request = ++latestComparisonRequest;
+    applyStoreUpdate({ loadingProjectComparison: true, comparingProjectId, projectComparisonError: "" });
+    return request;
+  }
+
+  function isPendingComparison(request: number) {
+    // Project and history selection changes can clear a pending comparison.
+    return request === latestComparisonRequest && get().loadingProjectComparison;
+  }
+
+  function finishComparison(request: number) {
+    if (isPendingComparison(request)) {
+      applyStoreUpdate({ loadingProjectComparison: false, comparingProjectId: null });
+    }
+  }
+
+  async function recordReportExport(
+    projectId: string | null,
+    format: ExportFormat,
+    analysisRunId: string | null,
+    label: string,
+    writeSession: number | null,
+    isCurrent: () => boolean
+  ) {
+    const downloaded = `Exported report as ${label}.`;
+    if (!projectId || writeSession === null || get().writeSession !== writeSession) return downloaded;
+
+    const previousExport = get().savedProjects.find((project) => project.id === projectId)?.last_exported_at;
+    try {
+      const { last_exported_at: exportedAt } = await recordProjectExportRequest(projectId, format, analysisRunId);
+      if (writeSession !== getSessionVersion()) return downloaded;
+      if (exportedAt) {
+        applyStoreUpdate({
+          savedProjects: changeProjectList((projects) => projects.map((project) => {
+            if (project.id !== projectId) return project;
+            // Concurrent exports return UTC ISO timestamps with microsecond precision.
+            if (project.last_exported_at && project.last_exported_at !== previousExport && project.last_exported_at >= exportedAt) {
+              return project;
+            }
+            return { ...project, last_exported_at: exportedAt };
+          }))
+        });
+      }
+      await get().refreshProjectHistory(projectId, true);
+      if (writeSession !== getSessionVersion()) return downloaded;
+      return `Exported report as ${label} and updated project export metadata.`;
+    } catch (error) {
+      if (writeSession !== getSessionVersion()) return downloaded;
+      if (isCurrent() && get().activeProjectId === projectId) {
+        const fallback = format === "pdf" ? "Unexpected PDF export metadata error" : "Unexpected export metadata error";
+        applyStoreUpdate({ projectError: resolveErrorMessage(error, fallback) });
+      }
+      return `Exported report as ${label}, but project export metadata was not updated.`;
+    }
+  }
+
+  async function runExport(fallback: string, download: (isCurrent: () => boolean) => Promise<string>) {
+    const sameProject = captureProjectSelection();
+    const { selectedHistoryRunId } = get();
+    const isCurrent = () => sameProject() && get().selectedHistoryRunId === selectedHistoryRunId;
+    get().clearProjectError();
+    try {
+      return await download(isCurrent);
+    } catch (error) {
+      if (isCurrent()) applyStoreUpdate({ projectError: resolveErrorMessage(error, fallback) });
+      return null;
+    }
+  }
+
   return {
     compareProjects: async (projectIds) => {
       if (projectIds.length < 2) {
         return null;
       }
 
-      applyStoreUpdate({
-        loadingProjectComparison: true,
-        comparingProjectId: null,
-        projectComparisonError: ""
-      });
+      const request = beginComparison(null);
 
       try {
         const comparison = await compareMultipleProjectsRequest(projectIds);
+        if (!isPendingComparison(request)) return null;
         applyStoreUpdate({
           projectComparison: null,
           projectMultiComparison: comparison
         });
         return `Loaded comparison dashboard for ${projectIds.length} projects.`;
       } catch (error) {
+        if (!isPendingComparison(request)) return null;
         applyStoreUpdate({
           projectMultiComparison: null,
           projectComparisonError: resolveErrorMessage(error, "Unexpected project comparison error")
         });
         return null;
       } finally {
-        applyStoreUpdate({
-          loadingProjectComparison: false,
-          comparingProjectId: null
-        });
+        finishComparison(request);
       }
     },
     compareProject: async (candidateProjectId) => {
-      const activeProjectId = get().activeProjectId;
+      const { activeProjectId, selectedHistoryRunId, savedProjects } = get();
 
       if (!activeProjectId) {
         return null;
       }
 
-      const candidateName = get().savedProjects.find((project) => project.id === candidateProjectId)?.project_name ?? candidateProjectId;
-      applyStoreUpdate({
-        loadingProjectComparison: true,
-        comparingProjectId: candidateProjectId,
-        projectComparisonError: ""
-      });
+      const candidateName = savedProjects.find((project) => project.id === candidateProjectId)?.project_name ?? candidateProjectId;
+      const request = beginComparison(candidateProjectId);
+      const matchesSelection = () => {
+        const current = get();
+        return isPendingComparison(request) && current.activeProjectId === activeProjectId &&
+          current.selectedHistoryRunId === selectedHistoryRunId;
+      };
 
       try {
         const comparison = await compareProjectsRequest(
           activeProjectId,
           candidateProjectId,
-          get().selectedHistoryRunId ?? undefined
+          selectedHistoryRunId ?? undefined
         );
+        if (!matchesSelection()) return null;
         applyStoreUpdate({
           projectComparison: comparison,
           projectMultiComparison: null
         });
         return `Loaded saved-project comparison against ${candidateName}.`;
       } catch (error) {
+        if (!matchesSelection()) return null;
         applyStoreUpdate({
           projectComparison: null,
           projectMultiComparison: null,
@@ -92,18 +165,14 @@ export function createExportsActions(
         });
         return null;
       } finally {
-        applyStoreUpdate({
-          loadingProjectComparison: false,
-          comparingProjectId: null
-        });
+        finishComparison(request);
       }
     },
 
     // Snapshot
-    exportReport: async (report, format, exportProjectId, linkedAnalysisRunId) => {
-      get().clearProjectError();
-
-      try {
+    exportReport: (report, format, exportProjectId, linkedAnalysisRunId) =>
+      runExport("Unexpected export error", async (isCurrent) => {
+        const { writeSession } = get();
         const extension = format === "markdown" ? "md" : "html";
         const content = await exportReportRequest(report, format);
         downloadFile(
@@ -112,69 +181,19 @@ export function createExportsActions(
           format === "markdown" ? "text/markdown" : "text/html"
         );
 
-        if (!exportProjectId || get().isReadOnlySession) {
-          // Read-only sessions can render exports but not record export metadata.
-          return `Exported report as ${extension.toUpperCase()}.`;
-        }
-
-        try {
-          const updatedProject = await recordProjectExportRequest(exportProjectId, format, linkedAnalysisRunId);
-          syncPersistedProject(
-            updatedProject,
-            get().savedProjectSnapshot ?? get().dirtyState.currentSerializedForm ?? ""
-          );
-          await get().refreshProjectHistory(exportProjectId, true);
-          return `Exported report as ${extension.toUpperCase()} and updated project export metadata.`;
-        } catch (error) {
-          applyStoreUpdate({
-            projectError: resolveErrorMessage(error, "Unexpected export metadata error")
-          });
-          return `Exported report as ${extension.toUpperCase()}, but project export metadata was not updated.`;
-        }
-      } catch (error) {
-        applyStoreUpdate({
-          projectError: resolveErrorMessage(error, "Unexpected export error")
-        });
-        return null;
-      }
-    },
-    exportProjectPdf: async (projectId, linkedAnalysisRunId) => {
-      get().clearProjectError();
-
-      try {
-        const { blob, filename } = await downloadProjectReportPdfRequest(projectId);
+        return recordReportExport(exportProjectId, format, linkedAnalysisRunId, extension.toUpperCase(), writeSession, isCurrent);
+      }),
+    exportProjectPdf: (projectId, linkedAnalysisRunId) =>
+      runExport("Unexpected PDF export error", async (isCurrent) => {
+        const { writeSession } = get();
+        const { blob, filename } = await downloadProjectReportPdfRequest(projectId, linkedAnalysisRunId);
         downloadFile(blob, filename, "application/pdf");
 
-        if (get().isReadOnlySession) {
-          return "Exported report as PDF.";
-        }
-
-        try {
-          const updatedProject = await recordProjectExportRequest(projectId, "pdf", linkedAnalysisRunId);
-          syncPersistedProject(
-            updatedProject,
-            get().savedProjectSnapshot ?? get().dirtyState.currentSerializedForm ?? ""
-          );
-          await get().refreshProjectHistory(projectId, true);
-          return "Exported report as PDF and updated project export metadata.";
-        } catch (error) {
-          applyStoreUpdate({
-            projectError: resolveErrorMessage(error, "Unexpected PDF export metadata error")
-          });
-          return "Exported report as PDF, but project export metadata was not updated.";
-        }
-      } catch (error) {
-        applyStoreUpdate({
-          projectError: resolveErrorMessage(error, "Unexpected PDF export error")
-        });
-        return null;
-      }
-    },
-    exportProjectData: async (projectId, format) => {
-      get().clearProjectError();
-
-      try {
-        const { blob, filename } = await downloadProjectReportDataRequest(projectId, format);
+        return recordReportExport(projectId, "pdf", linkedAnalysisRunId, "PDF", writeSession, isCurrent);
+      }),
+    exportProjectData: (projectId, format, linkedAnalysisRunId) =>
+      runExport(`Unexpected ${format.toUpperCase()} export error`, async () => {
+        const { blob, filename } = await downloadProjectReportDataRequest(projectId, format, linkedAnalysisRunId);
         downloadFile(
           blob,
           filename,
@@ -183,13 +202,6 @@ export function createExportsActions(
             : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         );
         return `Exported project data as ${format.toUpperCase()}.`;
-      } catch (error) {
-        applyStoreUpdate({
-          projectError: resolveErrorMessage(error, `Unexpected ${format.toUpperCase()} export error`)
-        });
-        return null;
-      }
-    },
-
+      })
   };
 }

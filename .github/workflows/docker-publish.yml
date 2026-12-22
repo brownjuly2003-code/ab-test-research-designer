@@ -4,7 +4,7 @@ on:
   push:
     tags:
       - 'v*'
-      - 'trialmark-preview-2026-11-29.1'
+      - 'trialmark-preview-2026-12-22.1'
   workflow_dispatch:
     inputs:
       tag:

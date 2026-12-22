@@ -15,13 +15,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from app.backend.app.repository import ProjectRepository
 from app.backend.app.repository._postgres import PostgresBackend
 from app.backend.app.repository._utils import JsonParam
+from app.backend.tests.postgres_fixtures import isolated_postgres
 
 
 def _sqlite_repo() -> ProjectRepository:
@@ -308,37 +307,9 @@ def test_json_param_source_sites_use_marker_not_dumps_for_db_columns() -> None:
             assert "JsonParam" in text, f"{path.name} must import/use JsonParam"
 
 
-# --- Live PostgreSQL (Docker) edge suite — skipped when unavailable ----------------
-
-
-def _require_docker_postgres():
-    if sys.platform == "win32":
-        pytest.skip("Linux containers unavailable on Windows GitHub runner")
-    try:
-        from testcontainers.postgres import PostgresContainer
-    except ImportError:  # pragma: no cover
-        pytest.skip("testcontainers not installed")
-    import subprocess
-
-    try:
-        result = subprocess.run(
-            ["docker", "info"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except FileNotFoundError:
-        pytest.skip("Docker not installed")
-    if result.returncode != 0:
-        pytest.skip("Docker unavailable")
-    return PostgresContainer
-
-
 def test_postgres_round_trips_json_looking_text_and_real_jsonb() -> None:
     """Live PG: TEXT stays TEXT; JsonParam JSONB still works (audit F-03 edge suite)."""
-    PostgresContainer = _require_docker_postgres()
-    with PostgresContainer("postgres:16-alpine") as postgres:
-        url = postgres.get_connection_url().replace("+psycopg2", "")
+    with isolated_postgres(optional_docker=True) as url:
         repo = ProjectRepository(url, pool_size=2)
         try:
             name = '{"name":"A"}'

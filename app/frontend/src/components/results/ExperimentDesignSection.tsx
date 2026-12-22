@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
 
+import { formatTrafficShare, trafficShares } from "../../lib/formatNumber";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { useProjectStore } from "../../stores/projectStore";
 
@@ -12,6 +13,8 @@ export default function ExperimentDesignSection() {
   if (!displayedAnalysis?.report) {
     return null;
   }
+  const design = displayedAnalysis.report.experiment_design;
+  const shares = trafficShares(design?.traffic_split, design?.variants?.length);
 
   return (
     <div className="two-col">
@@ -32,7 +35,7 @@ export default function ExperimentDesignSection() {
             <strong>{t("results.experimentDesign.randomizationUnit")}:</strong> {String(displayedAnalysis.report.experiment_design?.randomization_unit ?? "-")}
           </li>
           <li>
-            <strong>{t("results.experimentDesign.trafficSplit")}:</strong> {String(displayedAnalysis.report.experiment_design?.traffic_split?.join(", ") ?? "-")}
+            <strong>{t("results.experimentDesign.trafficSplit")}:</strong> {shares.map(formatTrafficShare).join(" / ") || "—"}
           </li>
           <li>
             <strong>{t("results.experimentDesign.targetAudience")}:</strong> {String(displayedAnalysis.report.experiment_design?.target_audience ?? "-")}

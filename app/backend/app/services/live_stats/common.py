@@ -4,25 +4,37 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from pydantic import Field
+
 from app.backend.app.i18n import translate
+from app.backend.app.schemas.api import ObservedResultsBinary, ObservedResultsContinuous
 from app.backend.app.stats.always_valid import evaluate_always_valid
 
-from .constants import _ALWAYS_VALID_DECIMALS
+from .constants import _BAYESIAN_PROBABILITY_DECIMALS, _PROBABILITY_BOUNDARIES
+
+
+class LiveBinaryObservations(ObservedResultsBinary):
+    """Use the project's per-comparison alpha for live binary aggregates."""
+
+    alpha: float = Field(gt=0, lt=1)
+
+
+class LiveContinuousObservations(ObservedResultsContinuous):
+    """Use the project's per-comparison alpha for live continuous aggregates."""
+
+    alpha: float = Field(gt=0, lt=1)
 
 
 def _arm_stat(metric_type: str, arm: dict[str, Any]) -> dict[str, Any]:
     exposed = arm["exposed_users"]
     stat: dict[str, Any] = {
-        "variation_index": arm["variation_index"],
         "exposed_users": exposed,
         "converted_users": arm["converted_users"],
     }
     if metric_type == "binary":
-        stat["conversion_rate"] = round(arm["converted_users"] / exposed, 6) if exposed else None
+        stat["conversion_rate"] = arm["converted_users"] / exposed if exposed else None
     else:
-        mean, std = _continuous_moments(arm)
-        stat["mean"] = round(mean, 6) if mean is not None else None
-        stat["std"] = round(std, 6) if std is not None else None
+        stat["mean"], stat["std"] = _continuous_moments(arm)
     return stat
 
 
@@ -41,6 +53,12 @@ def _continuous_moments(arm: dict[str, Any]) -> tuple[float | None, float | None
     else:
         variance = (arm["value_sq_sum"] - n * mean * mean) / (n - 1)
     return mean, math.sqrt(variance) if variance > 0 else 0.0
+
+
+def _reported_continuous_probability(probability: float) -> float:
+    """Preserve the draw fraction when rounding would imply certainty or change a decision."""
+    rounded = round(probability, _BAYESIAN_PROBABILITY_DECIMALS)
+    return probability if rounded in _PROBABILITY_BOUNDARIES else rounded
 
 
 def _annotate_multiple_comparison(
@@ -90,14 +108,12 @@ def _always_valid_block(
             "note": translate("live_stats.always_valid.not_evaluable"),
         }
     result = evaluate_always_valid(effect, variance, tau_squared, alpha)
+    for key in ("ci_sequence_lower", "ci_sequence_upper"):
+        if not math.isfinite(result[key]):
+            result[key] = None
     return {
         "status": "ok",
-        "always_valid_p_value": round(result["always_valid_p_value"], _ALWAYS_VALID_DECIMALS),
-        "confidence_level": round(result["confidence_level"], _ALWAYS_VALID_DECIMALS),
-        "ci_sequence_lower": round(result["ci_sequence_lower"], _ALWAYS_VALID_DECIMALS),
-        "ci_sequence_upper": round(result["ci_sequence_upper"], _ALWAYS_VALID_DECIMALS),
-        "is_significant": result["is_significant"],
-        "mixture_variance": round(tau_squared, 8),
+        **result,
         "note": translate("live_stats.always_valid.ok"),
     }
 

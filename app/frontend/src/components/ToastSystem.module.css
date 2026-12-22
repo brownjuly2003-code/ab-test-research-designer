@@ -1,11 +1,14 @@
 .toast-stack {
   position: fixed;
-  inset-inline-end: var(--space-5);
-  bottom: var(--space-5);
+  inset-inline-end: var(--space-4);
+  bottom: var(--space-4);
   z-index: 1000;
   display: grid;
   gap: var(--space-3);
   width: min(360px, calc(100vw - 2 * var(--space-4)));
+  max-block-size: 65dvh;
+  overflow-y: auto;
+  scroll-snap-type: y proximity;
 }
 
 .toast-item {
@@ -20,28 +23,38 @@
   border: 1px solid transparent;
 }
 
+/* Keep the latest message in view when translations reflow the stack. */
+.toast-item:last-child {
+  scroll-snap-align: end;
+}
+
+.toast-item:focus-within {
+  scroll-snap-align: start;
+}
+
 .toast-item-copy {
   display: inline-flex;
   align-items: flex-start;
   gap: 10px;
+  overflow-wrap: anywhere;
 }
 
-.toast-success {
+.toast-item[data-type="success"] {
   background: var(--color-success-light);
   border-inline-start: 3px solid var(--color-success);
 }
 
-.toast-error {
+.toast-item[data-type="error"] {
   background: var(--color-danger-light);
   border-inline-start: 3px solid var(--color-danger);
 }
 
-.toast-warning {
+.toast-item[data-type="warning"] {
   background: var(--color-warning-light);
   border-inline-start: 3px solid var(--color-warning);
 }
 
-.toast-info {
+.toast-item[data-type="info"] {
   background: var(--color-surface-muted);
   border-inline-start: 3px solid var(--color-primary);
 }

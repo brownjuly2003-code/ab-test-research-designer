@@ -1,15 +1,18 @@
+import { formatNonzeroFixed } from "../lib/formatNumber";
+
 type ForestPlotProps = {
   effect: number;
   ciLower: number;
   ciUpper: number;
   metricType: "binary" | "continuous";
+  equivalenceMargin?: number;
 };
 
-function formatValue(value: number, metricType: "binary" | "continuous"): string {
+function formatValue(value: number, metricType: "binary" | "continuous", equivalenceMargin?: number): string {
   const suffix = metricType === "binary" ? " pp" : "";
   const precision = metricType === "binary" ? 2 : 3;
   const prefix = value > 0 ? "+" : "";
-  return `${prefix}${value.toFixed(precision)}${suffix}`;
+  return `${prefix}${formatNonzeroFixed(value, precision, equivalenceMargin)}${suffix}`;
 }
 
 function position(value: number, range: number): number {
@@ -20,7 +23,8 @@ export default function ForestPlot({
   effect,
   ciLower,
   ciUpper,
-  metricType
+  metricType,
+  equivalenceMargin
 }: ForestPlotProps) {
   const maxMagnitude = Math.max(Math.abs(ciLower), Math.abs(ciUpper), Math.abs(effect), 0.01);
   const range = maxMagnitude * 1.25;
@@ -28,19 +32,22 @@ export default function ForestPlot({
   const ciEnd = Math.max(position(ciLower, range), position(ciUpper, range));
   const markerPosition = position(effect, range);
   const label = metricType === "binary" ? "Effect in percentage points" : "Effect in metric units";
+  const effectLabel = formatValue(effect, metricType, equivalenceMargin);
+  const lowerLabel = formatValue(ciLower, metricType, equivalenceMargin);
+  const upperLabel = formatValue(ciUpper, metricType, equivalenceMargin);
 
   return (
     <div style={{ display: "grid", gap: "10px" }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
         <strong>{label}</strong>
         <span className="muted">
-          {formatValue(effect, metricType)} [{formatValue(ciLower, metricType)}, {formatValue(ciUpper, metricType)}]
+          {effectLabel} [{lowerLabel}, {upperLabel}]
         </span>
       </div>
 
       <div
         role="img"
-        aria-label={`Forest plot with effect ${formatValue(effect, metricType)} and confidence interval from ${formatValue(ciLower, metricType)} to ${formatValue(ciUpper, metricType)}`}
+        aria-label={`Forest plot with effect ${effectLabel} and confidence interval from ${lowerLabel} to ${upperLabel}`}
         style={{
           position: "relative",
           minHeight: "80px",
@@ -113,7 +120,7 @@ export default function ForestPlot({
             whiteSpace: "nowrap"
           }}
         >
-          {formatValue(effect, metricType)}
+          {effectLabel}
         </div>
       </div>
 
@@ -124,8 +131,8 @@ export default function ForestPlot({
           <span className="muted" style={{ justifySelf: "end" }}>{formatValue(range, metricType)}</span>
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", gap: "12px", flexWrap: "wrap", fontSize: "12px" }}>
-          <span className="muted">Lower CI: {formatValue(ciLower, metricType)}</span>
-          <span className="muted">Upper CI: {formatValue(ciUpper, metricType)}</span>
+          <span className="muted">Lower CI: {lowerLabel}</span>
+          <span className="muted">Upper CI: {upperLabel}</span>
         </div>
       </div>
     </div>

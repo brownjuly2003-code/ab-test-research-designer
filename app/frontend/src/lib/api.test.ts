@@ -6,6 +6,7 @@ import {
   clearLlmSessionConfig,
   compareProjectsRequest,
   deleteProjectRequest,
+  exportWorkspaceJsonRequest,
   exportWorkspaceRequest,
   exportReportRequest,
   hasApiSessionToken,
@@ -284,6 +285,13 @@ describe("frontend api wrapper", () => {
     expect(result.environment).toBe("local");
   });
 
+  it.each([null, {}, { status: "error" }, { status: "ok", service: {} }])(
+    "rejects an invalid success response from the health endpoint (%j)", async payload => {
+      vi.mocked(fetch).mockResolvedValueOnce(jsonResponse(payload));
+      await expect(requestHealth()).rejects.toThrow("Invalid health response");
+    }
+  );
+
   it("injects bearer auth when a browser-session token is configured", async () => {
     setApiSessionToken("frontend-secret");
     vi.mocked(fetch).mockResolvedValueOnce(
@@ -413,6 +421,17 @@ describe("frontend api wrapper", () => {
     });
   });
 
+  it.each([
+    null,
+    { detail: "Internal gateway detail" },
+    { auth: {} },
+    { auth: { enabled: true, session_can_write: "false" } },
+    { auth: { enabled: false, accepted_headers: [], read_only_methods: [] }, storage: null }
+  ])("rejects incomplete diagnostics instead of granting access (%j)", async payload => {
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse(payload));
+    await expect(requestDiagnostics()).rejects.toThrow("Invalid diagnostics response");
+  });
+
   it("loads backend diagnostics", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(
       jsonResponse({
@@ -536,6 +555,35 @@ describe("frontend api wrapper", () => {
     expect(result.project_revisions?.[0]?.id).toBe("rev-1");
   });
 
+  it("preserves the JSON body when exporting, validating and importing workspace backups", async () => {
+    const backupJson = '{ "expected_daily_traffic": 9007199254740993, "audience_share_in_test": 1.0 }\n';
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(backupJson, { headers: { "Content-Type": "application/json" } }))
+      .mockResolvedValueOnce(jsonResponse({ status: "valid" }))
+      .mockResolvedValueOnce(jsonResponse({ status: "imported" }));
+
+    expect(await exportWorkspaceJsonRequest()).toBe(backupJson);
+    await validateWorkspaceRequest(backupJson);
+    await importWorkspaceRequest(backupJson);
+
+    for (const [index, action] of ["validate", "import"].entries()) {
+      const [url, request] = vi.mocked(fetch).mock.calls[index + 1];
+      expect(String(url)).toContain(`/api/v1/workspace/${action}`);
+      expect(request?.body).toBe(backupJson);
+      expect(new Headers(request?.headers).get("Content-Type")).toBe("application/json");
+    }
+  });
+
+  it("preserves structured workspace export errors when downloading the original JSON", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      jsonResponse({ error_code: "workspace_export_unavailable" }, { status: 503 })
+    );
+
+    await expect(exportWorkspaceJsonRequest()).rejects.toThrow(
+      "Workspace export failed (workspace_export_unavailable)"
+    );
+  });
+
   it("validates the full workspace bundle before import", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(
       jsonResponse({
@@ -594,6 +642,13 @@ describe("frontend api wrapper", () => {
     await expect(requestDiagnostics()).rejects.toBeInstanceOf(ApiConnectionError);
   });
 
+  it("retains the HTTP status and fallback message when a gateway returns HTML", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("<h1>Bad gateway</h1>", { status: 502 }));
+    await expect(loadProjectHistoryRequest("p-1")).rejects.toMatchObject({
+      message: "Project history load failed", status: 502
+    });
+  });
+
   it("falls back to backend error_code when string detail is absent", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(
       jsonResponse({ error_code: "workspace_integrity_checksum_mismatch" }, { status: 400 })
@@ -612,8 +667,44 @@ describe("frontend api wrapper", () => {
       )
     );
 
-    await expect(requestDiagnostics()).rejects.toThrow("Too many requests. Retry after 17s.");
+    const response = requestDiagnostics();
+    await expect(response).rejects.toThrow("Too many requests. Retry after 17s.");
+    await expect(response).rejects.toMatchObject({ status: 429, retryAfterSeconds: 17 });
   });
+
+  it.each([429, 503])("respects the gateway's Retry-After even when the %i body is not JSON", async status => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("<h1>Slow down</h1>", {
+      status, headers: { "Retry-After": "30" }
+    }));
+    await expect(listProjectsRequest()).rejects.toMatchObject({
+      message: "Project list request failed", status, retryAfterSeconds: 30
+    });
+  });
+
+  it.each([429, 503])("rounds a Retry-After HTTP date up to the next second while preserving the %i error", async status => {
+    vi.useFakeTimers({ now: new Date("2026-12-20T12:00:00.700Z") });
+    try {
+      vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ detail: "Busy" }, {
+        status, headers: { "Retry-After": "Sun, 20 Dec 2026 12:00:17 GMT" }
+      }));
+      await expect(requestDiagnostics()).rejects.toMatchObject({
+        message: "Busy", status, retryAfterSeconds: 17
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["-1", "1.25", "99999999999999", "Sun, 06 Nov 1994 08:49:37 GMT"])(
+    "ignores invalid, unrepresentable or past Retry-After values (%s)", async value => {
+      vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ error_code: "rate_limited" }, {
+        status: 429, headers: { "Retry-After": value }
+      }));
+      await expect(requestDiagnostics()).rejects.toMatchObject({
+        message: "Too many requests", status: 429, retryAfterSeconds: undefined
+      });
+    }
+  );
 
   it("surfaces payload-size guidance for request body limit errors", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(
@@ -651,6 +742,66 @@ describe("frontend api wrapper", () => {
 
     expect(projects).toHaveLength(1);
     expect(projects[0].project_name).toBe("Checkout redesign");
+  });
+
+  it("loads all saved-project pages with the same filters and no duplicate rows", async () => {
+    const first = { id: "1", project_name: "First" };
+    const second = { id: "2", project_name: "Second" };
+    const third = { id: "3", project_name: "Third" };
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(jsonResponse({ projects: [first, second], has_more: true }))
+      .mockResolvedValueOnce(jsonResponse({ projects: [second, third], has_more: true }))
+      .mockResolvedValueOnce(jsonResponse({ projects: [], has_more: false }));
+
+    const { signal } = new AbortController();
+    const projects = await listProjectsRequest({ includeArchived: true, allPages: true, signal });
+
+    expect(projects).toEqual([first, second, third]);
+    const queries = vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url), "http://localhost").searchParams);
+    expect(queries.map(params => params.get("offset"))).toEqual([null, "2", "4"]);
+    expect(queries.every(params => params.get("include_archived") === "true")).toBe(true);
+    expect(vi.mocked(fetch).mock.calls.every(([, init]) => init?.signal === signal)).toBe(true);
+  });
+
+  it("stops requesting pages when a project list is cancelled during a response", async () => {
+    const controller = new AbortController();
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(jsonResponse({ projects: [{ id: "1", project_name: "Demo - First" }], has_more: true }))
+      .mockResolvedValueOnce(jsonResponse({ projects: [] }));
+    const listing = listProjectsRequest({ allPages: true, signal: controller.signal });
+    controller.abort();
+    await expect(listing).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps explicitly paged project requests on the requested page", async () => {
+    const row = { id: "2", project_name: "Second" };
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ projects: [row], offset: 1, has_more: true }));
+    expect(await listProjectsRequest({ limit: 1, offset: 1 })).toEqual([row]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    null, { detail: "Private detail" }, { projects: {} }, { projects: [null] },
+    { projects: [{ id: "1" }] }, { projects: [{ project_name: "Demo - No id" }] },
+    { projects: [], has_more: "false" }, { projects: [], has_more: true }
+  ])("rejects an invalid project list instead of treating it as empty (%j)", async payload => {
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse(payload));
+    await expect(listProjectsRequest({ allPages: true })).rejects.toThrow("Invalid project list response");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { projects: [], has_more: true },
+    { projects: [{ id: "1", project_name: "Demo - First" }], offset: 0, has_more: true },
+    { projects: [{ id: "1", project_name: "Demo - First" }], has_more: true },
+    { detail: "Private gateway detail" }
+  ])("rejects an inconsistent next page without publishing partial results or continuing (%j)", async payload => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(jsonResponse({ projects: [{ id: "1", project_name: "Demo - First" }], has_more: true }))
+      .mockResolvedValueOnce(jsonResponse(payload));
+    await expect(listProjectsRequest({ allPages: true })).rejects.toThrow("Invalid project list response");
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it("loads a saved project", async () => {
@@ -810,6 +961,55 @@ describe("frontend api wrapper", () => {
     expect(String(vi.mocked(fetch).mock.calls[0]?.[0])).toContain(
       "/api/v1/projects/1/history?analysis_limit=3&export_limit=3"
     );
+  });
+
+  it.each([
+    [103, 3],
+    [3, 108],
+    [208, 108]
+  ])("reads %i saved analyses and %i exports in bounded pages", async (analysisLimit, exportLimit) => {
+    const analyses = Array.from({ length: 209 }, (_, index) => ({ id: `run-${index}` }));
+    const exports = Array.from({ length: 106 }, (_, index) => ({ id: `export-${index}` }));
+    vi.mocked(fetch).mockImplementation(async url => {
+      const query = new URL(String(url), "http://localhost").searchParams;
+      const limitA = Number(query.get("analysis_limit"));
+      const limitE = Number(query.get("export_limit"));
+      const offsetA = Number(query.get("analysis_offset"));
+      const offsetE = Number(query.get("export_offset"));
+      if (Math.max(limitA, limitE) > 100 || Math.min(limitA, limitE) < 1) {
+        return jsonResponse({ detail: "History page size must be between 1 and 100" }, { status: 422 });
+      }
+      return jsonResponse({
+        project_id: "1", analysis_limit: limitA, analysis_offset: offsetA, analysis_total: analyses.length,
+        export_limit: limitE, export_offset: offsetE, export_total: exports.length,
+        analysis_runs: analyses.slice(offsetA, offsetA + limitA), export_events: exports.slice(offsetE, offsetE + limitE)
+      });
+    });
+
+    const history = await loadProjectHistoryRequest("1", { analysisLimit, exportLimit, analysisOffset: 1, exportOffset: 2 });
+    expect(history).toEqual({
+      project_id: "1", analysis_limit: analysisLimit, analysis_offset: 1, analysis_total: analyses.length,
+      export_limit: exportLimit, export_offset: 2, export_total: exports.length,
+      analysis_runs: analyses.slice(1, 1 + analysisLimit), export_events: exports.slice(2, 2 + exportLimit)
+    });
+  });
+
+  it("reads a deep revision window across an insert between pages", async () => {
+    const original = Array.from({ length: 110 }, (_, index) => ({ id: `revision-${index}` }));
+    const revisions = [...original];
+    vi.mocked(fetch).mockImplementation(async url => {
+      const query = new URL(String(url), "http://localhost").searchParams;
+      const limit = Number(query.get("limit"));
+      const offset = Number(query.get("offset"));
+      if (limit < 1 || limit > 100) return jsonResponse({ detail: "Invalid revision limit" }, { status: 422 });
+      const page = { project_id: "1", limit, offset, total: revisions.length, revisions: revisions.slice(offset, offset + limit) };
+      if (offset === 2) revisions.unshift({ id: "just-saved" });
+      return jsonResponse(page);
+    });
+
+    expect(await loadProjectRevisionsRequest("1", { limit: 103, offset: 2 })).toEqual({
+      project_id: "1", limit: 103, offset: 2, total: 111, revisions: original.slice(2, 105)
+    });
   });
 
   it("loads saved project revisions", async () => {

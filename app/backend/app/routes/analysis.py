@@ -78,9 +78,6 @@ from app.backend.app.services.results_service import (
     analyze_results,
     analyze_survival_results,
 )
-from app.backend.app.stats.binary import calculate_binary_sample_size
-from app.backend.app.stats.continuous import calculate_continuous_sample_size
-from app.backend.app.stats.duration import estimate_experiment_duration_days
 from app.backend.app.stats.multiple_testing import benjamini_hochberg, holm_bonferroni
 from app.backend.app.stats.srm import chi_square_srm
 
@@ -346,46 +343,40 @@ def create_analysis_router(
         dependencies=[Depends(require_auth)],
     )
     def sensitivity(payload: SensitivityRequest) -> SensitivityResponse:
+        absolute_mde = payload.metric_type in {"continuous", "ratio"}
+        # SensitivityRequest validates the baseline field for each metric.
+        baseline = cast("float", payload.baseline_mean if absolute_mde else payload.baseline_rate)
+        if payload.metric_type == "binary":
+            baseline /= 100
+        design = {
+            "metric_type": payload.metric_type,
+            "baseline_value": baseline,
+            "std_dev": payload.std_dev,
+            "exposure_per_user": payload.exposure_per_user,
+            "planned_test": payload.planned_test,
+            "equivalence_margin_pct": payload.equivalence_margin_pct,
+            "alpha": payload.alpha,
+            "variants_count": payload.variants,
+            "traffic_split": payload.traffic_split,
+            "expected_daily_traffic": payload.daily_traffic,
+            "audience_share_in_test": payload.audience_share,
+            "randomization_unit": payload.randomization_unit,
+            "avg_cluster_size": payload.avg_cluster_size,
+            "icc": payload.icc,
+            "holdout_fraction": payload.holdout_fraction,
+            "mutually_exclusive_experiments": payload.mutually_exclusive_experiments,
+        }
         cells: list[SensitivityCell] = []
-
         for mde in payload.mde_values:
+            mde_pct = mde / baseline * 100 if absolute_mde else mde
             for power in payload.power_values:
-                if payload.metric_type == "binary":
-                    # validate_metric_specific_fields guarantees baseline_rate is set for binary metrics.
-                    calculation = calculate_binary_sample_size(
-                        baseline_rate=float(cast("float", payload.baseline_rate)) / 100,
-                        mde_pct=mde,
-                        alpha=payload.alpha,
-                        power=power,
-                        variants_count=payload.variants,
-                    )
-                else:
-                    # validate_metric_specific_fields guarantees baseline_mean and std_dev are set for
-                    # continuous and ratio metrics alike — ratio sizing reuses this same delta-method-
-                    # linearized continuous formula (baseline_mean carries the baseline ratio R), matching
-                    # calculate_experiment_metrics's "continuous" / "ratio" branch in calculations_service.py.
-                    baseline_mean = float(cast("float", payload.baseline_mean))
-                    calculation = calculate_continuous_sample_size(
-                        baseline_mean=baseline_mean,
-                        std_dev=float(cast("float", payload.std_dev)),
-                        mde_pct=(mde / baseline_mean) * 100,
-                        alpha=payload.alpha,
-                        power=power,
-                        variants_count=payload.variants,
-                    )
-
-                duration = estimate_experiment_duration_days(
-                    sample_size_per_variant=calculation["sample_size_per_variant"],
-                    expected_daily_traffic=payload.daily_traffic,
-                    audience_share_in_test=payload.audience_share,
-                    traffic_split=payload.traffic_split or [],
-                )
+                results = calculate_experiment_metrics({**design, "mde_pct": mde_pct, "power": power})["results"]
                 cells.append(
                     SensitivityCell(
                         mde=mde,
                         power=power,
-                        sample_size_per_variant=calculation["sample_size_per_variant"],
-                        duration_days=float(duration["estimated_duration_days"]),
+                        sample_size_per_variant=results["sample_size_per_variant"],
+                        duration_days=results["estimated_duration_days"],
                     )
                 )
 
@@ -405,8 +396,8 @@ def create_analysis_router(
         expected_counts = [fraction * total_observed for fraction in payload.expected_fractions]
 
         return SrmCheckResponse(
-            chi_square=round(chi_square, 4),
-            p_value=round(p_value, 6),
+            chi_square=chi_square,
+            p_value=p_value,
             is_srm=is_srm,
             verdict=(
                 translate("errors.srm_detected")
@@ -414,7 +405,7 @@ def create_analysis_router(
                 else translate("errors.srm_not_detected")
             ),
             observed_counts=payload.observed_counts,
-            expected_counts=[round(count, 1) for count in expected_counts],
+            expected_counts=expected_counts,
         )
 
     @router.post(

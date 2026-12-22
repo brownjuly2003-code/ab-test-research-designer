@@ -23,9 +23,10 @@ export type {
 /** Issued key scopes only — matches generated `ApiKeyRecord.scope`. */
 export type ApiKeyScope = ApiKeyRecord["scope"];
 
-export async function listApiKeysRequest(): Promise<ApiKeyListResponse> {
+export async function listApiKeysRequest(adminToken?: string): Promise<ApiKeyListResponse> {
   return apiJsonRequest<ApiKeyListResponse>("/api/v1/keys", {
     auth: "admin",
+    adminToken,
     errorFallback: "API key list request failed"
   });
 }

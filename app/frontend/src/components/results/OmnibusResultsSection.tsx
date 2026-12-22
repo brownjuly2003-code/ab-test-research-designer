@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { OmnibusResultsRequest, OmnibusResultsResponse } from "../../lib/generated/api-contract";
-import { formatPValueAtAlpha, formatStat } from "../../lib/formatNumber";
+import { formatNonzeroFixed, formatPValueAtAlpha, formatStat } from "../../lib/formatNumber";
 import Icon from "../Icon";
 import { isOmnibusAnalysis } from "./experimentResultValidation";
 import { useResultsRequest } from "./useResultsRequest";
@@ -71,7 +71,7 @@ export default function OmnibusResultsSection() {
   const isWelch = analysis?.test_type === "welch_anova";
   const degreesOfFreedom = analysis
     ? isWelch && analysis.df_denominator != null
-      ? `${analysis.df_numerator} · ${analysis.df_denominator}`
+      ? `${analysis.df_numerator} · ${Number(formatNonzeroFixed(analysis.df_denominator, 4))}`
       : String(analysis.df_numerator)
     : "";
 

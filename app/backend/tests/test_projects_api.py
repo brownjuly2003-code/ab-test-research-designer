@@ -1,8 +1,11 @@
+import hashlib
+import hmac
 import json
 import sys
 import uuid
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -10,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from app.backend.app.config import get_settings
 from app.backend.app.main import create_app
 from app.backend.app.repository import ProjectRepository
+from app.backend.app.schemas.api import AnalysisResponse
 
 
 def _payload(name: str) -> dict:
@@ -565,6 +569,67 @@ def test_workspace_export_and_import_routes_round_trip_history(monkeypatch) -> N
         assert len(projects) == 2
         assert sum(1 for project in projects if project["project_name"] == "Workspace source") == 2
         assert all(project["revision_count"] == 1 for project in projects)
+
+
+@pytest.mark.parametrize("producer", ["fresh-export", "older-backup", "older-browser"])
+@pytest.mark.parametrize("signed", [False, True], ids=["checksum", "signed"])
+def test_workspace_restores_analysis_saved_before_sequential_duration(
+    monkeypatch, tmp_path, producer, signed,
+) -> None:
+    db_path = str(tmp_path / "history.sqlite3")
+    monkeypatch.setenv("AB_DB_PATH", db_path)
+    signing_key = "synthetic-workspace-test-signing-key"
+    if signed:
+        monkeypatch.setenv("AB_WORKSPACE_SIGNING_KEY", signing_key)
+    else:
+        monkeypatch.delenv("AB_WORKSPACE_SIGNING_KEY", raising=False)
+    get_settings.cache_clear()
+
+    with TestClient(create_app()) as client:
+        project = client.post("/api/v1/projects", json=_payload("Historical design")).json()
+        analysis = AnalysisResponse.model_validate(_analysis_payload(
+            total_sample_size=240, estimated_duration_days=12,
+            executive_summary="Historical report", warning_codes=[],
+        )).model_dump()
+        for field in ("sequential_total_sample_size", "sequential_duration_days"):
+            del analysis["calculations"][field]
+        repository = ProjectRepository(db_path)
+        repository.record_analysis(project["id"], analysis)
+        assert repository.export_workspace()["analysis_runs"][0]["analysis"] == analysis
+
+        exported = client.get("/api/v1/workspace/export")
+        assert exported.status_code == 200
+        bundle = exported.json()
+        if producer != "fresh-export":
+            # The previous producer wrote its own schema defaults to the file.
+            bundle["analysis_runs"][0]["analysis"] = analysis
+            for record in [*bundle["projects"], *bundle["project_revisions"]]:
+                for metric in record["payload"]["metrics"]["guardrail_metrics"]:
+                    del metric["non_inferiority_margin_pct"]
+            content = {key: value for key, value in bundle.items() if key != "integrity"}
+            encoded = json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
+            bundle["integrity"]["checksum_sha256"] = hashlib.sha256(encoded).hexdigest()
+            if signed:
+                bundle["integrity"]["signature_hmac_sha256"] = hmac.digest(
+                    signing_key.encode(), encoded, "sha256",
+                ).hex()
+            if producer == "older-browser":
+                # JSON.stringify in older clients saved the float 5000.0 as the integer 5000.
+                bundle["analysis_runs"][0]["analysis"]["calculations"]["results"]["effective_daily_traffic"] = 5000
+
+        validated = client.post("/api/v1/workspace/validate", json=bundle)
+        assert validated.status_code == 200, validated.text
+        assert validated.json()["checksum_sha256"] == bundle["integrity"]["checksum_sha256"]
+        assert validated.json()["signature_verified"] is signed
+        restored = client.post("/api/v1/workspace/import", json=bundle)
+        assert restored.status_code == 200, restored.text
+        projects = client.get("/api/v1/projects").json()["projects"]
+        restored_project, = (item for item in projects if item["id"] != project["id"])
+        history = client.get(f"/api/v1/projects/{restored_project['id']}/history").json()
+        run, = history["analysis_runs"]
+        assert run["id"] == restored_project["last_analysis_run_id"]
+        assert run["analysis"]["report"]["executive_summary"] == "Historical report"
+        assert run["summary"]["total_sample_size"] == 240
 
 
 def test_archived_projects_round_trip_through_workspace_bundle(monkeypatch) -> None:

@@ -10,20 +10,43 @@ const MAIN_FILE = join(PROJECT_ROOT, 'app', 'backend', 'app', 'main.py');
 const FRONTEND_ROUTES_FILE = join(PROJECT_ROOT, 'app', 'backend', 'app', 'frontend_routes.py');
 const OUT_FILE = join(__dirname, '..', 'src', 'content', 'docs', 'architecture', 'routes.mdx');
 
-const METHOD_RE = /@(?:app|router)\.(get|post|put|patch|delete|head|options)\(\s*["']([^"']+)["']/gi;
+const METHOD_RE = /@(?:app|router)\.(get|post|put|patch|delete|head|options|api_route)\(\s*["']([^"']+)["']/gi;
+const ARGUMENT_TOKEN_RE = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#[^\r\n]*|[()[\]{}]|\bmethods\s*=\s*/g;
+
+function apiRouteMethods(argumentsText) {
+  let depth = 0;
+  for (const match of argumentsText.matchAll(ARGUMENT_TOKEN_RE)) {
+    const [token] = match;
+    if (depth === 0 && token.startsWith('methods')) {
+      const list = argumentsText.slice(match.index + token.length).match(/^\[((?:#[^\r\n]*|[^#\]])*)\]/)?.[1];
+      if (!list) return [];
+
+      const methods = list.replace(/#[^\r\n]*/g, '').trim().replace(/,$/, '').split(',')
+        .map((item) => item.trim().match(/^(["'])([a-z][\w-]*)\1$/i)?.[2]);
+      return methods.every(Boolean) ? methods : [];
+    }
+    if ('([{'.includes(token)) depth += 1;
+    if (')]}'.includes(token)) depth -= 1;
+    if (depth < 0) break;
+  }
+  return [];
+}
 
 async function listRoutesInFile(file) {
   const content = await readFile(file, 'utf8');
-  const found = [];
-  let match;
-  while ((match = METHOD_RE.exec(content))) {
-    found.push({
-      method: match[1].toUpperCase(),
-      path: match[2],
-      file: relative(PROJECT_ROOT, file).replace(/\\/g, '/'),
-    });
+  const filePath = relative(PROJECT_ROOT, file).replace(/\\/g, '/');
+  const found = new Map();
+  for (const match of content.matchAll(METHOD_RE)) {
+    const [decorator, name, path] = match;
+    const methods = name.toLowerCase() === 'api_route'
+      ? apiRouteMethods(content.slice(match.index + decorator.length))
+      : [name];
+    for (const value of methods) {
+      const method = value.toUpperCase();
+      found.set(`${method} ${path}`, { method, path, file: filePath });
+    }
   }
-  return found;
+  return [...found.values()];
 }
 
 function methodCell(method) {

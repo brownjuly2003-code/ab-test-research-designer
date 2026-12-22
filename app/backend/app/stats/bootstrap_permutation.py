@@ -30,12 +30,13 @@ P-values Should Never Be Zero" (2010 — the add-one estimator). The module is s
 pure functions; assembling the response shape lives in the service layer.
 """
 
-import math
 from itertools import combinations
 from math import comb, isfinite, sqrt
 from random import Random
-from statistics import NormalDist, fmean, stdev
+from statistics import NormalDist, variance
 from typing import Any
+
+from app.backend.app.stats.resampling import common_integer_units, permutation_cutoff
 
 _STANDARD_NORMAL = NormalDist()
 
@@ -97,17 +98,20 @@ def bootstrap_permutation_test(
     if n_control < 1 or n_treatment < 1:
         return None
 
-    control_mean = fmean(control)
-    treatment_mean = fmean(treatment)
-    observed_diff = treatment_mean - control_mean
-    abs_observed = abs(observed_diff)
-
-    pooled = control + treatment
+    pooled, scale = common_integer_units(control + treatment)
+    control_units, treatment_units = pooled[:n_control], pooled[n_control:]
     total = n_control + n_treatment
-    total_sum = math.fsum(pooled)
-    # A permuted statistic numerically equal to the observed one (the identity relabelling is always
-    # present in the enumeration) must count as "at least as extreme" despite float rounding.
-    tolerance = 1e-9 * (1.0 + abs_observed)
+    control_sum = sum(control_units)
+    treatment_sum = sum(treatment_units)
+    control_mean = control_sum / (n_control * scale)
+    treatment_mean = treatment_sum / (n_treatment * scale)
+    total_sum = control_sum + treatment_sum
+    # Mean differences share a denominator for every relabelling. Subtract their
+    # integer numerators before rounding so a large baseline cannot erase the effect.
+    denominator = n_control * n_treatment * scale
+    observed_numerator = total * treatment_sum - n_treatment * total_sum
+    observed_diff = observed_numerator / denominator
+    cutoff = permutation_cutoff(observed_numerator)
 
     # --- Permutation p-value: exact enumeration when feasible, else fixed-seed Monte Carlo. ---
     total_assignments = comb(total, n_treatment)
@@ -115,9 +119,8 @@ def bootstrap_permutation_test(
     at_least_as_extreme = 0
     if is_exact:
         for combo in combinations(pooled, n_treatment):
-            subset_sum = math.fsum(combo)
-            diff = subset_sum / n_treatment - (total_sum - subset_sum) / n_control
-            if abs(diff) >= abs_observed - tolerance:
+            numerator = total * sum(combo) - n_treatment * total_sum
+            if abs(numerator) >= cutoff:
                 at_least_as_extreme += 1
         permutation_count = total_assignments
         # Exact: the identity split is enumerated, so the count is >= 1 and the ratio needs no
@@ -126,9 +129,8 @@ def bootstrap_permutation_test(
     else:
         permutation_rng = Random(seed)
         for _ in range(n_resamples):
-            subset_sum = float(sum(permutation_rng.sample(pooled, n_treatment)))
-            diff = subset_sum / n_treatment - (total_sum - subset_sum) / n_control
-            if abs(diff) >= abs_observed - tolerance:
+            subset_sum = sum(permutation_rng.sample(pooled, n_treatment))
+            if abs(total * subset_sum - n_treatment * total_sum) >= cutoff:
                 at_least_as_extreme += 1
         permutation_count = n_resamples
         p_value = (1 + at_least_as_extreme) / (1 + n_resamples)
@@ -138,9 +140,9 @@ def bootstrap_permutation_test(
     bootstrap_rng = Random(seed + 1)
     bootstrap_diffs: list[float] = []
     for _ in range(n_resamples):
-        treatment_sum = float(sum(bootstrap_rng.choices(treatment, k=n_treatment)))
-        control_sum = float(sum(bootstrap_rng.choices(control, k=n_control)))
-        bootstrap_diffs.append(treatment_sum / n_treatment - control_sum / n_control)
+        treatment_sum = sum(bootstrap_rng.choices(treatment_units, k=n_treatment))
+        control_sum = sum(bootstrap_rng.choices(control_units, k=n_control))
+        bootstrap_diffs.append((n_control * treatment_sum - n_treatment * control_sum) / denominator)
     bootstrap_diffs.sort()
     ci_lower = _percentile(bootstrap_diffs, alpha / 2.0)
     ci_upper = _percentile(bootstrap_diffs, 1.0 - alpha / 2.0)
@@ -150,18 +152,21 @@ def bootstrap_permutation_test(
     test_statistic = 0.0
     power_achieved = 0.0
     if n_control >= 2 and n_treatment >= 2:
-        control_std = stdev(control)
-        treatment_std = stdev(treatment)
-        pooled_variance = (
-            (n_control - 1) * control_std**2 + (n_treatment - 1) * treatment_std**2
-        ) / (total - 2)
-        if pooled_variance > 0:
-            cohens_d = observed_diff / sqrt(pooled_variance)
-        # Welch standard error gives a t-like statistic and an asymptotic achieved power, reported in
-        # the same shape as the parametric estimators (descriptive only).
-        standard_error = sqrt(control_std**2 / n_control + treatment_std**2 / n_treatment)
-        if standard_error > 0:
-            test_statistic = observed_diff / standard_error
+        control_min, treatment_min = min(control_units), min(treatment_units)
+        # Center each arm in exact units before scaling by the largest within-arm spread.
+        # The between-arm gap can be far larger than either arm's variation.
+        spread = max(max(control_units) - control_min, max(treatment_units) - treatment_min)
+        if spread:
+            control_variance = variance((value - control_min) / spread for value in control_units)
+            treatment_variance = variance((value - treatment_min) / spread for value in treatment_units)
+            scaled_diff = observed_numerator / (n_control * n_treatment * spread)
+            pooled_variance = (
+                (n_control - 1) * control_variance + (n_treatment - 1) * treatment_variance
+            ) / (total - 2)
+            cohens_d = scaled_diff / sqrt(pooled_variance)
+            # Welch standard error gives a descriptive t-like statistic and asymptotic power.
+            standard_error = sqrt(control_variance / n_control + treatment_variance / n_treatment)
+            test_statistic = scaled_diff / standard_error
             z_critical = _STANDARD_NORMAL.inv_cdf(1.0 - alpha / 2.0)
             standardized = abs(test_statistic)
             power_achieved = _STANDARD_NORMAL.cdf(standardized - z_critical) + _STANDARD_NORMAL.cdf(

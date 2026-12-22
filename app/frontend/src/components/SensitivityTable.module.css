@@ -1,0 +1,88 @@
+/* Let the grid shrink below the table's width so only the table scrolls on mobile. */
+.grid {
+  container-type: inline-size;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+}
+
+.grid table {
+  width: 100%;
+  min-width: 520px;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.grid th,
+.grid td {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-text-secondary);
+  text-align: right;
+}
+
+.grid th {
+  font-weight: 700;
+}
+
+.grid thead th {
+  position: sticky;
+  top: 0;
+  background: var(--color-surface-subtle);
+  font-size: var(--font-size-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.grid tbody th {
+  color: var(--color-text);
+}
+
+.grid th:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  max-inline-size: 40cqi;
+  overflow-wrap: anywhere;
+  border-inline-end: 1px solid var(--color-border);
+  background: var(--color-surface-subtle);
+}
+
+/* Fit whole power columns beside MDE so a clipped number can't look like a shorter duration. */
+@container (width < 520px) {
+  .grid table {
+    --mde-width: min(40cqi, 6rem);
+    --powers: 1;
+    min-width: 0;
+    table-layout: fixed;
+  }
+
+  .grid th,
+  .grid td {
+    padding-inline: 6px;
+    overflow-wrap: anywhere;
+  }
+
+  .grid thead th:first-child {
+    width: var(--mde-width);
+  }
+
+  .grid thead th:not(:first-child) {
+    width: calc((100cqi - var(--mde-width)) / var(--powers));
+    scroll-snap-align: end;
+  }
+}
+
+@container (320px <= width < 520px) {
+  .grid table {
+    --powers: 2;
+  }
+}
+
+@container (width < 320px) {
+  .grid thead th:first-child:has(~ th:nth-child(3))::after {
+    content: " ↔" / "";
+  }
+}

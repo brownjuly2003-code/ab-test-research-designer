@@ -45,6 +45,23 @@ def test_exact_threshold_switches_to_monte_carlo() -> None:
     assert big["n_resamples"] == DEFAULT_RESAMPLES
 
 
+@pytest.mark.parametrize("budget", [35, 30], ids=["enumerated", "sampled"])
+def test_mean_permutation_keeps_ties_after_unit_conversion(budget: int) -> None:
+    control, treatment = [1, 2, 6], [3, 4, 5, 7]
+    reference = bootstrap_permutation_test(control, treatment, n_resamples=budget)
+    assert reference is not None
+    if reference["is_exact"]:
+        assert reference["p_value"] == 14 / 35
+    for divisor in (100, 2**32):
+        result = bootstrap_permutation_test(
+            [v / divisor for v in control], [v / divisor for v in treatment], n_resamples=budget,
+        )
+        assert result is not None
+        assert result["p_value"] == reference["p_value"]
+        for field in ("observed_diff", "ci_lower", "ci_upper"):
+            assert result[field] * divisor == pytest.approx(reference[field], abs=1e-14)
+
+
 def test_mean_difference_is_recovered() -> None:
     control = [3.0, 5.0, 1.0, 8.0, 2.0, 7.0]
     treatment = [6.0, 9.0, 4.0, 10.0, 5.0, 11.0]
@@ -54,6 +71,33 @@ def test_mean_difference_is_recovered() -> None:
     assert result["observed_diff"] == pytest.approx(expected)
     assert result["control_mean"] == pytest.approx(sum(control) / len(control))
     assert result["treatment_mean"] == pytest.approx(sum(treatment) / len(treatment))
+
+
+@pytest.mark.parametrize("exponent", [-1074, -600, 600, 1020])
+def test_descriptive_statistics_across_extreme_units(exponent: int) -> None:
+    control, treatment = range(1, 6), range(4, 9)
+    reference = bootstrap_permutation_test(list(control), list(treatment))
+    assert reference is not None
+    result = bootstrap_permutation_test(
+        [math.ldexp(value, exponent) for value in control],
+        [math.ldexp(value, exponent) for value in treatment],
+    )
+    assert result is not None
+    for field in ("test_statistic", "cohens_d", "power_achieved"):
+        assert result[field] == pytest.approx(reference[field])
+    for field in ("control_mean", "treatment_mean", "observed_diff"):
+        assert math.ldexp(result[field], -exponent) == reference[field]
+
+
+def test_descriptive_statistics_with_large_gap_between_arms() -> None:
+    # Both Welch's standard error and the pooled SD equal the control mean.
+    control_mean = math.ldexp(1.0, -600)
+    treatment_mean = math.ldexp(1.0, 400)
+    result = bootstrap_permutation_test([0.0, 2 * control_mean], [treatment_mean, treatment_mean])
+    assert result is not None
+    assert result["test_statistic"] == math.ldexp(1.0, 1000)
+    assert result["cohens_d"] == math.ldexp(1.0, 1000)
+    assert result["power_achieved"] == 1.0
 
 
 def test_arm_swap_flips_effect_and_keeps_pvalue() -> None:

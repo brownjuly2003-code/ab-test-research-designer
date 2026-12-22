@@ -4,10 +4,12 @@ import argparse
 import http.client
 import json
 import os
+import re
+import shlex
 import subprocess
+import sys
 import time
-import urllib.error
-import urllib.request
+import uuid
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -40,6 +42,61 @@ def resolve_source_commit() -> str:
     return source_commit
 
 
+def compose_environment() -> dict[str, str]:
+    project = f"trialmark-verify-{uuid.uuid4().hex}"
+    # Keep the selected Docker client/context, never the operator's application settings.
+    env = {
+        key: value for key, value in os.environ.items()
+        if key.upper() in {
+            "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+            "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG",
+            "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY",
+        }
+    }
+    env["COMPOSE_DISABLE_ENV_FILE"] = "1"
+    env["COMPOSE_PROJECT_NAME"] = project
+    env["AB_COMPOSE_IMAGE"] = f"{SERVICE_NAME}:{project}"
+    env["AB_COMPOSE_PORT"] = "127.0.0.1::8008"
+    env["AB_API_TOKEN"] = WRITE_TOKEN
+    env["AB_READONLY_API_TOKEN"] = READONLY_TOKEN
+    env["AB_WORKSPACE_SIGNING_KEY"] = WORKSPACE_SIGNING_KEY
+    env["GIT_SHA"] = resolve_source_commit()
+    env["AB_SEED_DEMO_ON_STARTUP"] = "true"
+    return env
+
+
+def compose(env: dict[str, str], *args: str) -> list[str]:
+    return [
+        "docker", "compose", "-f", str(ROOT_DIR / "docker-compose.yml"),
+        "-p", env["COMPOSE_PROJECT_NAME"], *args,
+    ]
+
+
+def require_local_docker(env: dict[str, str]) -> None:
+    # A port published by a remote daemon could belong to an unrelated server here.
+    local_sockets = ("unix:///", "npipe:////./pipe/")
+    host = env.get("DOCKER_HOST")
+    if host and not env.get("DOCKER_CONTEXT") and not host.startswith(local_sockets):
+        raise SystemExit("Verification requires a local DOCKER_HOST (Unix socket or named pipe)")
+    result = subprocess.run(
+        ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+        cwd=ROOT_DIR, env=env, check=False, capture_output=True, text=True,
+    )
+    if result.returncode or not result.stdout.strip().startswith(local_sockets):
+        raise SystemExit("Verification requires a local Docker context (Unix socket or named pipe)")
+
+
+def published_port(env: dict[str, str]) -> int:
+    result = subprocess.run(
+        compose(env, "port", SERVICE_NAME, "8008"),
+        cwd=ROOT_DIR, env=env, check=False, capture_output=True, text=True,
+    )
+    match = re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5})", result.stdout.strip())
+    if result.returncode or not match or not 1 <= int(match[1]) <= 65535:
+        raise SystemExit("Failed to resolve a single loopback port for the verification project")
+    return int(match[1])
+
+
 def run_step(label: str, command: list[str], *, env: dict[str, str]) -> None:
     print(f"[docker-verify] {label}: {' '.join(command)}")
     completed = subprocess.run(
@@ -56,6 +113,7 @@ def http_request(
     method: str,
     path: str,
     *,
+    port: int,
     token: str | None = None,
     payload: dict[str, object] | None = None,
 ) -> tuple[int, str]:
@@ -67,25 +125,22 @@ def http_request(
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload).encode("utf-8")
 
-    request = urllib.request.Request(
-        f"http://127.0.0.1:8008{path}",
-        headers=headers,
-        data=data,
-        method=method,
-    )
+    # Connect directly. Never forward credentials via a proxy or HTTP redirect.
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        with urllib.request.urlopen(request, timeout=5) as response:
+        connection.request(method, path, body=data, headers=headers)
+        with connection.getresponse() as response:
             return response.status, response.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8")
-    except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+    except (OSError, http.client.HTTPException) as exc:
         return 0, str(exc)
+    finally:
+        connection.close()
 
 
 def assert_runtime_is_unprivileged(env: dict[str, str]) -> None:
     """The image must run as a non-root user, and /app/data must stay writable for it."""
     completed = subprocess.run(
-        ["docker", "compose", "exec", "-T", SERVICE_NAME, "python", "-c", "import os; print(os.getuid())"],
+        compose(env, "exec", "-T", SERVICE_NAME, "python", "-c", "import os; print(os.getuid())"),
         cwd=ROOT_DIR,
         env=env,
         check=False,
@@ -100,12 +155,12 @@ def assert_runtime_is_unprivileged(env: dict[str, str]) -> None:
     print(f"[docker-verify] container runs as uid {uid}")
 
     probe = subprocess.run(
-        [
-            "docker", "compose", "exec", "-T", SERVICE_NAME,
+        compose(
+            env, "exec", "-T", SERVICE_NAME,
             "python", "-c",
             "import os, pathlib; p = pathlib.Path(os.environ['AB_DB_PATH']).parent / '.write-probe'; "
             "p.write_text('ok'); p.unlink(); print('writable')",
-        ],
+        ),
         cwd=ROOT_DIR,
         env=env,
         check=False,
@@ -116,15 +171,15 @@ def assert_runtime_is_unprivileged(env: dict[str, str]) -> None:
         raise SystemExit(f"Data directory is not writable by the unprivileged user: {probe.stderr.strip()}")
 
 
-def assert_b08_runtime_contract(env: dict[str, str]) -> None:
+def assert_b08_runtime_contract(env: dict[str, str], port: int) -> None:
     installed_payload = subprocess.run(
-        [
-            "docker", "compose", "exec", "-T", SERVICE_NAME, "python", "-c",
+        compose(
+            env, "exec", "-T", SERVICE_NAME, "python", "-c",
             "import importlib.metadata as m, json, sysconfig; "
             "d = next(d for d in m.distributions(path=[sysconfig.get_path('purelib')]) "
             "if d.metadata['Name'] == 'trialmark'); "
             "print(json.dumps([str(p) for p in d.files or ()]))",
-        ],
+        ),
         cwd=ROOT_DIR,
         env=env,
         check=False,
@@ -137,7 +192,7 @@ def assert_b08_runtime_contract(env: dict[str, str]) -> None:
         raise SystemExit("Installed Trialmark wheel includes the repository-only benchmark packer")
 
     cli = subprocess.run(
-        ["docker", "compose", "exec", "-T", SERVICE_NAME, "trialmark", "--help"],
+        compose(env, "exec", "-T", SERVICE_NAME, "trialmark", "--help"),
         cwd=ROOT_DIR,
         env=env,
         check=False,
@@ -151,16 +206,15 @@ def assert_b08_runtime_contract(env: dict[str, str]) -> None:
         )
 
     build_info_result = subprocess.run(
-        [
-            "docker",
-            "compose",
+        compose(
+            env,
             "exec",
             "-T",
             SERVICE_NAME,
             "python",
             "-c",
             "from pathlib import Path; print(Path('/app/app/backend/BUILD_INFO.json').read_text())",
-        ],
+        ),
         cwd=ROOT_DIR,
         env=env,
         check=False,
@@ -187,7 +241,7 @@ def assert_b08_runtime_contract(env: dict[str, str]) -> None:
     if not isinstance(tracked_digest, str) or not tracked_digest.startswith("sha256:"):
         raise SystemExit("Image BUILD_INFO.json has no tracked source digest")
 
-    runs_status, runs_body = http_request("GET", "/api/v2/runs", token=env["AB_READONLY_API_TOKEN"])
+    runs_status, runs_body = http_request("GET", "/api/v2/runs", port=port, token=env["AB_READONLY_API_TOKEN"])
     if runs_status != 200:
         raise SystemExit(f"Startup seed portfolio failed: {runs_status} {runs_body}")
     runs_payload = json.loads(runs_body)
@@ -196,6 +250,7 @@ def assert_b08_runtime_contract(env: dict[str, str]) -> None:
         detail_status, detail_body = http_request(
             "GET",
             f"/api/v2/runs/{run['run_id']}",
+            port=port,
             token=env["AB_READONLY_API_TOKEN"],
         )
         if detail_status != 200:
@@ -216,10 +271,10 @@ def assert_b08_runtime_contract(env: dict[str, str]) -> None:
     print("[docker-verify] Trialmark CLI, build identity, and startup seed passed")
 
 
-def wait_for_health(timeout_seconds: float) -> None:
+def wait_for_health(timeout_seconds: float, port: int) -> None:
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
-        status_code, _ = http_request("GET", "/health")
+        status_code, _ = http_request("GET", "/health", port=port)
         if status_code == 200:
             return
         time.sleep(2)
@@ -232,27 +287,36 @@ def main() -> int:
     parser.add_argument(
         "--preserve",
         action="store_true",
-        help="Leave the docker compose stack running instead of calling docker compose down -v at the end.",
+        help="Keep the isolated verification stack for debugging, even on failure. Prints a cleanup command.",
     )
     args = parser.parse_args()
 
-    env = os.environ.copy()
-    env.setdefault("AB_API_TOKEN", WRITE_TOKEN)
-    env.setdefault("AB_READONLY_API_TOKEN", READONLY_TOKEN)
-    env.setdefault("AB_WORKSPACE_SIGNING_KEY", WORKSPACE_SIGNING_KEY)
-    env["GIT_SHA"] = resolve_source_commit()
-    env["AB_SEED_DEMO_ON_STARTUP"] = "true"
+    env = compose_environment()
+    require_local_docker(env)
+    run_step("docker compose config", compose(env, "config", "--quiet"), env=env)
+    down = compose(env, "down", "-v")
+    remove_image = ["docker", "image", "rm", env["AB_COMPOSE_IMAGE"]]
+    # The same local Docker context must be selected for manual cleanup.
+    cleanup_env = [
+        "env", "-u", "COMPOSE_ENV_FILES", "COMPOSE_DISABLE_ENV_FILE=1",
+        *(f"{key}={env[key]}" for key in ("GIT_SHA", "AB_COMPOSE_IMAGE", "AB_COMPOSE_PORT")),
+    ]
+    cleanup = f"{shlex.join([*cleanup_env, *down])} && {shlex.join(remove_image)}"
+    if args.preserve:
+        print(f"[docker-verify] Preserve enabled. Cleanup (POSIX shell): {cleanup}", flush=True)
 
     try:
-        run_step("docker compose config", ["docker", "compose", "config"], env=env)
-        run_step("docker compose up", ["docker", "compose", "up", "-d", "--build"], env=env)
-        wait_for_health(args.timeout_seconds)
+        run_step("docker compose up", compose(env, "up", "-d", "--build"), env=env)
+        port = published_port(env)
+        print(f"[docker-verify] URL: http://127.0.0.1:{port}", flush=True)
+        wait_for_health(args.timeout_seconds, port)
         assert_runtime_is_unprivileged(env)
-        assert_b08_runtime_contract(env)
+        assert_b08_runtime_contract(env, port)
 
         readonly_ready_status, readonly_ready_body = http_request(
             "GET",
             "/readyz",
+            port=port,
             token=env["AB_READONLY_API_TOKEN"],
         )
         if readonly_ready_status != 200:
@@ -263,6 +327,7 @@ def main() -> int:
         diagnostics_status, diagnostics_body = http_request(
             "GET",
             "/api/v1/diagnostics",
+            port=port,
             token=env["AB_READONLY_API_TOKEN"],
         )
         if diagnostics_status != 200:
@@ -293,6 +358,7 @@ def main() -> int:
         readonly_calc_status, readonly_calc_body = http_request(
             "POST",
             "/api/v1/calculate",
+            port=port,
             token=env["AB_READONLY_API_TOKEN"],
             payload=calculation_payload,
         )
@@ -303,6 +369,7 @@ def main() -> int:
         readonly_mutation_status, readonly_mutation_body = http_request(
             "POST",
             "/api/v1/templates",
+            port=port,
             token=env["AB_READONLY_API_TOKEN"],
             payload={"name": "verify", "description": "verify", "payload": {}},
         )
@@ -319,6 +386,7 @@ def main() -> int:
         write_calc_status, write_calc_body = http_request(
             "POST",
             "/api/v1/calculate",
+            port=port,
             token=env["AB_API_TOKEN"],
             payload=calculation_payload,
         )
@@ -389,6 +457,7 @@ def main() -> int:
         create_project_status, create_project_body = http_request(
             "POST",
             "/api/v1/projects",
+            port=port,
             token=env["AB_API_TOKEN"],
             payload=project_payload,
         )
@@ -400,6 +469,7 @@ def main() -> int:
         export_workspace_status, export_workspace_body = http_request(
             "GET",
             "/api/v1/workspace/export",
+            port=port,
             token=env["AB_API_TOKEN"],
         )
         if export_workspace_status != 200:
@@ -414,6 +484,7 @@ def main() -> int:
         validate_workspace_status, validate_workspace_body = http_request(
             "POST",
             "/api/v1/workspace/validate",
+            port=port,
             token=env["AB_API_TOKEN"],
             payload=exported_workspace,
         )
@@ -430,6 +501,7 @@ def main() -> int:
         import_workspace_status, import_workspace_body = http_request(
             "POST",
             "/api/v1/workspace/import",
+            port=port,
             token=env["AB_API_TOKEN"],
             payload=exported_workspace,
         )
@@ -437,17 +509,18 @@ def main() -> int:
             raise SystemExit(
                 f"Write token failed POST /api/v1/workspace/import: {import_workspace_status} {import_workspace_body}"
             )
-
-        print("[docker-verify] docker compose secure flow passed")
-        return 0
     finally:
         if not args.preserve:
-            subprocess.run(
-                ["docker", "compose", "down", "-v"],
-                cwd=ROOT_DIR,
-                env=env,
-                check=False,
-            )
+            original_error = sys.exception()
+            try:
+                run_step("docker compose down", down, env=env)
+                run_step("remove verification image", remove_image, env=env)
+            except (OSError, SystemExit) as exc:
+                print(f"[docker-verify] Cleanup failed ({exc}). Retry (POSIX shell): {cleanup}", file=sys.stderr)
+                if original_error is None:
+                    raise
+    print("[docker-verify] docker compose secure flow passed")
+    return 0
 
 
 if __name__ == "__main__":

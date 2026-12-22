@@ -12,6 +12,7 @@ export {
   clearAdminSessionToken,
   clearApiSessionToken,
   clearLlmSessionConfig,
+  downloadFilename,
   getLlmSessionConfig,
   hasAdminSessionToken,
   hasApiSessionToken,
@@ -59,6 +60,7 @@ export {
   downloadProjectReportPdfRequest,
   exportComparisonRequest,
   listProjectsRequest,
+  loadProjectAnalysisRunRequest,
   loadProjectHistoryRequest,
   loadProjectRequest,
   loadProjectRevisionsRequest,
@@ -126,6 +128,7 @@ export type {
   WorkspaceValidationSummary
 } from "./workspace";
 export {
+  exportWorkspaceJsonRequest,
   exportWorkspaceRequest,
   importWorkspaceRequest,
   validateWorkspaceRequest

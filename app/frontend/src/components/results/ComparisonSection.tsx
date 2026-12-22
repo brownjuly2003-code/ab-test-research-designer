@@ -1,11 +1,12 @@
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
 import { useTranslation } from "react-i18next";
 
 import { useProjectStore } from "../../stores/projectStore";
 import Icon from "../Icon";
+import { lazyPanel } from "../PanelRecovery";
 import ComparisonDetails from "./internal/ComparisonDetails";
 
-const ComparisonDashboard = lazy(() => import("../ComparisonDashboard"));
+const ComparisonDashboard = lazyPanel(() => import("../ComparisonDashboard"));
 
 export default function ComparisonSection() {
   const { t } = useTranslation();
@@ -15,7 +16,7 @@ export default function ComparisonSection() {
 
   if (projectMultiComparison) {
     return (
-      <Suspense fallback={<div className="status">{t("results.comparison.loading")}</div>}>
+      <Suspense fallback={<div className="status" role="status">{t("results.comparison.loading")}</div>}>
         <ComparisonDashboard comparison={projectMultiComparison} onClose={clearComparison} />
       </Suspense>
     );

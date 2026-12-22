@@ -15,8 +15,11 @@ from io import BytesIO, StringIO
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 from openpyxl import load_workbook
+from pypdf import PdfReader
 
+from app.backend.app.main import create_app
 from app.backend.app.repository._rows import build_analysis_summary
 from app.backend.app.schemas.api import StandaloneExportRequest
 from app.backend.app.services import pdf_service
@@ -138,6 +141,23 @@ def test_cluster_count_follows_the_planned_size() -> None:
     assert planned["clusters_per_variant"] == 457
 
 
+@pytest.mark.parametrize(
+    ("std_dev", "size", "sequential_n", "clusters"),
+    [(5.6, 1.4, 21, 15), (5.6, 1.3999999999999997, 21, 16), (3.3, 2.6666666666666665, 8, 4)],
+)
+def test_sequential_cluster_count_uses_the_entered_decimal_size(
+    std_dev: float, size: float, sequential_n: int, clusters: int,
+) -> None:
+    calculation = calculate_experiment_metrics(_calculation_payload(
+        metric_type="continuous", baseline_value=100, std_dev=std_dev, mde_pct=5,
+        randomization_unit="cluster", avg_cluster_size=size, icc=0,
+    ))
+    plan = planned_design_size(calculation)
+    assert plan["sample_size_per_variant"] == sequential_n
+    assert plan["clusters_per_variant"] == clusters
+    assert f"about {clusters} clusters per arm" in calculation["assumptions"][-1]
+
+
 def test_standalone_html_quotes_the_sequential_maximum(
     sequential_calculation: dict[str, Any],
 ) -> None:
@@ -244,8 +264,10 @@ def test_csv_and_xlsx_exports_quote_the_sequential_maximum(
     sequential_calculation: dict[str, Any],
 ) -> None:
     project, analysis = _project_and_analysis(sequential_calculation)
+    project["payload"]["setup"].update(expected_daily_traffic=20000, audience_share_in_test=0.5)
 
     rows = list(csv.reader(StringIO(export_project_report_to_csv(project, analysis))))
+    assert [float(row[2]) for row in rows[2:4]] == [10000, 10000]
     assert (rows[2][0], rows[2][1], rows[2][3]) == (
         "Control",
         str(PLANNED_N),
@@ -292,11 +314,13 @@ def test_pdf_report_quotes_the_sequential_maximum(
 
     monkeypatch.setattr(pdf_service, "_render_table", recording)
     project, analysis = _project_and_analysis(sequential_calculation)
+    project["payload"]["setup"].update(expected_daily_traffic=20000, audience_share_in_test=0.5)
     pdf = pdf_service.generate_report_pdf(project, analysis, [])
 
     assert pdf.startswith(b"%PDF")
-    sample_rows = tables[("Variant", "Required n", "Daily traffic", "Duration (days)")]
+    sample_rows = tables[("Variant", "Required n", "Daily experiment traffic", "Duration (days)")]
     assert [row[1] for row in sample_rows] == [pdf_service._format_value(PLANNED_N)] * 2
+    assert [row[2] for row in sample_rows] == ["10,000"] * 2
     assert [row[3] for row in sample_rows] == [
         pdf_service._format_value(PLANNED_DAYS)
     ] * 2
@@ -428,11 +452,115 @@ def test_pdf_power_curve_passes_through_the_computed_size() -> None:
         curve = pdf_service._build_power_curve_points(calculation)[1]
         assert curve[1] == calculation["results"]["sample_size_per_variant"], overrides
 
-    # Nothing to rescale: the page is still drawn.
-    assert pdf_service._build_power_curve_points({}) == (_CURVE_LEVELS, [0, 0, 0, 0])
+    # Without a recorded size there are no points to plot.
+    assert pdf_service._build_power_curve_points({}) == ([], [])
     assert pdf_service._build_power_curve_points(
         {"results": {"sample_size_per_variant": 0}}
-    ) == (_CURVE_LEVELS, [0, 0, 0, 0])
+    ) == ([], [])
+
+
+@pytest.mark.parametrize("power", [0.8654, 0.99999])
+def test_exported_power_curves_include_the_configured_design(power: float) -> None:
+    project, analysis = _design_export(n_looks=1, power=power, traffic_split=[4, 1])
+    calculation = analysis["calculations"]
+    size = calculation["results"]["sample_size_per_variant"]
+    powers, sizes = pdf_service._build_power_curve_points(calculation)
+    assert dict(zip(powers, sizes, strict=True)).get(power) == size
+    chart_page = PdfReader(BytesIO(pdf_service.generate_report_pdf(project, analysis, []))).pages[2]
+    assert f"Configured power {power:g}: n={size:,}" in " ".join(chart_page.extract_text().split())
+    html = build_standalone_html(StandaloneExportRequest(
+        project_name="Weighted split", calculation=calculation, design=analysis["report"]["experiment_design"],
+    ))
+    assert f"<title>{power} · n={size:,}</title>" in html
+
+
+def test_calculate_endpoint_accepts_tost_power_near_one() -> None:
+    power = 0.9999999999999999
+    inputs = _calculation_payload(
+        metric_type="continuous", baseline_value=45, std_dev=12,
+        planned_test="tost", equivalence_margin_pct=5, power=power, n_looks=1,
+    )
+    response = TestClient(create_app()).post("/api/v1/calculate", json=inputs)
+    assert response.status_code == 200, response.text
+    calculation = response.json()
+    assert calculation["calculation_summary"]["power"] == power
+    assert calculation["results"]["sample_size_per_variant"] == 5618
+
+
+@pytest.mark.parametrize(("metric", "method", "expected_n"), [
+    ("binary", "z_test", 169443), ("binary", "fisher_exact", 169643),
+    ("continuous", "z_test", 1283), ("continuous", "mann_whitney", 1344),
+    ("ratio", "z_test", 1283), ("count", None, 189291),
+])
+def test_fixed_horizon_endpoint_sizes_small_alpha(metric: str, method: str | None, expected_n: int) -> None:
+    # Inverting erfc(z / sqrt(2)) = 5e-18 gives z = 8.653371348921947.
+    inputs = _calculation_payload(
+        metric_type=metric, planned_test=method, alpha=1e-17, n_looks=1,
+        variants_count=3, traffic_split=[1, 1, 1],
+    )
+    if metric in {"continuous", "ratio"}:
+        inputs.update(baseline_value=45, std_dev=12)
+    response = TestClient(create_app()).post("/api/v1/calculate", json=inputs)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["calculation_summary"]["adjusted_alpha"] == 5e-18
+    assert body["results"]["sample_size_per_variant"] == expected_n
+
+
+def test_saved_small_alpha_curve_in_pdf_and_html() -> None:
+    project, analysis = _design_export(
+        metric_type="continuous", baseline_value=45, std_dev=12, n_looks=1,
+        variants_count=3, traffic_split=[1, 1, 1],
+    )
+    calculation = analysis["calculations"]
+    calculation["calculation_summary"].update(alpha=1e-17, adjusted_alpha=5e-18)
+    calculation["results"].update(sample_size_per_variant=1283, total_sample_size=3849)
+    powers, sizes = pdf_service._build_power_curve_points(calculation)
+    assert powers == [0.7, 0.8, 0.9, 0.95]
+    assert sizes == [1199, 1283, 1405, 1509]
+    page = PdfReader(BytesIO(pdf_service.generate_report_pdf(project, analysis, []))).pages[2]
+    assert "Configured power 0.8: n=1,283" in " ".join(page.extract_text().split())
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json={
+        "project_name": "Small alpha", "calculation": calculation, "design": analysis["report"]["experiment_design"],
+    })
+    assert response.status_code == 200, response.text
+    assert "<title>0.80 · n=1,283</title>" in response.text
+
+
+def test_saved_tost_curve_keeps_the_configured_power_near_one() -> None:
+    power = 0.9999999999999999
+    project, analysis = _design_export(
+        metric_type="continuous", baseline_value=45, std_dev=12,
+        planned_test="tost", equivalence_margin_pct=5, n_looks=1,
+    )
+    calculation = analysis["calculations"]
+    calculation["calculation_summary"]["power"] = power
+    calculation["results"].update(sample_size_per_variant=5618, total_sample_size=11236, estimated_duration_days=2)
+
+    powers, sizes = pdf_service._build_power_curve_points(calculation)
+    assert powers == [0.7, 0.8, 0.9, 0.95, power]
+    # Rescaling the rounded anchor approximates the independently computed minimum at each power.
+    assert sizes == sorted(sizes)
+    assert sizes[:-1] == pytest.approx([409, 488, 616, 740], abs=1)
+    assert sizes[-1] == 5618
+    chart_page = PdfReader(BytesIO(pdf_service.generate_report_pdf(project, analysis, []))).pages[2]
+    assert f"Configured power {power}: n=5,618" in " ".join(chart_page.extract_text().split())
+
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json={
+        "project_name": "Equivalence", "calculation": calculation, "design": analysis["report"]["experiment_design"],
+    })
+    assert response.status_code == 200, response.text
+    assert f"<title>{power} · n=5,618</title>" in response.text
+
+
+def test_pdf_with_an_unusable_curve_keeps_the_sensitivity_table() -> None:
+    project, analysis = _design_export(n_looks=1)
+    del analysis["calculations"]["calculation_summary"]["power"]
+    chart_page = PdfReader(BytesIO(pdf_service.generate_report_pdf(project, analysis, []))).pages[2]
+    chart_text = " ".join(chart_page.extract_text().split())
+    assert "Power curve unavailable" in chart_text
+    assert "rescaled from the computed size" not in chart_text
+    assert "Required n (80% power)" in chart_text
 
 
 def test_power_curves_of_a_calculation_stored_before_the_adjusted_alpha(
@@ -553,8 +681,8 @@ def test_cluster_assumptions_name_the_planned_number_of_clusters() -> None:
 # interval failed the standalone export, and the note that names the sensitivity grid as
 # fixed-horizon did not say that the grid is a plain z-test model.
 
-_SIMPLIFIED = "The grid is a simplified model"
 _FIXED_HORIZON = "Computed without interim looks (fixed horizon)"
+_EQUIVALENCE = "For equivalence testing, the saved equivalence margin determines the sample size at each power."
 _COUNT = {"metric_type": "count", "baseline_value": 0.4}
 
 
@@ -564,15 +692,141 @@ def _design_export(**overrides: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     project, analysis = _project_and_analysis(calculate_experiment_metrics(payload))
     design = project["payload"]
     for section, keys in {
-        "metrics": ("metric_type", "baseline_value", "std_dev", "exposure_per_user"),
-        "setup": ("traffic_split", "variants_count"),
+        "metrics": ("metric_type", "baseline_value", "std_dev", "exposure_per_user", "planned_test", "equivalence_margin_pct"),
+        "setup": ("traffic_split", "variants_count", "randomization_unit", "avg_cluster_size", "icc"),
         "constraints": ("holdout_fraction", "mutually_exclusive_experiments"),
     }.items():
         design.setdefault(section, {}).update(
             {key: payload[key] for key in keys if key in payload}
         )
-    analysis["report"]["experiment_design"]["traffic_split"] = payload["traffic_split"]
+    reported_design = analysis["report"]["experiment_design"]
+    reported_design["traffic_split"] = payload["traffic_split"]
+    for index in range(len(reported_design["variants"]), payload["variants_count"]):
+        reported_design["variants"].append({"name": f"Treatment {index}"})
     return project, analysis
+
+
+@pytest.mark.parametrize(("case", "spreadsheet_heading", "pdf_heading"), [
+    ("z_test", "Average n per variant", "Average n per variant"),
+    ("legacy", "Planned sample n", "Planned sample n"),
+    ("fisher_exact", "Required N", "Required n"),
+    ("cluster", "Required N", "Required n"),
+    ("cluster_effect_only", "Required N", "Required n"),
+    ("cluster_count_only", "Required N", "Required n"),
+    ("report_method", "Average n per variant", "Average n per variant"),
+    ("revision_method", "Average n per variant", "Average n per variant"),
+    ("other_metric_revision", "Planned sample n", "Planned sample n"),
+    ("reported_clusters", "Required N", "Required n"),
+])
+def test_saved_exports_label_sample_size_and_normalize_split_weights(
+    case: str, spreadsheet_heading: str, pdf_heading: str,
+) -> None:
+    overrides: dict[str, Any] = {"planned_test": "fisher_exact"} if case == "fisher_exact" else {}
+    if case.startswith("cluster") or case == "reported_clusters":
+        overrides.update(randomization_unit="cluster", avg_cluster_size=20, icc=0.1)
+    project, analysis = _design_export(n_looks=1, traffic_split=[4, 1], **overrides)
+    calculations = analysis["calculations"]
+    if case == "legacy":
+        calculations["calculation_summary"].pop("planned_test")
+    if case in ("report_method", "revision_method", "other_metric_revision"):
+        del calculations["calculation_summary"]["planned_test"]
+        project["payload"]["metrics"]["planned_test"] = "z_test"
+        if case == "report_method":
+            analysis["report"]["calculations"] = {"planned_test": "z_test"}
+            project["payload"]["metrics"]["planned_test"] = "fisher_exact"
+        if case == "other_metric_revision":
+            project["payload"]["metrics"]["metric_type"] = "continuous"
+    if case == "reported_clusters":
+        analysis["report"]["calculations"] = {"clusters_per_variant": calculations.pop("clusters_per_variant")}
+        calculations.pop("design_effect")
+    if case == "cluster_effect_only":
+        calculations.pop("clusters_per_variant")
+    if case == "cluster_count_only":
+        calculations.pop("design_effect")
+    size = calculations["results"]["sample_size_per_variant"]
+
+    rows = list(csv.reader(StringIO(export_project_report_to_csv(project, analysis))))
+    workbook = load_workbook(BytesIO(export_project_report_to_xlsx(project, analysis)))
+    sheet = workbook["Summary"]
+    pages = PdfReader(BytesIO(pdf_service.generate_report_pdf(project, analysis, []))).pages
+    split_page = " ".join(pages[0].extract_text().split())
+    sample_page = " ".join(pages[1].extract_text().split())
+
+    assert [float(row[4]) for row in rows[2:4]] == [80, 20]
+    assert [sheet[cell].value for cell in ("E5", "E6")] == [80, 20]
+    assert "Control 80 Treatment 20" in split_page
+    assert rows[1][1] == sheet["B4"].value == spreadsheet_heading
+    assert pdf_heading in sample_page
+    assert [int(row[1]) for row in rows[2:4]] == [size, size]
+    assert [sheet[cell].value for cell in ("B5", "B6")] == [size, size]
+    assert sample_page.count(f"{size:,}") == 2
+
+
+@pytest.mark.parametrize("recorded_split", [[4, 1], [], [4, 1, 3], [0, 1]])
+def test_weighted_sequential_downloads_describe_the_fixed_horizon_reference(recorded_split: list[int]) -> None:
+    project, analysis = _design_export(traffic_split=[4, 1])
+    analysis["report"]["experiment_design"]["traffic_split"] = recorded_split
+    total = analysis["calculations"]["results"]["total_sample_size"]
+    expected = f"{total:,} users in total"
+    csv_rows = list(csv.reader(StringIO(export_project_report_to_csv(project, analysis))))
+    workbook = load_workbook(BytesIO(export_project_report_to_xlsx(project, analysis)))
+    pdf = PdfReader(BytesIO(pdf_service.generate_report_pdf(project, analysis, [])))
+
+    assert expected in csv_rows[4][0]
+    assert expected in workbook["Summary"]["A8"].value
+    assert expected in " ".join(pdf.pages[1].extract_text().split())
+    heading = "Average n per variant" if recorded_split == [4, 1] else "Planned sample n"
+    assert csv_rows[1][1] == workbook["Summary"]["B4"].value == heading
+    assert heading in " ".join(pdf.pages[2].extract_text().split())
+
+
+@pytest.mark.parametrize("missing_key", [False, True])
+def test_saved_exports_respect_an_explicitly_empty_split(missing_key: bool) -> None:
+    project, analysis = _design_export(n_looks=1, traffic_split=[4, 1])
+    design = analysis["report"]["experiment_design"]
+    if missing_key:
+        del design["traffic_split"]
+    else:
+        design["traffic_split"] = []
+
+    rows = list(csv.reader(StringIO(export_project_report_to_csv(project, analysis))))
+    sheet = load_workbook(BytesIO(export_project_report_to_xlsx(project, analysis)))["Summary"]
+    pages = PdfReader(BytesIO(pdf_service.generate_report_pdf(project, analysis, []))).pages
+    split_page = " ".join(pages[0].extract_text().split())
+    grid, _ = pdf_service._build_sensitivity_grid(project["payload"], analysis)
+
+    assert [row[4] for row in rows[2:4]] == (["80.0", "20.0"] if missing_key else ["", ""])
+    assert [sheet[cell].value for cell in ("E5", "E6")] == ([80, 20] if missing_key else [None, None])
+    assert ("Control 80 Treatment 20" if missing_key else "Control - Treatment -") in split_page
+    assert bool(grid) == missing_key
+
+
+@pytest.mark.parametrize("overrides", [
+    {
+        "traffic_split": [55, 30, 15], "variants_count": 3, "holdout_fraction": 0.4,
+        "randomization_unit": "cluster", "avg_cluster_size": 25, "icc": 0.1,
+    },
+    {"planned_test": "fisher_exact", "baseline_value": 0.7, "traffic_split": [70, 30], "n_looks": 1},
+    {
+        "metric_type": "continuous", "baseline_value": 100, "std_dev": 20,
+        "planned_test": "mann_whitney", "n_looks": 1,
+    },
+    {
+        "metric_type": "continuous", "baseline_value": 45, "std_dev": 12,
+        "planned_test": "tost", "equivalence_margin_pct": 5, "n_looks": 1,
+    },
+])
+def test_sensitivity_csv_uses_fixed_horizon_sizing_with_the_saved_test(overrides: dict[str, Any]) -> None:
+    project, analysis = _design_export(**overrides)
+    expectations = {}
+    for effect in (5.0, 10.0, 15.0, 20.0):
+        expected = []
+        for power in (0.8, 0.9):
+            inputs = _calculation_payload(**overrides) | {"mde_pct": effect, "power": power, "n_looks": 1}
+            result = calculate_experiment_metrics(inputs)["results"]
+            expected.extend((result["sample_size_per_variant"], result["estimated_duration_days"]))
+        expectations[effect] = expected
+    assert _grid_rows(project, analysis) == expectations
 
 
 def _grid_rows(project: dict[str, Any], analysis: dict[str, Any]) -> dict[float, list[int]]:
@@ -594,6 +848,33 @@ def _direct_sizes(**overrides: Any) -> list[int]:
         )["results"]["sample_size_per_variant"]
         for power in _CURVE_LEVELS
     ]
+
+
+@pytest.mark.parametrize("method_source", ["report", "revision"])
+def test_saved_pdf_uses_the_recovered_equivalence_method_for_the_curve(method_source: str, monkeypatch) -> None:
+    from matplotlib.axes import Axes
+
+    inputs = {
+        "metric_type": "continuous", "baseline_value": 45, "std_dev": 12,
+        "planned_test": "tost", "equivalence_margin_pct": 5,
+    }
+    project, analysis = _design_export(n_looks=1, **inputs)
+    del analysis["calculations"]["calculation_summary"]["planned_test"]
+    if method_source == "report":
+        analysis["report"]["calculations"] = {"planned_test": "tost"}
+        project["payload"]["metrics"]["planned_test"] = "z_test"
+    points = {}
+    plot = Axes.plot
+
+    def record(axis, powers, sizes, **kwargs):
+        points.update(zip(powers, sizes, strict=True))
+        return plot(axis, powers, sizes, **kwargs)
+
+    monkeypatch.setattr(Axes, "plot", record)
+    pages = PdfReader(BytesIO(pdf_service.generate_report_pdf(project, analysis, []))).pages
+    expected = calculate_experiment_metrics(_calculation_payload(n_looks=1, power=0.7, **inputs))
+    assert points[0.7] == pytest.approx(expected["results"]["sample_size_per_variant"], abs=2)
+    assert "Planned test: TOST" in pages[0].extract_text()
 
 
 def test_power_curve_follows_the_planned_test() -> None:
@@ -647,34 +928,57 @@ def test_power_curve_follows_the_planned_test() -> None:
     assert _direct_sizes(**equivalence)[0] == 409
 
 
+@pytest.mark.parametrize(("alpha", "margin"), [(0.05, 50), (0.95, 5)])
+def test_tost_power_curve_respects_the_two_user_minimum(alpha: float, margin: float) -> None:
+    inputs = {
+        "metric_type": "continuous", "baseline_value": 100, "std_dev": 10,
+        "planned_test": "tost", "equivalence_margin_pct": margin, "alpha": alpha,
+    }
+    plan = calculate_experiment_metrics(_calculation_payload(n_looks=1, power=0.95, **inputs))
+    powers, sizes = pdf_service._build_power_curve_points(plan)
+    assert powers == _CURVE_LEVELS
+    assert sizes == _direct_sizes(**inputs) == [2, 2, 2, 2]
+    assert _render_power_curve_svg(plan).count("· n=2</title>") == 4
+
+
+def test_power_curve_preserves_the_configured_integer_above_float_precision() -> None:
+    size = 2**53 + 1
+    plan = {"calculation_summary": {"alpha": 0.05, "power": 0.8}, "results": {"sample_size_per_variant": size}}
+    assert pdf_service._build_power_curve_points(plan)[1][1] == size
+    assert f"<title>0.80 · n={size:,}</title>" in _render_power_curve_svg(plan)
+
+
 def test_power_curve_of_an_unusable_client_calculation_is_left_out() -> None:
     results = {"sample_size_per_variant": 100}
     unusable: list[dict[str, Any]] = [
-        {"calculation_summary": {"alpha": 1e-20, "power": 0.8}, "results": results},
+        {"calculation_summary": {"alpha": 0, "power": 0.8}, "results": results},
         {"calculation_summary": {"alpha": 0.05, "power": 1.0}, "results": results},
         {"calculation_summary": {"alpha": 0.05, "power": "0.8"}, "results": results},
         {"calculation_summary": [0.05, 0.8], "results": results},
         {"calculation_summary": {"alpha": 0.05, "power": 0.8}, "results": [100]},
         {"calculation_summary": {"alpha": 0.05, "power": 0.8}, "results": {}},
+        # The saved size is finite but extrapolating it to 95% power would overflow.
+        {"calculation_summary": {"alpha": 0.05, "power": 0.5}, "results": {"sample_size_per_variant": 10**308}},
     ]
     for calculation in unusable:
         assert _render_power_curve_svg(calculation) == "", calculation
-        assert pdf_service._build_power_curve_points(calculation) == (
-            _CURVE_LEVELS,
-            [0, 0, 0, 0],
-        ), calculation
+        assert pdf_service._build_power_curve_points(calculation) == ([], []), calculation
 
-    # A power that rounds to one keeps the four standard points and adds none of its own.
+    small_alpha = {"calculation_summary": {"alpha": 1e-20, "power": 0.8}, "results": results}
+    assert pdf_service._build_power_curve_points(small_alpha)[1][1] == 100
+    assert "<title>0.80 · n=100</title>" in _render_power_curve_svg(small_alpha)
+
+    # A valid configured power near one keeps its own point alongside the four standard ones.
     near_one = {"calculation_summary": {"alpha": 0.05, "power": 0.99999}, "results": results}
     svg = _render_power_curve_svg(near_one)
-    assert len(re.findall(r'font-size="11">([\d,]+)</text>', svg)) == 4
+    assert len(re.findall(r'font-size="11">([\d,]+)</text>', svg)) == 5
     html = build_standalone_html(
         StandaloneExportRequest(project_name="Edge", calculation=near_one, design={})
     )
     assert "Power Curve Approximation" in html
 
 
-def test_pdf_names_the_curve_an_approximation_and_the_grid_a_simplified_model(
+def test_pdf_distinguishes_the_power_curve_approximation_from_equivalence_sizing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from matplotlib.axes import Axes
@@ -696,25 +1000,29 @@ def test_pdf_names_the_curve_an_approximation_and_the_grid_a_simplified_model(
     monkeypatch.setattr(Figure, "text", text)
     monkeypatch.setattr(Axes, "set_title", set_title)
 
-    def captions(calculation: dict[str, Any]) -> list[str]:
+    def captions(**overrides: Any) -> list[str]:
         written.clear()
         titles.clear()
-        project, analysis = _project_and_analysis(calculation)
+        project, analysis = _design_export(**overrides)
         assert pdf_service.generate_report_pdf(project, analysis, []).startswith(b"%PDF")
         assert titles == ["Power Curve (approximation)"]
         return [line for line in written if "rescaled from the computed size" in line]
 
-    plain = captions(calculate_experiment_metrics(_calculation_payload(n_looks=1)))
+    plain = captions(n_looks=1)
     assert len(plain) == 1 and "simplified model" not in plain[0]
+    assert "Planned test: Two-sided z-test" in written
 
     cluster = {"randomization_unit": "cluster", "avg_cluster_size": 100, "icc": 0.02}
-    clustered = captions(calculate_experiment_metrics(_calculation_payload(**cluster)))
-    assert len(clustered) == 1
-    assert "The sensitivity table is a simplified model" in clustered[0]
-    assert "cluster design effect" in clustered[0]
+    assert captions(**cluster) == plain
+    equivalence = captions(
+        metric_type="continuous", baseline_value=45, std_dev=12, planned_test="tost",
+        equivalence_margin_pct=5, n_looks=1,
+    )
+    assert len(equivalence) == 1 and _EQUIVALENCE in equivalence[0]
+    assert "Planned test: TOST (two one-sided tests for equivalence)" in written
 
 
-def test_csv_and_xlsx_say_when_the_sensitivity_grid_is_not_the_design() -> None:
+def test_csv_and_xlsx_explain_interim_looks_and_equivalence_sizing() -> None:
     cluster = {"randomization_unit": "cluster", "avg_cluster_size": 100, "icc": 0.02}
 
     def notes(**overrides: Any) -> tuple[list[str], list[str]]:
@@ -728,46 +1036,14 @@ def test_csv_and_xlsx_say_when_the_sensitivity_grid_is_not_the_design() -> None:
         in_xlsx = [str(row[0]) for row in sheet[1:] if isinstance(row[0], str)]
         return in_csv, in_xlsx
 
-    def kinds(found: list[str]) -> list[str]:
-        assert all(
-            note.startswith((_FIXED_HORIZON, _SIMPLIFIED)) for note in found
-        ), found
-        return ["fixed" if note.startswith(_FIXED_HORIZON) else "simplified" for note in found]
-
-    expected: list[tuple[dict[str, Any], list[str]]] = [
-        ({"n_looks": 1}, []),
-        ({}, ["fixed"]),
-        # 14,751 in the grid against 43,958 for the cluster design without interim looks.
-        ({"n_looks": 1, **cluster}, ["simplified"]),
-        (cluster, ["fixed", "simplified"]),
-        ({"n_looks": 1, "planned_test": "fisher_exact"}, ["simplified"]),
-        ({"n_looks": 1, "traffic_split": [70, 30]}, ["simplified"]),
-        (
-            {
-                "n_looks": 1,
-                "metric_type": "continuous",
-                "baseline_value": 100,
-                "std_dev": 200,
-                "planned_test": "mann_whitney",
-            },
-            ["simplified"],
-        ),
-        # The grid sizes a count metric with the Poisson rate test, its default, and that
-        # test sizes equal arms whatever the split.
-        ({"n_looks": 1, **_COUNT}, []),
-        ({"n_looks": 1, **_COUNT, "traffic_split": [70, 30]}, []),
-        ({"n_looks": 1, **_COUNT, **cluster}, ["simplified"]),
-        # A design effect of one inflates nothing: the grid is the design.
-        ({"n_looks": 1, **cluster, "icc": 0.0}, []),
-        ({"n_looks": 1, **cluster, "avg_cluster_size": 1, "icc": 0.2}, []),
-    ]
-    for overrides, kinds_expected in expected:
-        in_csv, in_xlsx = notes(**overrides)
-        assert kinds(in_csv) == kinds_expected, overrides
-        assert in_xlsx == in_csv, overrides
-
-    fixed_cluster = calculate_experiment_metrics(_calculation_payload(n_looks=1, **cluster))
-    assert fixed_cluster["results"]["sample_size_per_variant"] == 43958
+    assert notes(n_looks=1, traffic_split=[70, 30], **cluster) == ([], [])
+    in_csv, in_xlsx = notes(**cluster)
+    assert len(in_csv) == 1 and in_csv[0].startswith(_FIXED_HORIZON)
+    assert in_csv == in_xlsx
+    assert notes(
+        metric_type="continuous", baseline_value=45, std_dev=12, planned_test="tost",
+        equivalence_margin_pct=5, n_looks=1,
+    ) == ([_EQUIVALENCE], [_EQUIVALENCE])
 
 
 # Third audit, 2026-11-21, of ``3ab126b6`` (`.tmp/cc-briefs/audit-fix2.out`): the grid sized a
@@ -776,6 +1052,17 @@ def test_csv_and_xlsx_say_when_the_sensitivity_grid_is_not_the_design() -> None:
 # nothing below it; its durations left out the traffic a holdout takes (3 days next to a plan
 # of 6); a design effect of exactly one was reported as a different size; and a client
 # calculation whose summary is a list still failed the standalone export in the builder.
+
+
+@pytest.mark.parametrize("method", ["z_test", "fisher_exact"])
+def test_sensitivity_export_keeps_feasible_uplifts_near_full_conversion(method: str) -> None:
+    project, analysis = _design_export(
+        n_looks=1, baseline_value=0.9999999999999999, mde_pct=4e-15, planned_test=method,
+    )
+    grid = _grid_rows(project, analysis)
+    assert sorted(grid) == [4e-15, 6e-15, 8e-15]
+    assert grid[4e-15][0] == analysis["calculations"]["results"]["sample_size_per_variant"]
+    assert grid[4e-15][0] > grid[6e-15][0] > grid[8e-15][0] > 0
 
 
 def test_sensitivity_grid_sizes_a_ratio_or_count_design_with_its_own_formula() -> None:
@@ -802,7 +1089,7 @@ def test_sensitivity_grid_sizes_a_ratio_or_count_design_with_its_own_formula() -
         ], name
         assert grid[10.0][2] > grid[10.0][0], name
         assert not any(
-            _SIMPLIFIED in str(cell)
+            "The grid is a simplified model" in str(cell)
             for row in csv.reader(StringIO(export_project_report_to_csv(project, analysis)))
             for cell in row
         ), name
@@ -826,7 +1113,9 @@ def test_sensitivity_grid_durations_count_the_traffic_a_holdout_leaves() -> None
 
     # A stored design whose constraints cannot be read keeps the full traffic.
     project["payload"]["constraints"] = {"holdout_fraction": "half"}
+    analysis["calculations"]["results"].pop("mutually_exclusive_experiments")
     assert _grid_rows(project, analysis)[10.0][:2] == [FIXED_N, FIXED_DAYS]
+    assert "Sensitivity durations use the full eligible traffic" in export_project_report_to_csv(project, analysis)
 
 
 def test_standalone_html_reads_a_part_of_another_type_as_absent() -> None:

@@ -1,5 +1,72 @@
 # Changelog
 
+## Trialmark preview · 2026-12-22.1
+
+This preview keeps the stable designer at v1.3.1. The Trialmark CLI and
+bundle format remain experimental.
+
+- A restored workspace keeps the order of tied history entries and opens
+  the saved analysis linked to each project. Restored demos are available
+  from the guest page, including projects on later pages.
+- Delayed reads, saves, imports and exports stay with the session that
+  started them. Rechecking a token temporarily pauses writes and preserves
+  the draft. A rate-limited import can be retried by the original writer.
+- Statistical reports, comparisons and chart exports use the analysis shown
+  on screen. The browser can recover an unsaved draft independently of a
+  backup of saved projects.
+
+### Fixes and verification
+
+- The System panel and notifications show the latest API token check in all
+  seven languages. A delayed response can no longer restore write access
+  after a failed check, a permission change or a token replacement.
+
+- Production charts share repeated Recharts helpers. The browser test runner
+  also stops its child processes when a run reaches its deadline.
+
+- `verify_workspace_backup.py` now checks existing SQLite workspaces on a
+  temporary snapshot, including committed WAL changes. It rejects missing or
+  unrelated databases and preserves the last backup if the restore check fails.
+
+- Startup and rejected-request logs now report the same authentication mode
+  as `/readyz`. Admin-only and public-demo instances no longer appear open.
+  Local smoke and browser runs use independent credentials and storage.
+
+- Binary experiments keep the correct verdict and confidence near the 1%,
+  95% and 99% probability thresholds, including when the groups differ
+  greatly in size. Live stats, decisions and Markdown exports distinguish
+  values on either side of a threshold even when they round to the same
+  percentage. A small positive share of the planned sample now shows as
+  `<0.01%` when it would otherwise round to zero.
+
+- The wizard shows one analysis method selector when choosing Fisher's
+  exact test or TOST. Switching metrics rechecks fields already visited.
+  Ratio and count errors point to the affected fields in all seven languages.
+  The inline messages survive a trip to Review and clear after correction.
+
+- Importing a draft with malformed numbers or metric names leaves the
+  current draft intact. The wizard preserves cluster settings and numeric
+  strings from older files. Live previews and analysis now apply the same
+  traffic, precision and sequential planning limits.
+
+- Review shows which direction harms each guardrail and the allowed
+  degradation, including zero. Screen readers can identify the error for
+  each invalid input, including when several guardrails share a message.
+
+- Power curve downloads show an error when the chart is unavailable or the
+  browser cannot create the file. The export buttons allow another attempt.
+
+- Slack project lists, status cards and audit notifications display ampersands
+  and angle brackets in project names literally.
+
+- Opening a different saved comparison while an export is pending allows an
+  immediate Markdown or PDF download for the new comparison. Each download
+  uses the analysis runs selected when it was requested.
+
+- Comparisons and Monte Carlo simulations omit observations carried unchanged
+  from a different primary metric. A design update can still save new
+  observations for the new metric in the same request.
+
 ## Trialmark preview · 2026-11-29.1
 
 Experimental prerelease. Bundle and CLI interfaces may change.

@@ -4,53 +4,31 @@ from __future__ import annotations
 from typing import Any
 
 from app.backend.app.i18n import translate
-from app.backend.app.schemas.api import RatioArm, RatioResultsRequest, ResultsResponse
-from app.backend.app.stats.ratio import compare_ratios
+from app.backend.app.schemas.api import RatioResultsRequest, ResultsResponse
+from app.backend.app.stats.ratio import compare_ratio_samples
 
-from .common import _verdict
+from .common import (
+    _confidence_percent,
+    _format_p_value_at_alpha,
+    _significance_text,
+    _verdict,
+)
 
 
 def analyze_ratio_results(request: RatioResultsRequest) -> ResultsResponse:
     """Post-hoc delta-method z-test on a ratio metric from raw per-user pairs.
 
-    The math and the response assembly are exactly the live executor's (``stats.ratio.compare_ratios``
-    + ``build_ratio_results_response``) — only the entry differs: raw per-user (numerator, denominator)
-    pairs are reduced to the per-arm sufficient statistics here. A degenerate comparison (a zero
-    denominator mean, so the ratio blows up, or zero pooled variance, so there is no usable signal)
-    returns ``None`` from the stats layer and raises ``ValueError``, which the global handler maps to
-    HTTP 400 rather than inventing a z-statistic.
+    The raw pairs and live aggregates share the same inference and response builder.
+    A zero denominator sum or zero pooled variance makes the comparison undefined.
     """
-    result = compare_ratios(
-        _ratio_arm_sufficient_stats(request.control_arm),
-        _ratio_arm_sufficient_stats(request.treatment_arm),
-        request.alpha,
+    result = compare_ratio_samples(
+        control_numerators=request.control_arm.numerators, control_denominators=request.control_arm.denominators,
+        treatment_numerators=request.treatment_arm.numerators, treatment_denominators=request.treatment_arm.denominators,
+        alpha=request.alpha,
     )
     if result is None:
         raise ValueError(translate("errors.schemas.ratio_degenerate"))
     return build_ratio_results_response(result, request.alpha)
-
-
-def _ratio_arm_sufficient_stats(arm: RatioArm) -> dict[str, float]:
-    # x = denominator, y = numerator — the orientation ``stats.ratio`` documents.
-    n = len(arm.numerators)
-    sum_x = sum(arm.denominators)
-    sum_y = sum(arm.numerators)
-    mean_x = sum_x / n
-    mean_y = sum_y / n
-    return {
-        "n": n,
-        "sum_x": sum_x,
-        "sum_x2": sum(value * value for value in arm.denominators),
-        "sum_y": sum_y,
-        "sum_y2": sum(value * value for value in arm.numerators),
-        "sum_xy": sum(x * y for x, y in zip(arm.denominators, arm.numerators, strict=True)),
-        "centered_sxx": sum((x - mean_x) * (x - mean_x) for x in arm.denominators),
-        "centered_syy": sum((y - mean_y) * (y - mean_y) for y in arm.numerators),
-        "centered_sxy": sum(
-            (x - mean_x) * (y - mean_y)
-            for x, y in zip(arm.denominators, arm.numerators, strict=True)
-        ),
-    }
 
 
 def build_ratio_results_response(result: dict[str, Any], alpha: float) -> ResultsResponse:
@@ -66,40 +44,43 @@ def build_ratio_results_response(result: dict[str, Any], alpha: float) -> Result
     effect = result["effect"]
     relative_effect = result["relative_effect"]
     is_significant = result["is_significant"]
-    return ResultsResponse(
-        metric_type="ratio",
-        observed_effect=round(effect, 6),
-        observed_effect_relative=round(relative_effect, 2) if relative_effect is not None else None,
-        control_rate=None,
-        treatment_rate=None,
-        ci_lower=round(result["ci_lower"], 6),
-        ci_upper=round(result["ci_upper"], 6),
-        ci_level=round(result["ci_level"], 4),
-        p_value=round(result["p_value"], 6),
-        test_statistic=round(result["test_statistic"], 4),
-        is_significant=is_significant,
-        power_achieved=round(result["power_achieved"], 3),
-        verdict=_verdict(is_significant, effect, alpha),
-        interpretation=_interpretation_ratio(result, is_significant),
-    )
-
-
-def _interpretation_ratio(result: dict[str, Any], is_significant: bool) -> str:
-    significance_text = translate(
-        "results.significance.significant"
-        if is_significant
-        else "results.significance.not_significant"
-    )
-    return translate(
+    ci_lower, ci_upper = result["ci_lower"], result["ci_upper"]
+    control, treatment = result["control_ratio"], result["treatment_ratio"]
+    control_text, treatment_text = f"{control:.6g}", f"{treatment:.6g}"
+    if effect and control_text == treatment_text:
+        control_text, treatment_text = str(control), str(treatment)
+        if control == treatment:
+            control_text, treatment_text = f"≈{control_text}", f"≈{treatment_text}"
+    lower_text, effect_text, upper_text = (f"{value:.6g}" for value in (ci_lower, effect, ci_upper))
+    if ((ci_lower != effect and lower_text == effect_text)
+            or (ci_upper != effect and upper_text == effect_text)):
+        lower_text, effect_text, upper_text = map(str, (ci_lower, effect, ci_upper))
+    interpretation = translate(
         "results.interpretation.ratio",
         {
-            "treatmentRatio": f"{result['treatment_ratio']:.6f}",
-            "controlRatio": f"{result['control_ratio']:.6f}",
-            "effect": f"{result['effect']:+.6f}",
-            "ciLevel": f"{result['ci_level'] * 100:.1f}",
-            "ciLower": f"{result['ci_lower']:.6f}",
-            "ciUpper": f"{result['ci_upper']:.6f}",
-            "pValue": f"{result['p_value']:.6f}",
-            "significance": significance_text,
+            "treatmentRatio": treatment_text,
+            "controlRatio": control_text,
+            "effect": effect_text if effect_text.startswith("-") else f"+{effect_text}",
+            "ciLevel": _confidence_percent(alpha),
+            "ciLower": lower_text,
+            "ciUpper": upper_text,
+            "pValue": _format_p_value_at_alpha(result["p_value"], alpha),
+            "significance": _significance_text(is_significant),
         },
+    )
+    return ResultsResponse(
+        metric_type="ratio",
+        observed_effect=effect,
+        observed_effect_relative=relative_effect,
+        control_rate=None,
+        treatment_rate=None,
+        ci_lower=ci_lower,
+        ci_upper=ci_upper,
+        ci_level=result["ci_level"],
+        p_value=result["p_value"],
+        test_statistic=result["test_statistic"],
+        is_significant=is_significant,
+        power_achieved=result["power_achieved"],
+        verdict=_verdict(is_significant, effect, alpha),
+        interpretation=interpretation,
     )

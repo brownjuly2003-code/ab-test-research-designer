@@ -5,6 +5,8 @@
  * decisions so frontend unions do not drift independently of the design families.
  */
 
+import type { MetricsDraftSection } from "./types";
+
 export const PLANNING_METRIC_TYPES = ["binary", "continuous", "ratio", "count"] as const;
 
 export type PlanningMetricType = (typeof PLANNING_METRIC_TYPES)[number];
@@ -69,4 +71,9 @@ export function planningCapability(metricType: string): PlanningCapability | nul
     return null;
   }
   return PLANNING_CAPABILITIES[metricType];
+}
+
+// The service calculates the variance reduction only for the mean-based plan.
+export function supportsCuped(metrics: Pick<MetricsDraftSection, "metric_type" | "planned_test">): boolean {
+  return planningCapability(metrics.metric_type)?.cupedEligible === true && metrics.planned_test === "z_test";
 }

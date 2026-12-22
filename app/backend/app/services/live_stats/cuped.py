@@ -12,6 +12,7 @@ from typing import Any
 from app.backend.app.i18n import translate
 from app.backend.app.services.results.continuous import _continuous_t_response
 from app.backend.app.stats import cuped
+from app.backend.app.stats.welch import welch_standard_error_df
 
 
 def _stable_centered_difference(raw: float, correction: float) -> float:
@@ -288,8 +289,6 @@ def _cuped_arm_stat(
             "adjusted_mean": None,
             "adjusted_std": None,
             "_mean_x": None,
-            "_adjusted_mean": None,
-            "_adjusted_std": None,
             "_var_y": None,
             "_adjusted_var": None,
         }
@@ -328,20 +327,18 @@ def _cuped_arm_stat(
         "covariate_users": n,
         "exposed_users": exposed_users,
         "coverage": coverage,
-        "unadjusted_mean": round(mean_y, 6),
-        "adjusted_mean": round(adjusted_mean, 6),
-        "adjusted_std": round(adjusted_std, 6) if adjusted_std is not None else None,
-        # Full-precision internals for ANCOVA inference; stripped before public response.
+        "unadjusted_mean": mean_y,
+        "adjusted_mean": adjusted_mean,
+        "adjusted_std": adjusted_std,
+        # Additional moments needed for ANCOVA inference.
         "_mean_x": mean_x,
-        "_adjusted_mean": adjusted_mean,
-        "_adjusted_std": adjusted_std,
         "_var_y": var_y,
         "_adjusted_var": adjusted_var,
     }
 
 
 def _public_cuped_arm(arm: dict[str, Any]) -> dict[str, Any]:
-    """Public per-arm CUPED fields (display-rounded means/std; no internal vars)."""
+    """Select the public per-arm CUPED fields."""
     return {
         "variation_index": arm["variation_index"],
         "covariate_users": arm["covariate_users"],
@@ -377,19 +374,6 @@ def _cuped_estimator_variance_reduction_pct(
     return round(pct, 4)
 
 
-def _welch_df_from_std(std_c: float, n_c: int, std_t: float, n_t: int) -> float:
-    control_term = (std_c * std_c) / n_c
-    treatment_term = (std_t * std_t) / n_t
-    denominator = 0.0
-    if n_c > 1:
-        denominator += (control_term * control_term) / (n_c - 1)
-    if n_t > 1:
-        denominator += (treatment_term * treatment_term) / (n_t - 1)
-    if denominator == 0.0:
-        return math.inf
-    return ((control_term + treatment_term) ** 2) / denominator
-
-
 def _clamp_nonnegative_sse(sse: float, syy: float) -> float | None:
     """Tolerance-aware SSE: tiny negative roundoff -> 0; nonfinite/material negative -> None."""
     if not math.isfinite(sse):
@@ -406,19 +390,19 @@ def _cuped_welch_fallback(
     control: dict[str, Any], treatment: dict[str, Any], alpha: float
 ) -> tuple[dict[str, Any], float]:
     """Safe unadjusted Welch path when ANCOVA contrast variance is unusable."""
-    std_c = float(control["_adjusted_std"] or 0.0)
-    std_t = float(treatment["_adjusted_std"] or 0.0)
     n_c = int(control["covariate_users"])
     n_t = int(treatment["covariate_users"])
-    se2 = max((std_c * std_c) / n_c + (std_t * std_t) / n_t, 0.0)
+    control_term = float(control["_adjusted_var"] or 0.0) / n_c
+    treatment_term = float(treatment["_adjusted_var"] or 0.0) / n_t
+    se, df = welch_standard_error_df(control_term, n_c, treatment_term, n_t)
     analysis = _continuous_t_response(
-        control_mean=float(control["_adjusted_mean"]),
-        treatment_mean=float(treatment["_adjusted_mean"]),
-        standard_error=math.sqrt(se2),
-        degrees_of_freedom=_welch_df_from_std(std_c, n_c, std_t, n_t),
+        control_mean=float(control["adjusted_mean"]),
+        treatment_mean=float(treatment["adjusted_mean"]),
+        standard_error=se,
+        degrees_of_freedom=df,
         alpha=alpha,
     ).model_dump()
-    return analysis, se2
+    return analysis, control_term + treatment_term
 
 
 def _cuped_comparison(
@@ -524,8 +508,8 @@ def _cuped_comparison(
     se = math.sqrt(se2)
     base["status"] = "ok"
     base["analysis"] = _continuous_t_response(
-        control_mean=float(control["_adjusted_mean"]),
-        treatment_mean=float(treatment["_adjusted_mean"]),
+        control_mean=float(control["adjusted_mean"]),
+        treatment_mean=float(treatment["adjusted_mean"]),
         standard_error=se,
         degrees_of_freedom=df,
         alpha=alpha,
@@ -666,12 +650,12 @@ def _build_cuped_block(
         round(covariate_users_total / exposed_total, 4) if exposed_total > 0 else None
     )
 
-    covariates = [{"name": covariate_names[j], "theta": round(theta[j], 6)} for j in range(k)]
+    covariates = [{"name": covariate_names[j], "theta": theta[j]} for j in range(k)]
     return {
         "status": "available",
         "note": translate("live_stats.cuped.available"),
         # Single-covariate convenience (backward compatible); the vector lives in `covariates`.
-        "theta": round(theta[0], 6) if k == 1 else None,
+        "theta": theta[0] if k == 1 else None,
         "num_covariates": k,
         "covariates": covariates,
         "variance_reduction_pct": variance_reduction_pct,

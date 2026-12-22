@@ -1,19 +1,15 @@
-import subprocess
+import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
-
-try:
-    from testcontainers.postgres import PostgresContainer
-except ImportError:  # pragma: no cover - exercised when deps are not installed yet
-    PostgresContainer = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
@@ -37,7 +33,18 @@ from app.backend.app.repository._migrations import (
     EXPECTED_POSTGRES_SCHEMA_VERSION,
     POSTGRES_MIGRATIONS,
 )
+from app.backend.app.repository._utils import JsonParam
 from app.backend.tests.evidence_run_fixtures import completed_asos_run
+from app.backend.tests.postgres_fixtures import isolated_postgres
+from app.backend.tests.test_project_list_snapshots import (
+    check_legacy_analysis_snapshot_visibility,
+    check_listed_analysis_duration,
+    check_listed_planned_durations,
+    check_tied_project_pages,
+)
+from app.backend.tests.test_workspace_snapshot import (
+    check_export_during_project_creation,
+)
 
 
 def test_create_backend_uses_sqlite_backend_for_sqlite_urls() -> None:
@@ -97,23 +104,6 @@ def test_project_repository_delegates_to_selected_backend() -> None:
     create_backend_mock.assert_called_once()
 
 
-def _require_docker() -> None:
-    if sys.platform == "win32":
-        pytest.skip("Linux containers unavailable on Windows GitHub runner")
-    result = subprocess.run(
-        ["docker", "info"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        pytest.skip("Docker unavailable")
-
-
-def _postgres_url(container: PostgresContainer) -> str:
-    return container.get_connection_url().replace("+psycopg2", "")
-
-
 def _payload(name: str, metric_type: str) -> dict:
     return {
         "project": {"project_name": name},
@@ -127,25 +117,12 @@ def _payload(name: str, metric_type: str) -> dict:
 
 @pytest.fixture(scope="module")
 def postgres_repository():
-    if PostgresContainer is None:
-        pytest.fail("testcontainers is required for Postgres backend tests")
-    _require_docker()
-    with PostgresContainer("postgres:16-alpine") as postgres:
-        repository = ProjectRepository(_postgres_url(postgres), pool_size=4)
+    with isolated_postgres() as url, closing(ProjectRepository(url, pool_size=4)) as repository:
         yield repository
-        close = getattr(repository, "close", None)
-        if callable(close):
-            close()
 
 
 def test_postgres_backend_round_trips_project_reads_and_queries() -> None:
-    if PostgresContainer is None:
-        pytest.fail("testcontainers is required for Postgres backend tests")
-    _require_docker()
-
-    with PostgresContainer("postgres:16-alpine") as postgres:
-        repository = ProjectRepository(_postgres_url(postgres), pool_size=4)
-
+    with isolated_postgres() as url, closing(ProjectRepository(url, pool_size=4)) as repository:
         binary_project = repository.create_project(_payload("Binary project", "binary"))
         continuous_project = repository.create_project(_payload("Continuous project", "continuous"))
 
@@ -159,13 +136,7 @@ def test_postgres_backend_round_trips_project_reads_and_queries() -> None:
 
 
 def test_postgres_backend_handles_concurrent_writes() -> None:
-    if PostgresContainer is None:
-        pytest.fail("testcontainers is required for Postgres backend tests")
-    _require_docker()
-
-    with PostgresContainer("postgres:16-alpine") as postgres:
-        repository = ProjectRepository(_postgres_url(postgres), pool_size=6)
-
+    with isolated_postgres() as url, closing(ProjectRepository(url, pool_size=6)) as repository:
         def create(index: int) -> str:
             created = repository.create_project(_payload(f"Project {index}", "binary"))
             return created["id"]
@@ -176,6 +147,10 @@ def test_postgres_backend_handles_concurrent_writes() -> None:
         assert len(project_ids) == 8
         assert len(set(project_ids)) == 8
         assert repository.query_projects(limit=20)["total"] == 8
+
+
+def test_postgres_workspace_export_reads_one_snapshot(postgres_repository, monkeypatch) -> None:
+    check_export_during_project_creation(postgres_repository, monkeypatch)
 
 
 def test_postgres_backend_workspace_export_import_round_trip(postgres_repository) -> None:
@@ -301,6 +276,38 @@ def test_postgres_backend_query_filters_and_pagination(postgres_repository) -> N
     assert len(paged["projects"]) == 1
     # +3 created, but binary_b is archived → +2 in default status="active" filter.
     assert paged["total"] >= initial_total + 2
+
+
+def test_postgres_listed_duration_belongs_to_the_saved_analysis(postgres_repository) -> None:
+    check_listed_analysis_duration(postgres_repository)
+
+
+def test_postgres_legacy_analysis_snapshot_is_visible_in_project_lists_and_details(postgres_repository) -> None:
+    check_legacy_analysis_snapshot_visibility(postgres_repository)
+
+
+def test_postgres_listed_planned_durations_match_history_and_determine_page_order(postgres_repository) -> None:
+    check_listed_planned_durations(postgres_repository)
+
+
+def test_postgres_tied_project_pages_use_a_stable_order(postgres_repository) -> None:
+    check_tied_project_pages(postgres_repository)
+
+
+def test_postgres_duration_sort_pages_put_unanalyzed_projects_last(postgres_repository) -> None:
+    repo = postgres_repository
+    for suffix, days in (("Long", 18), ("Missing", None), ("Short", 6)):
+        project = repo.create_project(_payload(f"Duration page {suffix}", "binary"))
+        if days is not None:
+            repo.record_analysis(project["id"], {"report": {"calculations": {"estimated_duration_days": days}}})
+
+    for direction, expected in (("asc", [6, 18, None]), ("desc", [18, 6, None])):
+        pages = [
+            repo.query_projects(q="Duration page", sort_by="duration_days", sort_dir=direction, limit=1, offset=offset)
+            for offset in range(3)
+        ]
+        assert [page["projects"][0]["duration_days"] for page in pages] == expected
+        assert [page["has_more"] for page in pages] == [True, True, False]
 
 
 def test_postgres_backend_cuped_aggregates_round_trip(postgres_repository) -> None:
@@ -759,9 +766,7 @@ def test_postgres_backend_exclusion_filter_round_trip(postgres_repository) -> No
 
 
 def test_postgres_backend_monitoring_plan_round_trip(postgres_repository) -> None:
-    # The monitoring_plans mirror on a real Postgres: first-plan-wins insert (ON CONFLICT ... DO
-    # NOTHING), the compare-and-swap replacement on the TEXT column, the JSON round trip and the
-    # cascade when the project is deleted.
+    # First-plan-wins, compare-and-swap, JSON round trip and cascade on project deletion.
     repo = postgres_repository
     exp = repo.create_project(_payload("Monitoring plan PG", "binary"))["id"]
     assert repo.get_monitoring_plan(exp) is None
@@ -784,6 +789,65 @@ def test_postgres_backend_monitoring_plan_round_trip(postgres_repository) -> Non
 
     repo.delete_project(exp)
     assert repo.get_monitoring_plan(exp) is None
+
+
+def test_postgres_exposures_bind_the_design_committed_by_a_concurrent_editor(postgres_repository) -> None:
+    from app.backend.tests.test_api_routes import _full_payload
+
+    repo = postgres_repository
+    design = _full_payload()
+    exp = repo.create_project(design)["id"]
+    design["metrics"]["mde_pct"] = 10
+    started = Event()
+
+    def expose():
+        started.set()
+        return repo.record_exposures(exp, [{"user_id": "u1", "variation_index": 0}])
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with repo._transaction() as editor:
+            editor.execute("UPDATE projects SET payload_json = ? WHERE id = ?", (JsonParam(design), exp))
+            pending = pool.submit(expose)
+            assert started.wait(timeout=5)
+            with pytest.raises(TimeoutError):
+                pending.result(timeout=0.1)
+        assert pending.result(timeout=5)["recorded"] == 1
+    assert repo.get_monitoring_plan(exp)["inputs"]["mde_pct"] == 10
+    design["metrics"]["mde_pct"] = 20
+    repo.update_project(exp, design)
+    assert repo.get_monitoring_plan(exp)["inputs"]["mde_pct"] == 20
+
+
+def test_postgres_bind_keeps_a_first_plan_from_an_older_writer(postgres_repository) -> None:
+    from app.backend.app.services.live_stats.primary import compute_monitoring_plan
+    from app.backend.tests.test_api_routes import _full_payload
+
+    repo = postgres_repository
+    design = _full_payload()
+    exp = repo.create_project(design)["id"]
+    plan = compute_monitoring_plan(design, design["constraints"].get("n_looks", 1))
+    assert plan is not None
+    earlier = {**plan, "planned_sample_size_per_variant": plan["planned_sample_size_per_variant"] + 100}
+    started = Event()
+
+    def bind():
+        started.set()
+        return repo.bind_monitoring_plan(exp)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with repo._transaction() as legacy:
+            # The application before the project-lock migration inserted directly. Its
+            # winning plan is still uncommitted when the new release starts binding.
+            legacy.execute(
+                "INSERT INTO monitoring_plans (experiment_id, plan_json, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (exp, json.dumps(earlier), "2025-01-01", "2025-01-01"),
+            )
+            pending = pool.submit(bind)
+            assert started.wait(timeout=5)
+            with pytest.raises(TimeoutError):
+                pending.result(timeout=0.1)
+        assert pending.result(timeout=5) == earlier
+    assert repo.get_monitoring_plan(exp) == earlier
 
 
 def test_readyz_uses_postgres_checks_without_sqlite_regression(monkeypatch) -> None:
@@ -878,15 +942,9 @@ def _seed_legacy_rows(connection_url: str, project_id: str) -> str:
 
 
 def test_postgres_migrates_a_legacy_database_without_losing_data() -> None:
-    if PostgresContainer is None:
-        pytest.fail("testcontainers is required for Postgres backend tests")
-    _require_docker()
-
     import psycopg
 
-    with PostgresContainer("postgres:16-alpine") as postgres:
-        url = _postgres_url(postgres)
-
+    with isolated_postgres() as url:
         repository = ProjectRepository(url, pool_size=2)
         project = repository.create_project(_payload("Legacy project", "binary"))
         repository.close()
@@ -922,15 +980,9 @@ def test_postgres_migrates_a_legacy_database_without_losing_data() -> None:
 
 
 def test_postgres_migrations_are_idempotent_across_restarts() -> None:
-    if PostgresContainer is None:
-        pytest.fail("testcontainers is required for Postgres backend tests")
-    _require_docker()
-
     import psycopg
 
-    with PostgresContainer("postgres:16-alpine") as postgres:
-        url = _postgres_url(postgres)
-
+    with isolated_postgres() as url:
         for _ in range(3):
             repository = ProjectRepository(url, pool_size=2)
             repository.close()
@@ -944,35 +996,29 @@ def test_postgres_migrations_are_idempotent_across_restarts() -> None:
 
 def test_readyz_reports_503_when_the_database_is_behind_the_expected_schema(monkeypatch) -> None:
     """The check that used to compare a constant with itself must now catch a real drift."""
-    if PostgresContainer is None:
-        pytest.fail("testcontainers is required for Postgres backend tests")
-    _require_docker()
-
     import psycopg
 
-    with PostgresContainer("postgres:16-alpine") as postgres:
-        url = _postgres_url(postgres)
+    with isolated_postgres() as url:
         monkeypatch.setenv("AB_DATABASE_URL", url)
         monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
+        monkeypatch.setenv("AB_SEED_DEMO_ON_STARTUP", "false")
         get_settings.cache_clear()
+        try:
+            with TestClient(create_app()) as client:
+                healthy = client.get("/readyz")
+                assert healthy.status_code == 200
 
-        client = TestClient(create_app())
+                # Simulate a deploy whose migration never ran: the code expects N, the database is at 0.
+                with psycopg.connect(url, autocommit=True) as connection:
+                    connection.execute("DELETE FROM schema_migrations")
 
-        healthy = client.get("/readyz")
-        assert healthy.status_code == 200
-
-        # Simulate a deploy whose migration never ran: the code expects N, the database is at 0.
-        with psycopg.connect(url, autocommit=True) as connection:
-            connection.execute("DELETE FROM schema_migrations")
-
-        degraded = client.get("/readyz")
-
-        assert degraded.status_code == 503
-        checks = {check["name"]: check for check in degraded.json()["checks"]}
-        assert checks["postgres_schema_version"]["ok"] is False
-        assert "pending migration" in checks["postgres_schema_version"]["detail"]
-
-    get_settings.cache_clear()
+                degraded = client.get("/readyz")
+                assert degraded.status_code == 503
+                checks = {check["name"]: check for check in degraded.json()["checks"]}
+                assert checks["postgres_schema_version"]["ok"] is False
+                assert "pending migration" in checks["postgres_schema_version"]["detail"]
+        finally:
+            get_settings.cache_clear()
 
 
 def test_postgres_evidence_job_store_enforces_the_cas_contract(

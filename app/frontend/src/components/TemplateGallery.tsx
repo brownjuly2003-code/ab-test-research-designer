@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { hydrateLoadedPayload, type FullPayload, type TemplateRecord } from "../lib/experiment";
 import { listTemplatesRequest, useTemplateRequest } from "../lib/api";
 import { useProjectStore } from "../stores/projectStore";
@@ -12,18 +13,11 @@ type TemplateGalleryProps = {
 
 export default function TemplateGallery({ onClose, onApplyTemplate }: TemplateGalleryProps) {
   const { t } = useTranslation();
-  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const { dialogRef, closeButtonRef } = useDialogFocus(onClose);
   const [templates, setTemplates] = useState<TemplateRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [usingTemplateId, setUsingTemplateId] = useState<string | null>(null);
-
-  useEffect(() => {
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeButtonRef.current?.focus();
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -49,56 +43,8 @@ export default function TemplateGallery({ onClose, onApplyTemplate }: TemplateGa
 
     void loadTemplates();
 
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-        return;
-      }
-      if (event.key !== "Tab") {
-        return;
-      }
-      const dialog = dialogRef.current;
-      if (!dialog) {
-        return;
-      }
-      const focusableElements = Array.from(
-        dialog.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-        )
-      ).filter((element) => !element.hasAttribute("hidden") && element.getAttribute("aria-hidden") !== "true");
-      if (focusableElements.length === 0) {
-        event.preventDefault();
-        dialog.focus();
-        return;
-      }
-      const firstElement = focusableElements[0];
-      const lastElement = focusableElements[focusableElements.length - 1];
-      const activeElement = document.activeElement;
-      if (!(activeElement instanceof HTMLElement) || !dialog.contains(activeElement)) {
-        event.preventDefault();
-        (event.shiftKey ? lastElement : firstElement).focus();
-        return;
-      }
-      if (!event.shiftKey && activeElement === lastElement) {
-        event.preventDefault();
-        firstElement.focus();
-      }
-      if (event.shiftKey && activeElement === firstElement) {
-        event.preventDefault();
-        lastElement.focus();
-      }
-    }
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("keydown", handleKeyDown);
-      if (previousFocusRef.current?.isConnected) {
-        previousFocusRef.current.focus();
-      }
-    };
-  }, [onClose]);
+    return () => { cancelled = true; };
+  }, [t]);
 
   async function handleUseTemplate(templateId: string) {
     try {
@@ -111,12 +57,15 @@ export default function TemplateGallery({ onClose, onApplyTemplate }: TemplateGa
       // API helper is named use* (request, not a React Hook); call is intentional.
       // eslint-disable-next-line react-hooks/rules-of-hooks -- useTemplateRequest is an API client, not a hook
       const template = listedTemplate ?? (await useTemplateRequest(templateId));
+      if (!dialogRef.current) return;
       onApplyTemplate(hydrateLoadedPayload(template.payload), template.name);
       onClose();
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : t("templateGallery.errors.applyFailed"));
+      if (dialogRef.current) {
+        setError(requestError instanceof Error ? requestError.message : t("templateGallery.errors.applyFailed"));
+      }
     } finally {
-      setUsingTemplateId(null);
+      if (dialogRef.current) setUsingTemplateId(null);
     }
   }
 
@@ -231,7 +180,7 @@ export default function TemplateGallery({ onClose, onApplyTemplate }: TemplateGa
                           type="button"
                           className="btn primary"
                           aria-label={t("templateGallery.useTemplateAriaLabel", { name: template.name })}
-                          disabled={usingTemplateId === template.id}
+                          disabled={usingTemplateId !== null}
                           onClick={() => void handleUseTemplate(template.id)}
                         >
                           {usingTemplateId === template.id ? t("templateGallery.applying") : t("templateGallery.useTemplate")}

@@ -8,7 +8,7 @@ reason the method exists, so it is verified directly rather than trusted from th
 
 import random
 import sys
-from math import sqrt
+from math import exp, log, sqrt
 from pathlib import Path
 from statistics import NormalDist
 
@@ -47,6 +47,22 @@ def test_log_likelihood_ratio_matches_closed_form() -> None:
 def test_p_value_matches_closed_form() -> None:
     p_value = always_valid_p_value(_REF_EFFECT, _REF_VARIANCE, _REF_TAU_SQUARED)
     assert p_value == pytest.approx(0.4514543, abs=1e-5)
+
+
+@pytest.mark.parametrize("variance", [1e-308, 1e308])
+def test_msprt_equal_variances_are_invariant_to_units(variance: float) -> None:
+    scale = sqrt(variance)
+    result = evaluate_always_valid(4 * scale, variance, variance)
+    assert result["always_valid_p_value"] == pytest.approx(sqrt(2) * exp(-4), rel=1e-14)
+    radius = 2 * sqrt(log(20) + 0.5 * log(2))
+    assert result["ci_sequence_lower"] / scale == pytest.approx(4 - radius, rel=1e-14)
+    assert result["ci_sequence_upper"] / scale == pytest.approx(4 + radius, rel=1e-14)
+
+
+def test_confidence_sequence_keeps_finite_bound_when_radius_overflows() -> None:
+    lower, upper = confidence_sequence(1e308, 1e308, 1.0)
+    assert lower / 1e308 == pytest.approx(1 - sqrt(2 * log(20)), rel=1e-14)
+    assert upper == float("inf")
 
 
 def test_confidence_sequence_matches_closed_form() -> None:

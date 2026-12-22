@@ -12,7 +12,7 @@ vi.mock("../../lib/api", async (importOriginal) => {
   };
 });
 
-import { listAuditLogRequest } from "../../lib/api";
+import { hasAdminSessionToken, listApiKeysRequest, listAuditLogRequest, setAdminSessionToken } from "../../lib/api";
 import type { AuditLogResponse } from "../../lib/types";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { useProjectStore } from "../../stores/projectStore";
@@ -22,7 +22,7 @@ import SidebarPanel from "../SidebarPanel";
 const initialAnalysisState = useAnalysisStore.getState();
 const initialProjectState = useProjectStore.getState();
 
-// ProjectListFilters debounces the search box before it lifts the query up.
+// The list applies a search after typing settles.
 const SEARCH_DEBOUNCE_MS = 300;
 
 function baseProject(id: string, name: string) {
@@ -97,6 +97,27 @@ function pendingAuditPage() {
   return { promise, resolve, reject };
 }
 
+function delayTokenVerification() {
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { finish = resolve; });
+  const keyRequests: (string | null)[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/api/v1/keys")) {
+      const authorization = new Headers(init?.headers).get("Authorization");
+      keyRequests.push(authorization);
+      if (authorization === "Bearer pending-test-token") return pending;
+    }
+    return Response.json({ keys: [], subscriptions: [] });
+  });
+  return { finish, keyRequests };
+}
+
+async function submitAdminToken(container: HTMLElement, token: string) {
+  const input = container.querySelector<HTMLInputElement>("#api-admin-token")!;
+  await changeValue(input, token);
+  await click(findButton(container, "Save admin token"));
+}
+
 /**
  * The sidebar renders exactly one tab at a time, so a tab's component unmounts the moment the
  * operator visits another one. Anything the operator typed has to outlive that unmount, which is
@@ -117,6 +138,194 @@ describe("SidebarPanel tab state", () => {
     useAnalysisStore.setState(initialAnalysisState, true);
     useProjectStore.setState(initialProjectState, true);
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("uses the metric filter's localized count label on a saved project card", async () => {
+    const project = { ...baseProject("p-count", "Checkout clicks"), metric_type: "count" as const };
+    useProjectStore.setState({ savedProjects: [project], activeSavedProjects: [project] });
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      const label = view.container.querySelector("#saved-projects-metric-type option[value=count]")?.textContent;
+      expect(label).toBe("Count");
+      expect(view.container.textContent).toContain(`Checkout speed improves conversion. | ${label} | `);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps admin access cleared when a previous verification succeeds late", async () => {
+    const check = delayTokenVerification();
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await submitAdminToken(view.container, "pending-test-token");
+      expect(check.keyRequests).toEqual(["Bearer pending-test-token"]);
+      await click(findButton(view.container, "Clear admin token"));
+      await act(async () => check.finish(Response.json({ keys: [] })));
+
+      expect(view.container.textContent).toContain("Admin token cleared from this browser session.");
+      expect(hasAdminSessionToken()).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("uses the candidate only for verification and keeps the latest accepted admin token", async () => {
+    setAdminSessionToken("existing-test-token");
+    const check = delayTokenVerification();
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await submitAdminToken(view.container, "pending-test-token");
+      // A normal management request still uses the accepted session.
+      const ordinaryRequest = listApiKeysRequest();
+      expect(check.keyRequests).toEqual(["Bearer pending-test-token", "Bearer existing-test-token"]);
+      await ordinaryRequest;
+
+      await submitAdminToken(view.container, "new-test-token");
+      await act(async () => check.finish(Response.json({ detail: "Rejected previous token" }, { status: 401 })));
+      await listApiKeysRequest();
+      expect(check.keyRequests[check.keyRequests.length - 1]).toBe("Bearer new-test-token");
+      expect(view.container.textContent).not.toContain("Rejected previous token");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps the saved admin session when a replacement is rejected", async () => {
+    setAdminSessionToken("existing-test-token");
+    const check = delayTokenVerification();
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await submitAdminToken(view.container, "pending-test-token");
+      await act(async () => check.finish(Response.json({ detail: "Token rejected" }, { status: 401 })));
+      expect(view.container.textContent).toContain("Token rejected");
+      await listApiKeysRequest();
+      expect(check.keyRequests).toEqual(["Bearer pending-test-token", "Bearer existing-test-token"]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps a newer draft when verification of the previous input finishes", async () => {
+    const check = delayTokenVerification();
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await submitAdminToken(view.container, "pending-test-token");
+      const input = view.container.querySelector<HTMLInputElement>("#api-admin-token")!;
+      await changeValue(input, "unsaved-test-token");
+      await act(async () => check.finish(Response.json({ keys: [] })));
+      expect(view.container.querySelector("#api-admin-token")).toBe(input);
+      expect(input.value).toBe("unsaved-test-token");
+      expect(hasAdminSessionToken()).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([false, true])("clears a pending search immediately (sort changed: %s)", async (changeSort) => {
+    vi.useFakeTimers();
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      const sort = view.container.querySelector<HTMLSelectElement>("#saved-projects-sort")!;
+      if (changeSort) await changeValue(sort, "name_asc");
+      await changeValue(searchInput(view.container), "Pricing");
+      const clear = findButton(view.container, "Clear filters");
+      expect(clear.disabled).toBe(false);
+      await click(clear);
+      expect(sort.value).toBe("updated_desc");
+      expect(searchInput(view.container).value).toBe("");
+      await act(async () => { await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS); });
+      expect(findButton(view.container, "Stored checkout test")).toBeTruthy();
+      expect(clear.disabled).toBe(true);
+    } finally {
+      await view.unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a pending search across a trip to the System tab and applies it to the list", async () => {
+    vi.useFakeTimers();
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await changeValue(searchInput(view.container), "Pricing");
+      await click(findButton(view.container, "System"));
+      await click(findButton(view.container, "Projects"));
+      expect(searchInput(view.container).value).toBe("Pricing");
+      expect(findButton(view.container, "Stored checkout test")).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS); });
+      expect(view.container.querySelector('[data-project-id="p-1"]')).toBeNull();
+      expect(findButton(view.container, "Pricing layout test")).toBeTruthy();
+    } finally {
+      await view.unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it("disables only unselected projects at the five-project comparison limit", async () => {
+    const projects = Array.from({ length: 6 }, (_, i) => baseProject(`p-${i}`, `Study ${i}`));
+    useProjectStore.setState({ savedProjects: projects, activeSavedProjects: projects });
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      const boxes = Array.from(view.container.querySelectorAll<HTMLInputElement>('[data-testid="project-compare-checkbox"]'));
+      expect(boxes).toHaveLength(6);
+      for (const box of boxes.slice(0, 5)) await click(box);
+      expect(boxes[5].disabled).toBe(true);
+      expect(boxes[0].disabled).toBe(false);
+      await click(boxes[0]);
+      expect(boxes[5].disabled).toBe(false);
+      await click(boxes[5]);
+      expect(boxes[5].checked).toBe(true);
+      expect(boxes[0].disabled).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps comparison choices when sorted and drops projects that stop qualifying", async () => {
+    const projects = useProjectStore.getState().savedProjects;
+    const view = await renderIntoDocument(<SidebarPanel />);
+    const box = (id: string) => view.container.querySelector<HTMLInputElement>(`[data-project-id="${id}"][type="checkbox"]`);
+    try {
+      await click(box("p-1")!);
+      await click(box("p-2")!);
+      await changeValue(view.container.querySelector<HTMLSelectElement>("#saved-projects-sort")!, "name_asc");
+      expect(box("p-1")?.checked).toBe(true);
+      expect(box("p-2")?.checked).toBe(true);
+      await changeValue(searchInput(view.container), "Pricing");
+      await advanceDebounce();
+      expect(box("p-1")).toBeNull();
+      expect(box("p-2")?.checked).toBe(true);
+      await click(findButton(view.container, "Clear filters"));
+      expect(box("p-1")?.checked).toBe(false);
+      await click(box("p-1")!);
+      await act(async () => useProjectStore.setState({ savedProjects: [
+        { ...projects[0], is_archived: true }, { ...projects[1], has_analysis_snapshot: false }
+      ] }));
+      expect(box("p-1")).toBeNull();
+      expect(box("p-2")).toBeNull();
+      await act(async () => useProjectStore.setState({ savedProjects: projects }));
+      expect(box("p-1")?.checked).toBe(false);
+      expect(box("p-2")?.checked).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("lists projects without an archive flag as active", async () => {
+    const project = { ...baseProject("older", "Older study"), is_archived: undefined };
+    useProjectStore.setState({ savedProjects: [project], activeSavedProjects: [project] });
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      expect(findButton(view.container, "Older study")).toBeTruthy();
+      await changeValue(view.container.querySelector<HTMLSelectElement>("#saved-projects-status")!, "archived");
+      expect(view.container.querySelector('[data-project-id="older"]')).toBeNull();
+    } finally {
+      await view.unmount();
+    }
   });
 
   it("keeps the saved-project search query across a trip to the System tab", async () => {
@@ -267,6 +476,8 @@ describe("SidebarPanel workspace import", () => {
         await flushEffects();
       }
 
+      expect(findButton(view.container, "Projects").getAttribute("aria-pressed")).toBe(String(!switchTab));
+      expect(findButton(view.container, "System").getAttribute("aria-pressed")).toBe(String(switchTab));
       const fileInput = view.container.querySelector('input[type="file"]');
       if (!(fileInput instanceof HTMLInputElement)) {
         throw new Error("Hidden workspace-import file input was not rendered");

@@ -1,9 +1,12 @@
 from collections.abc import Sequence
-from math import ceil, isclose, isfinite, sqrt
+from fractions import Fraction
+from math import ceil, fma, isclose, isfinite, sqrt
 from statistics import NormalDist
+from sys import float_info
 from typing import Any
 
 from app.backend.app.constants import MAX_SUPPORTED_VARIANTS
+from app.backend.app.stats.binary import two_sided_normal_critical
 
 
 def calculate_cuped_variance_reduction(
@@ -17,7 +20,8 @@ def calculate_cuped_variance_reduction(
         return outcome_std, 0.0
 
     variance_reduction = correlation**2
-    cuped_std = outcome_std * sqrt(1 - variance_reduction)
+    # Round the residual once. Near |rho| = 1, rounding rho² first can change N.
+    cuped_std = outcome_std * sqrt(fma(-correlation, correlation, 1.0))
 
     return cuped_std, variance_reduction
 
@@ -41,16 +45,24 @@ def calculate_cuped_theta(
     if not isfinite(outcome_std) or outcome_std <= 1e-12:
         raise ValueError("outcome_std must be positive for CUPED theta")
 
-    return correlation * outcome_std / pre_experiment_std
+    # A tiny correlation can disappear in the intermediate product even when
+    # the final coefficient is representable in the covariate's units.
+    try:
+        return float(Fraction(correlation) * Fraction(outcome_std) / Fraction(pre_experiment_std))
+    except OverflowError as exc:
+        raise ValueError("CUPED theta is too large to be finite") from exc
 
 
 def calculate_detectable_mde_continuous(
-    n: int,
+    n: float,
     std_dev: float,
     alpha: float,
     power: float,
+    *,
+    treatment_n: float | None = None,
 ) -> float:
-    if n <= 0:
+    treatment_n = n if treatment_n is None else treatment_n
+    if n <= 0 or treatment_n <= 0:
         raise ValueError("n must be positive")
     if not isfinite(std_dev) or std_dev <= 1e-12:
         raise ValueError("std_dev must be positive for continuous metrics")
@@ -59,9 +71,34 @@ def calculate_detectable_mde_continuous(
     if not 0 < power < 1:
         raise ValueError("power must be between 0 and 1")
 
-    z_alpha = NormalDist().inv_cdf(1 - alpha / 2)
+    z_alpha = two_sided_normal_critical(alpha)
     z_power = NormalDist().inv_cdf(power)
-    return (z_alpha + z_power) * std_dev * sqrt(2 / n)
+    drift = max(0.0, z_alpha + z_power)
+    sample_size_factor = sqrt(1 / n + 1 / treatment_n)
+    scaled_std_dev = drift * std_dev
+    if isfinite(scaled_std_dev):
+        return scaled_std_dev * sample_size_factor
+    return (drift * sample_size_factor) * std_dev
+
+
+def absolute_continuous_effect(
+    baseline_mean: float, percent: float, *, label: str = "continuous absolute MDE",
+) -> float:
+    """Convert a relative MDE or equivalence margin to the measurement units."""
+    fraction = percent / 100
+    absolute = baseline_mean * fraction
+    if fraction >= float_info.min and float_info.min <= absolute < float_info.max:
+        return absolute
+
+    # Near the limits of float precision, round only the final product.
+    error_message = f"{label} must be positive and finite"
+    try:
+        absolute = float(Fraction(baseline_mean) * Fraction(percent) / 100)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(error_message) from exc
+    if absolute <= 0:
+        raise ValueError(error_message)
+    return absolute
 
 
 def calculate_continuous_sample_size(
@@ -72,11 +109,19 @@ def calculate_continuous_sample_size(
     power: float,
     variants_count: int = 2,
     traffic_split: Sequence[float] | None = None,
+    *,
+    residual_std_dev: float | None = None,
 ) -> dict[str, Any]:
     if baseline_mean <= 0:
         raise ValueError("baseline_mean must be positive for relative MDE calculations")
     if not isfinite(std_dev) or std_dev <= 1e-12:
         raise ValueError("std_dev must be positive for continuous metrics")
+    # The input floor applies to the measured outcome. A valid CUPED
+    # adjustment can leave a smaller positive residual in the same units.
+    if residual_std_dev is not None:
+        if not 0 < residual_std_dev <= std_dev:
+            raise ValueError("residual_std_dev must be positive and no larger than std_dev")
+        std_dev = residual_std_dev
     if mde_pct <= 0:
         raise ValueError("mde_pct must be positive")
     if not 0 < alpha < 1:
@@ -95,14 +140,21 @@ def calculate_continuous_sample_size(
         total_weight = sum(traffic_split)
         allocation_weights = [weight / total_weight for weight in traffic_split]
 
-    mde_absolute = baseline_mean * (mde_pct / 100)
+    mde_absolute = absolute_continuous_effect(baseline_mean, mde_pct)
+
     comparison_count = max(1, variants_count - 1)
     adjusted_alpha = alpha / comparison_count
-    z_alpha = NormalDist().inv_cdf(1 - adjusted_alpha / 2)
+    z_alpha = two_sided_normal_critical(adjusted_alpha)
     z_power = NormalDist().inv_cdf(power)
+    drift = max(0.0, z_alpha + z_power)
 
     try:
-        common_factor = (((z_alpha + z_power) * std_dev) / mde_absolute) ** 2
+        scaled_std_dev = drift * std_dev
+        if isfinite(scaled_std_dev):
+            standardized = scaled_std_dev / mde_absolute
+        else:
+            standardized = drift * (std_dev / mde_absolute)
+        common_factor = standardized**2
         control_weight = allocation_weights[0]
         total_sample_size_estimate = max(
             common_factor * (1 / control_weight + 1 / treatment_weight)
@@ -112,7 +164,7 @@ def calculate_continuous_sample_size(
         raise ValueError("continuous sample size is too large to be finite") from exc
     if not isfinite(total_sample_size_estimate):
         raise ValueError("continuous sample size is too large to be finite")
-    sample_size_per_variant = ceil(total_sample_size_estimate / variants_count)
+    sample_size_per_variant = max(1, ceil(total_sample_size_estimate / variants_count))
     total_sample_size = sample_size_per_variant * variants_count
     allocation_is_equal = all(
         isclose(weight, 1 / variants_count, rel_tol=0.0, abs_tol=1e-12)

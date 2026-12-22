@@ -31,6 +31,23 @@ _CONTROL_MILD = [5.2, 6.1, 7.3, 8.0, 9.5, 10.1, 11.2, 12.8, 13.0, 14.4, 15.9, 16
 _TREATMENT_MILD = [5.5, 6.0, 7.0, 8.4, 9.9, 10.6, 11.0, 12.2, 13.7, 14.0, 15.1, 17.8]
 
 
+@pytest.mark.parametrize("exponent", [-1074, -600, -350, 0, 350, 600, 1020])
+def test_trimmed_measurement_units(exponent: int) -> None:
+    unit = math.ldexp(1.0, exponent)
+    result = trimmed_means_t_test([x * unit for x in range(1, 6)], [x * unit for x in range(4, 9)])
+    assert result is not None
+    # In each arm the Winsorized SSD is 4 and the effective sample size is 3.
+    se = math.sqrt(4 / 3)
+    critical = 2.7764451051977987  # Student-t 97.5th percentile at 4 df
+    assert result["test_statistic"] == pytest.approx(3 / se)
+    assert result["degrees_of_freedom"] == pytest.approx(4)
+    assert result["p_value"] == pytest.approx(0.0601698454854782, abs=1e-8)
+    assert result["is_significant"] is False
+    assert result["observed_diff"] == 3 * unit
+    assert result["ci_lower"] == pytest.approx((3 - critical * se) * unit, rel=1e-7, abs=0)
+    assert result["ci_upper"] == pytest.approx((3 + critical * se) * unit, rel=1e-7, abs=0)
+
+
 def test_canonical_matches_scipy() -> None:
     # Both arms carry one large outlier (200 / 250) that 20% trimming removes, leaving a clean +2
     # shift of two 9-point ramps. scipy.stats.ttest_ind(treatment, control, trim=0.2,

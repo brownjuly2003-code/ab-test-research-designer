@@ -96,39 +96,7 @@ def chi_square_independence_test(table: list[list[int]], alpha: float = 0.05) ->
 
     Raises ``ValueError`` for a degenerate table — see :func:`_validate_contingency_table`.
     """
-    num_rows, num_cols, row_totals, col_totals, total = _validate_contingency_table(table, alpha)
-
-    chi_square = 0.0
-    min_expected = math.inf
-    for i in range(num_rows):
-        for j in range(num_cols):
-            expected = row_totals[i] * col_totals[j] / total
-            min_expected = min(min_expected, expected)
-            # expected > 0 is guaranteed here: both marginal totals are > 0 (checked above).
-            diff = table[i][j] - expected
-            chi_square += diff * diff / expected
-
-    degrees_of_freedom = (num_rows - 1) * (num_cols - 1)
-    p_value = max(0.0, min(1.0, chi_square_sf(chi_square, degrees_of_freedom)))
-
-    # Cramér's V (association strength in [0, 1]). min_dim >= 1 since both dimensions are >= 2, and
-    # chi_square <= total * min_dim mathematically, so V is bounded by 1.
-    min_dim = min(num_rows - 1, num_cols - 1)
-    cramers_v = math.sqrt(chi_square / (total * min_dim))
-
-    return {
-        "chi_square": chi_square,
-        "degrees_of_freedom": degrees_of_freedom,
-        "p_value": p_value,
-        "cramers_v": cramers_v,
-        "n_total": total,
-        "num_rows": num_rows,
-        "num_cols": num_cols,
-        "min_expected_count": min_expected,
-        "low_expected_warning": min_expected < MIN_RELIABLE_EXPECTED_COUNT,
-        "is_significant": p_value < alpha,
-        "alpha": alpha,
-    }
+    return _independence_test(table, alpha, likelihood_ratio=False)
 
 
 def g_test_independence(table: list[list[int]], alpha: float = 0.05) -> dict[str, Any]:
@@ -151,32 +119,57 @@ def g_test_independence(table: list[list[int]], alpha: float = 0.05) -> dict[str
     *Biometry* (1981, the G-test); Cressie & Read, *JRSS-B* 46 (1984, the power-divergence family).
     Cross-checked against scipy in ``scratchpad/verify_barnard_boschloo_gtest.py``; stdlib-only.
     """
+    return _independence_test(table, alpha, likelihood_ratio=True)
+
+
+def _half_deviance(observed: int, expected: float, residual: float) -> float:
+    """O log(O/E) − (O−E). The residuals sum to zero, so twice the sum is G."""
+    if observed == 0:
+        return expected
+
+    v = residual / (observed + expected)
+    if abs(v) >= 0.1:
+        return observed * math.log(observed / expected) - residual
+
+    # log(O/E) = 2(v + v³/3 + v⁵/5 + ...). Combining the linear term with
+    # the residual analytically retains the quadratic contribution even when O/E rounds to 1.
+    deviance = residual * v
+    term = 2 * observed * v
+    v_squared = v * v
+    # At |v| < 0.1 the terms beyond v¹⁹ are below float precision relative to the leading term.
+    for denominator in range(3, 20, 2):
+        term *= v_squared
+        updated = deviance + term / denominator
+        if updated == deviance:
+            break
+        deviance = updated
+    return deviance
+
+
+def _independence_test(table: list[list[int]], alpha: float, *, likelihood_ratio: bool) -> dict[str, Any]:
     num_rows, num_cols, row_totals, col_totals, total = _validate_contingency_table(table, alpha)
+    pearson_terms = []
+    deviances = []
+    for row, row_total in zip(table, row_totals, strict=True):
+        for observed, col_total in zip(row, col_totals, strict=True):
+            margin_product = row_total * col_total
+            # Keep N(O−E) exact until after the subtraction.
+            residual_numerator = total * observed - margin_product
+            pearson_terms.append(residual_numerator**2 / (total * margin_product))
+            if likelihood_ratio:
+                deviances.append(_half_deviance(observed, margin_product / total, residual_numerator / total))
 
-    g_statistic = 0.0
-    pearson_chi_square = 0.0
-    min_expected = math.inf
-    for i in range(num_rows):
-        for j in range(num_cols):
-            expected = row_totals[i] * col_totals[j] / total
-            min_expected = min(min_expected, expected)
-            observed = table[i][j]
-            diff = observed - expected
-            pearson_chi_square += diff * diff / expected
-            if observed == 0:
-                continue  # lim_{x->0} x*ln(x) = 0, so an empty cell contributes nothing to G
-            # expected > 0 is guaranteed here: both marginal totals are > 0 (checked above).
-            g_statistic += observed * math.log(observed / expected)
-    g_statistic *= 2.0
-
+    pearson_chi_square = math.fsum(pearson_terms)
+    statistic = 2 * math.fsum(deviances) if likelihood_ratio else pearson_chi_square
     degrees_of_freedom = (num_rows - 1) * (num_cols - 1)
-    p_value = max(0.0, min(1.0, chi_square_sf(g_statistic, degrees_of_freedom)))
+    p_value = max(0.0, min(1.0, chi_square_sf(statistic, degrees_of_freedom)))
 
     min_dim = min(num_rows - 1, num_cols - 1)
     cramers_v = math.sqrt(pearson_chi_square / (total * min_dim))
+    min_expected = min(row_totals) * min(col_totals) / total
 
     return {
-        "chi_square": g_statistic,
+        "chi_square": statistic,
         "degrees_of_freedom": degrees_of_freedom,
         "p_value": p_value,
         "cramers_v": cramers_v,

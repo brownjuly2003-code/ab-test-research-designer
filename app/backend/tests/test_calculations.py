@@ -150,6 +150,21 @@ def test_holdout_and_me_compose() -> None:
     )
 
 
+@pytest.mark.parametrize("method", ["z_test", "tost"])
+def test_duration_includes_exact_holdout_and_shared_traffic(method: str) -> None:
+    # 870 daily users, 80% held out and three concurrent experiments leave exactly 58.
+    plan = calculate_experiment_metrics({
+        "metric_type": "continuous", "baseline_value": 100, "std_dev": 10,
+        "planned_test": method, "mde_pct": 7.4, "equivalence_margin_pct": 7.7,
+        "power": 0.8, "alpha": 0.05, "expected_daily_traffic": 870,
+        "audience_share_in_test": 1, "traffic_split": [1, 1],
+        "holdout_fraction": 0.8, "mutually_exclusive_experiments": 3,
+    })
+    assert plan["results"]["sample_size_per_variant"] == 29
+    assert plan["results"]["estimated_duration_days"] == 1
+    assert plan["results"]["allocated_daily_traffic"] == 58
+
+
 def test_holdout_reducing_traffic_below_threshold_flags_low_traffic() -> None:
     # 12000 * 0.6 = 7200 effective; a 0.95 holdout leaves 360/day -> LOW_TRAFFIC.
     result = calculate_experiment_metrics(_binary_holdout_payload(holdout_fraction=0.95))
@@ -521,6 +536,20 @@ def test_continuous_tost_plan_uses_margin_and_echoes_it() -> None:
     assert result["calculation_summary"]["mde_pct"] == pytest.approx(5.0)
 
 
+def test_tost_echoes_a_representable_absolute_mde_without_changing_the_plan() -> None:
+    payload = {
+        **_CONTINUOUS_BASE, "planned_test": "tost", "equivalence_margin_pct": 2,
+        "baseline_value": 1e308, "mde_pct": math.ulp(0.0),
+    }
+    result = calculate_experiment_metrics(payload)
+    assert result["calculation_summary"]["mde_absolute"] == pytest.approx(
+        1e308 * math.ulp(0.0) / 100, rel=1e-15, abs=0,
+    )
+    assert result["results"]["sample_size_per_variant"] == 2
+    with pytest.raises(ValueError, match="absolute MDE must be positive and finite"):
+        calculate_experiment_metrics({**payload, "mde_pct": 200})
+
+
 def test_tost_plan_requires_margin() -> None:
     with pytest.raises(ValueError):
         calculate_experiment_metrics({**_CONTINUOUS_BASE, "planned_test": "tost"})
@@ -572,6 +601,30 @@ def test_count_metric_honors_exposure_per_user() -> None:
         }
     )
     assert result["results"]["sample_size_per_variant"] == 719
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_cuped_sizes_the_residual_at_near_perfect_correlation(sign: int) -> None:
+    # At |rho| = 1 - 2^-27 the exact residual variance fraction is 2^-26 - 2^-54.
+    # Rounding rho squared before subtracting gives 374,263,751 instead.
+    result = calculate_experiment_metrics({
+        **_CONTINUOUS_BASE, "baseline_value": 1e-5,
+        "cuped_pre_experiment_std": 20.0, "cuped_correlation": sign * (1 - 2**-27),
+    })
+    assert result["cuped_sample_size_per_variant"] == 374_263_750
+    assert result["cuped_variance_reduction_pct"] == (1 - 2**-27)**2 * 100
+    assert result["cuped_theta"] == sign * (1 - 2**-27)
+
+
+def test_cuped_accepts_a_small_residual_from_a_valid_input_scale() -> None:
+    result = calculate_experiment_metrics({
+        **_CONTINUOUS_BASE, "baseline_value": 5.5e-12, "std_dev": 1.1e-12,
+        "cuped_pre_experiment_std": 2e-12, "cuped_correlation": 0.8,
+    })
+    assert result["results"]["sample_size_per_variant"] == 252
+    assert result["cuped_sample_size_per_variant"] == 91
+    assert result["cuped_std"] == pytest.approx(6.6e-13, rel=1e-14, abs=0)
+    assert result["cuped_theta"] == pytest.approx(0.44)
 
 
 def test_cuped_companion_only_on_the_default_plan() -> None:
@@ -657,3 +710,20 @@ def test_cluster_design_inflates_bayesian_companion() -> None:
 
     assert result["bayesian_sample_size_per_variant"] == expected["sample_size_per_variant"]
     assert result["bayesian_sample_size_per_variant"] > base_bayes_n
+
+
+@pytest.mark.parametrize(("weights", "correlation"), [([1, 1], 0.0), ([4, 1], 0.6)])
+def test_cluster_cuped_duration_uses_the_adjusted_sample_and_allocated_traffic(
+    weights: list[int], correlation: float,
+) -> None:
+    design = {
+        **_CONTINUOUS_BASE, **_CLUSTER, "traffic_split": weights,
+        "expected_daily_traffic": 100, "holdout_fraction": 0.5,
+    }
+    result = calculate_experiment_metrics({
+        **design, "cuped_pre_experiment_std": 18.0, "cuped_correlation": correlation,
+    })
+    # The CUPED comparison is a cluster design sized with the residual standard deviation.
+    reference = calculate_experiment_metrics({**design, "std_dev": 20.0 * (1 - correlation**2)**0.5})
+    assert result["cuped_sample_size_per_variant"] == reference["results"]["sample_size_per_variant"]
+    assert result["cuped_duration_days"] == reference["results"]["estimated_duration_days"]

@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
 import { act } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import LiveStatsSection from "../LiveStatsSection";
+import i18n, { t } from "../../../i18n";
 import { click, findButton, flushEffects, renderIntoDocument } from "../../../test/dom";
 import { pendingResponse, resetResultsStores, seedResultsStores } from "./resultsTestUtils";
 import { useAnalysisStore } from "../../../stores/analysisStore";
@@ -323,14 +324,21 @@ const continuousResponse = {
 };
 
 describe("LiveStatsSection", () => {
+  beforeAll(async () => {
+    await i18n.changeLanguage("ru");
+    expect(i18n.resolvedLanguage).toBe("ru");
+    await i18n.changeLanguage("en");
+  });
+
   beforeEach(() => {
     resetResultsStores();
     seedResultsStores();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     resetResultsStores();
     vi.unstubAllGlobals();
+    if (i18n.language !== "en") await i18n.changeLanguage("en");
   });
 
   it("renders the refresh control for a saved experiment", async () => {
@@ -344,8 +352,38 @@ describe("LiveStatsSection", () => {
     }
   });
 
+  it.each([429, 503])("keeps a manual HTTP %i refresh on hold until the server deadline", async status => {
+    const requests = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ detail: "Private live detail" }, { status, headers: { "Retry-After": "30" } }))
+      .mockResolvedValueOnce(Response.json(liveStatsResponse));
+    vi.stubGlobal("fetch", requests);
+    vi.useFakeTimers();
+    const view = await renderIntoDocument(<LiveStatsSection />);
+    try {
+      const refresh = findButton(view.container, "Refresh live stats");
+      await click(refresh);
+      expect(refresh.disabled).toBe(true);
+      expect(view.container.textContent).not.toContain("Private live detail");
+      expect(view.container.querySelector('[role="status"]')?.textContent)
+        .toContain(status === 429 ? "Too many requests" : "Service temporarily unavailable");
+      await act(async () => { vi.advanceTimersByTime(29_999); });
+      expect(refresh.disabled).toBe(true);
+      await act(async () => { vi.advanceTimersByTime(1); });
+      expect(refresh.disabled).toBe(false);
+      expect(requests).toHaveBeenCalledTimes(1);
+      await click(refresh);
+      expect(view.container.textContent).toContain("purchase_conversion");
+      expect(view.container.querySelector('[role="status"]')).toBeNull();
+      expect(requests).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      await view.unmount();
+    }
+  });
+
   it.each([
     ["success", () => Response.json(liveStatsResponse)],
+    ["throttle", () => new Response(null, { status: 503, headers: { "Retry-After": "30" } })],
     ["error", () => Response.json({ detail: "Experiment A unavailable" }, { status: 503 })]
   ] as const)("ignores a late %s after switching experiments", async (_, oldResponse) => {
     const first = pendingResponse();
@@ -365,6 +403,7 @@ describe("LiveStatsSection", () => {
       await act(() => first.resolve(oldResponse()));
       expect(view.container.textContent).not.toContain("purchase_conversion");
       expect(view.container.textContent).not.toContain("Experiment A unavailable");
+      expect(view.container.querySelector('[role="status"]')).toBeNull();
       expect(refresh.disabled).toBe(true);
 
       await act(() => second.resolve(Response.json({
@@ -389,6 +428,9 @@ describe("LiveStatsSection", () => {
     ] } }],
     ["post-stratified significance as text", { stratified: { ...stratifiedResult, comparisons: [{
       ...stratifiedResult.comparisons[0], is_significant: "false"
+    }] } }],
+    ["post-stratification with invalid alpha", { stratified: { ...stratifiedResult, comparisons: [{
+      ...stratifiedResult.comparisons[0], alpha: 1.5
     }] } }],
     ["post-stratification with a missing stratum", { stratified: { ...stratifiedResult, comparisons: [{
       ...stratifiedResult.comparisons[0], strata: [null]
@@ -454,6 +496,12 @@ describe("LiveStatsSection", () => {
     }] } }],
     ["nonnumeric guardrail harm", { guardrail: { ...guardrailResult, metrics: [{
       ...guardrailMetric, comparisons: [{ ...guardrailComparison, harm: "0.06" }]
+    }] } }],
+    ["guardrail with nonnumeric alpha", { guardrail: { ...guardrailResult, metrics: [{
+      ...guardrailMetric, comparisons: [{ ...guardrailComparison, alpha: "0.05" }]
+    }] } }],
+    ["guardrail with nonnumeric margin", { guardrail: { ...guardrailResult, metrics: [{
+      ...guardrailMetric, comparisons: [{ ...guardrailComparison, margin: "0.01" }]
     }] } }],
     ["guardrail OK despite a reported breach", { guardrail: { ...guardrailResult, status: "ok" } }],
     ["breached comparison under a healthy metric", { guardrail: {
@@ -546,7 +594,51 @@ describe("LiveStatsSection", () => {
   it.each([
     ["empty body", () => new Response(null), "Live stats unavailable."],
     ["incomplete stats", () => Response.json({ experiment_id: "p-1" }), "Live stats unavailable."],
+    ["unknown metric type", () => Response.json({ ...liveStatsResponse, metric_type: "binray" }), "Live stats unavailable."],
+    ["negative exposure count", () => Response.json({ ...liveStatsResponse, exposures_total: -1 }), "Live stats unavailable."],
+    ["negative conversion count", () => Response.json({ ...liveStatsResponse, conversions_total: -1 }), "Live stats unavailable."],
+    ["non-text disclaimer without data", () => Response.json({
+      ...liveStatsResponse, exposures_total: 0, conversions_total: 0, comparisons: [], disclaimer: { detail: "offline" }
+    }), "Live stats unavailable."],
+    ["non-text SRM verdict", () => Response.json({
+      ...liveStatsResponse, srm: { ...liveStatsResponse.srm, verdict: { detail: "offline" } }
+    }), "Live stats unavailable."],
+    ["unknown sample-ratio status", () => Response.json({
+      ...liveStatsResponse, srm: { ...liveStatsResponse.srm, status: "timeout" }
+    }), "Live stats unavailable."],
+    ["balanced status contradicting the SRM flag", () => Response.json({
+      ...liveStatsResponse, srm: { ...liveStatsResponse.srm, is_srm: true }
+    }), "Live stats unavailable."],
+    ["non-text comparison note", () => comparisonResponse({
+      status: "insufficient_data", analysis: null, note: { detail: "offline" }
+    }), "Live stats unavailable."],
+    ["unknown comparison status", () => comparisonResponse({ status: "timeout" }), "Live stats unavailable."],
+    ["wrong treatment label", () => comparisonResponse({ treatment_index: 2 }), "Live stats unavailable."],
+    ["non-control baseline", () => comparisonResponse({
+      control: { ...liveStatsResponse.comparisons[0].control, variation_index: 1 }
+    }), "Live stats unavailable."],
+    ["out-of-range significance probability", () => comparisonResponse({
+      analysis: { ...liveStatsResponse.comparisons[0].analysis, p_value: -0.2 }
+    }), "Live stats unavailable."],
+    ["negative arm size", () => comparisonResponse({
+      treatment: { ...liveStatsResponse.comparisons[0].treatment, exposed_users: -2 }
+    }), "Live stats unavailable."],
+    ["conversion rate above one", () => comparisonResponse({
+      control: { ...liveStatsResponse.comparisons[0].control, conversion_rate: 1.2 }
+    }), "Live stats unavailable."],
     ["missing sequential block", () => Response.json({ ...liveStatsResponse, sequential: null }), "Live stats unavailable."],
+    ["progress beyond the plan", () => Response.json({
+      ...liveStatsResponse, sequential: { ...liveStatsResponse.sequential, information_fraction: 1.05 }
+    }), "Live stats unavailable."],
+    ["text instead of a sample fraction", () => Response.json({
+      ...liveStatsResponse, sequential: { ...liveStatsResponse.sequential, status: "fixed_horizon", information_fraction: "95%" }
+    }), "Live stats unavailable."],
+    ["non-numeric sequential boundary", () => Response.json({
+      ...liveStatsResponse, sequential: { ...liveStatsResponse.sequential, current_boundary_z: "unavailable" }
+    }), "Live stats unavailable."],
+    ["invalid planned group size", () => Response.json({
+      ...liveStatsResponse, sequential: { ...liveStatsResponse.sequential, planned_sample_size_per_variant: -1 }
+    }), "Live stats unavailable."],
     ["missing comparison arm", () => comparisonResponse({ treatment: null }), "Live stats unavailable."],
     ["out-of-range win probability", () => comparisonResponse({ probability_treatment_beats_control: 1.01 }), "Live stats unavailable."],
     ["non-boolean significance", () => comparisonResponse({
@@ -583,6 +675,11 @@ describe("LiveStatsSection", () => {
 
   it.each([
     [0.99997, "> 99.9%"], [0.00003, "< 0.01%"], [0.0001, "= 0.01%"],
+    // Binary posteriors for 2/94 vs 7/94 and 10/80 vs 18/80 straddle the 95% decision threshold.
+    [0.9499608850264429, "< 95.00%"], [0.95, "= 95.00%"], [0.9500065490286701, "> 95.00%"],
+    [0.9497, "= 94.97%"], [0.9501, "= 95.01%"],
+    [0.9899963203714882, "< 99.00%"], [0.99, "= 99.00%"], [0.9900060971629198, "> 99.00%"],
+    [0.009999999999999998, "< 1.00%"], [0.01, "= 1.00%"], [0.010000000000000002, "> 1.00%"],
     [0.9999, "= 99.99%"], [0, "= 0.00%"], [1, "= 100.00%"]
   ] as const)("displays win probability %s for control and holdout", async (probability, expected) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({
@@ -595,6 +692,27 @@ describe("LiveStatsSection", () => {
       await click(findButton(view.container, "Refresh live stats"));
       expect(view.container.textContent).toContain(`P(treatment beats control) ${expected}`);
       expect(view.container.textContent).toContain(`P(treated beats holdout) ${expected}`);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    [0.00003, "< 0,01\u00a0%"], [0.01, "= 1,00\u00a0%"],
+    [0.9499608850264429, "< 95,00\u00a0%"], [0.9900060971629198, "> 99,00\u00a0%"],
+    [0.99997, "> 99,9\u00a0%"]
+  ] as const)("displays Russian win probability %s for control and holdout", async (probability, expected) => {
+    await i18n.changeLanguage("ru");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({
+      ...holdoutOkResponse,
+      comparisons: [{ ...liveStatsResponse.comparisons[0], probability_treatment_beats_control: probability }],
+      holdout: { ...holdoutResult, probability_treated_beats_holdout: probability }
+    })));
+    const view = await renderIntoDocument(<LiveStatsSection />);
+    try {
+      await click(findButton(view.container, t("results.liveStats.refresh")));
+      expect.soft(view.container.textContent).toContain(`P(тест лучше контроля) ${expected}`);
+      expect.soft(view.container.textContent).toContain(`P(выкатка лучше holdout) ${expected}`);
     } finally {
       await view.unmount();
     }
@@ -623,6 +741,106 @@ describe("LiveStatsSection", () => {
       expect(text).toContain("Significant");
       expect(text).toContain("P(treatment beats control)");
       expect(text).toContain("CUPED");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    ["ok", "Распределение трафика соответствует плану."],
+    ["srm_detected", "Проверьте распределение трафика и сбор данных, прежде чем доверять результатам."],
+    ["insufficient_data", "Пока недостаточно показов для проверки распределения трафика."]
+  ])("translates the cached %s sample-ratio explanation without another read", async (status, message) => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      ...liveStatsResponse,
+      srm: { ...liveStatsResponse.srm, status, is_srm: status === "srm_detected", verdict: "Earlier server language" }
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const view = await renderIntoDocument(<LiveStatsSection />);
+    try {
+      await click(findButton(view.container, "Refresh live stats"));
+      await i18n.changeLanguage("ru");
+      await view.rerender(<LiveStatsSection />);
+      expect(view.container.textContent).toContain(message);
+      expect(view.container.textContent).not.toContain("Earlier server language");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("localizes live counts, rates, intervals and p-values without rounding tiny conversions to zero", async () => {
+    await i18n.changeLanguage("ru");
+    const comparison = liveStatsResponse.comparisons[0];
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      ...holdoutOkResponse, exposures_total: 55000, conversions_total: 601,
+      comparisons: [{
+        ...comparison,
+        control: { ...comparison.control, exposed_users: 50000, converted_users: 1, conversion_rate: 1 / 50000 }
+      }]
+    })));
+    const view = await renderIntoDocument(<LiveStatsSection />);
+    try {
+      await click(findButton(view.container, t("results.liveStats.refresh")));
+      const text = view.container.textContent;
+      expect.soft(text).toContain("Показы — 55\u00a0000 · Конверсии — 601");
+      expect.soft(text).toContain("Показы — 50\u00a0000 · Конверсии — 1 · 0,002\u00a0%");
+      expect.soft(text).toContain("Показы — 6\u00a0000 · Конверсии — 700 · 11,67\u00a0%");
+      expect.soft(text).toContain("Эффект 2,0000 п. п. · ДИ [0,8000 п. п., 3,2000 п. п.] · p = 0,0014");
+      expect.soft(text).toContain("p = 0,0123 · доверит. последовательность 95,00\u00a0%");
+      expect(text).toContain("граница z 6,88 · план 58\u00a0919/вариант");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { controlCount: 1, holdoutCount: 1, treatmentCount: 0, controlRate: "0.002%", holdoutRate: "0.004%", treatmentRate: "0.00%" },
+    { controlCount: 49999, holdoutCount: 24999, treatmentCount: 50000, controlRate: "99.998%", holdoutRate: "99.996%", treatmentRate: "100.00%" }
+  ])("preserves observed conversion rates near $treatmentRate in primary and holdout arms", async ({
+    controlCount, holdoutCount, treatmentCount, controlRate, holdoutRate, treatmentRate
+  }) => {
+    const comparison = liveStatsResponse.comparisons[0];
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      ...holdoutOkResponse,
+      comparisons: [{
+        ...comparison,
+        control: { ...comparison.control, exposed_users: 50000, converted_users: controlCount, conversion_rate: controlCount / 50000 },
+        treatment: { ...comparison.treatment, exposed_users: 50000, converted_users: treatmentCount, conversion_rate: treatmentCount / 50000 }
+      }],
+      holdout: {
+        ...holdoutResult,
+        holdout: { ...holdoutResult.holdout, exposed_users: 25000, converted_users: holdoutCount, conversion_rate: holdoutCount / 25000 }
+      }
+    })));
+    const view = await renderIntoDocument(<LiveStatsSection />);
+    try {
+      await click(findButton(view.container, "Refresh live stats"));
+      const text = view.container.textContent;
+      expect.soft(text).toContain(`Control: 50000 exposed · ${controlCount} converted · ${controlRate}`);
+      expect.soft(text).toContain(`Holdout (held back): 25000 exposed · ${holdoutCount} converted · ${holdoutRate}`);
+      expect(text).toContain(`Treatment: 50000 exposed · ${treatmentCount} converted · ${treatmentRate}`);
+      expect(text).toContain("Treated (rolled out): 6000 exposed · 700 converted · 11.67%");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("preserves small continuous means and deviations in the primary and holdout arms", async () => {
+    const comparison = continuousResponse.comparisons[0];
+    const holdout = continuousResponse.holdout;
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      ...continuousResponse,
+      comparisons: [{ ...comparison, control: { ...comparison.control, mean: -1e-8, std: 2e-8 } }],
+      holdout: { ...holdout, holdout: { ...holdout.holdout, mean: 3e-8, std: 4e-8 } }
+    })));
+    const view = await renderIntoDocument(<LiveStatsSection />);
+    try {
+      await click(findButton(view.container, "Refresh live stats"));
+      const text = view.container.textContent;
+      expect(text).toContain("Control: 6 exposed · 6 converted · mean -1e-8 ± 2e-8");
+      expect(text).toContain("Holdout (held back): 6 exposed · 6 converted · mean 3e-8 ± 4e-8");
+      expect(text).toContain("Treatment: 6 exposed · 6 converted · mean 32.50 ± 1.44");
     } finally {
       await view.unmount();
     }
@@ -683,11 +901,19 @@ describe("LiveStatsSection", () => {
   });
 
   it.each([
-    ["fixed_horizon", 37999, "Fixed-horizon plan: <95.00%"],
-    ["fixed_horizon", 38000, "Fixed-horizon plan: 95.00%"],
-    ["active", 39999, "Information <100.00% of plan"],
-    ["active", 40000, "Information 100.00% of plan"]
-  ] as const)("shows sample progress for %s at %i participants", async (status, total, expected) => {
+    ["fixed_horizon", 1, "en", "Fixed-horizon plan: <0.01%"],
+    ["fixed_horizon", 4, "en", "Fixed-horizon plan: 0.01%"],
+    ["fixed_horizon", 37999, "en", "Fixed-horizon plan: <95.00%"],
+    ["fixed_horizon", 38000, "en", "Fixed-horizon plan: 95.00%"],
+    ["active", 39999, "en", "Information <100.00% of plan"],
+    ["active", 40000, "en", "Information 100.00% of plan"],
+    ["active", 1, "ru", "Информация <0,01\u00a0% от плана"],
+    ["fixed_horizon", 37999, "ru", "собрано <95,00\u00a0% плановой выборки"],
+    ["fixed_horizon", 38000, "ru", "собрано 95,00\u00a0% плановой выборки"],
+    ["active", 39999, "ru", "Информация <100,00\u00a0% от плана"],
+    ["active", 40000, "ru", "Информация 100,00\u00a0% от плана"]
+  ] as const)("shows sample progress for %s at %i participants in %s", async (status, total, language, expected) => {
+    await i18n.changeLanguage(language);
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({
       ...liveStatsResponse, exposures_total: total,
       sequential: {
@@ -697,7 +923,7 @@ describe("LiveStatsSection", () => {
     })));
     const view = await renderIntoDocument(<LiveStatsSection />);
     try {
-      await click(findButton(view.container, "Refresh live stats"));
+      await click(findButton(view.container, t("results.liveStats.refresh")));
       expect(view.container.textContent).toContain(expected);
     } finally {
       await view.unmount();
@@ -987,14 +1213,82 @@ describe("LiveStatsSection", () => {
       await flushEffects();
 
       const text = view.container.textContent ?? "";
-      expect(text).toContain("ratio 0.2000"); // control arm ratio R̂
-      expect(text).toContain("ratio 0.3000"); // treatment arm ratio R̂
+      expect(text).toContain("ratio 0.2"); // control arm ratio R̂
+      expect(text).toContain("ratio 0.3"); // treatment arm ratio R̂
       expect(text).toContain("Significant");
-      expect(text).toContain("Effect 0.1000"); // delta-method ratio difference
-      expect(text).toContain("confidence sequence [0.0200, 0.1800]");
+      expect(text).toContain("Effect 0.1"); // delta-method ratio difference
+      expect(text).toContain("confidence sequence [0.02, 0.18]");
       expect(text).not.toContain(" pp");
       // Bayesian P(B>A) is not shown for ratio metrics.
       expect(text).not.toContain("P(treatment beats control)");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    {
+      name: "small nonzero values",
+      ratios: [2.5e-9, 5.500000000000001e-9],
+      effect: 3.0000000000000004e-9,
+      bounds: [1.2108058562828431e-9, 4.789194143717157e-9],
+      sequence: [2e-10, 5e-9],
+      expected: ["ratio 2.5e-9", "ratio 5.5e-9", "Effect 3e-9 · CI [1.21081e-9, 4.78919e-9]", "confidence sequence [2e-10, 5e-9]"]
+    },
+    {
+      name: "close ratios and bounds",
+      ratios: [1000000000.1, 1000000000.4],
+      effect: 0.300000015,
+      bounds: [0.30000001, 0.30000002],
+      sequence: [0.30000003, 0.30000004],
+      expected: [
+        "ratio 1000000000.1", "ratio 1000000000.4",
+        "Effect 0.300000015 · CI [0.30000001, 0.30000002]", "confidence sequence [0.30000003, 0.30000004]"
+      ]
+    }
+  ])("preserves $name in the live ratio summary", async ({ ratios, effect, bounds, sequence, expected }) => {
+    const comparison = ratioResponse.comparisons[0];
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      ...ratioResponse,
+      comparisons: [{
+        ...comparison,
+        control: { ...comparison.control, ratio: ratios[0] },
+        treatment: { ...comparison.treatment, ratio: ratios[1] },
+        analysis: { ...comparison.analysis, observed_effect: effect, ci_lower: bounds[0], ci_upper: bounds[1] },
+        always_valid: { ...comparison.always_valid, ci_sequence_lower: sequence[0], ci_sequence_upper: sequence[1] }
+      }]
+    })));
+
+    const view = await renderIntoDocument(<LiveStatsSection />);
+    try {
+      await flushEffects();
+      await click(findButton(view.container, "Refresh live stats"));
+      await flushEffects();
+      for (const line of expected) expect(view.container.textContent).toContain(line);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("preserves small CUPED coefficients, arm means and interval bounds", async () => {
+    const comparison = cupedResult.comparisons[0];
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      ...cupedAvailableResponse,
+      cuped: { ...cupedResult, theta: 2e-8, comparisons: [{
+        ...comparison, control: { ...comparison.control, adjusted_mean: 1e-8, unadjusted_mean: 2e-8 },
+        analysis: { ...comparison.analysis, observed_effect: 3e-8, ci_lower: -1e-8, ci_upper: 7e-8,
+          p_value: 0.1, is_significant: false }
+      }] }
+    })));
+    const view = await renderIntoDocument(<LiveStatsSection />);
+    try {
+      await flushEffects();
+      await click(findButton(view.container, "Refresh live stats"));
+      await flushEffects();
+      const text = view.container.textContent;
+      expect(text).toContain("θ 2e-8");
+      expect(text).toContain("Control: adjusted mean 1e-8 (raw 2e-8)");
+      expect(text).toContain("Adjusted effect 3e-8 · CI [-1e-8, 7e-8]");
     } finally {
       await view.unmount();
     }
@@ -1022,6 +1316,68 @@ describe("LiveStatsSection", () => {
       expect(text).toContain("Variance reduction"); // stratifiedReduction line
       expect(text).toContain("ios"); // per-stratum breakdown
       expect(text).toContain("android");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { primary: continuousResponse, effect: "1e-8", lower: "5e-9", upper: "1.5e-8" },
+    { primary: liveStatsResponse, effect: "0.000001 pp", lower: "5e-7 pp", upper: "0.0000015 pp" }
+  ])("preserves small post-stratified effects in $primary.metric_type units", async ({ primary, effect, lower, upper }) => {
+    const comparison = stratifiedResult.comparisons[0];
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      ...primary,
+      stratified: { ...stratifiedResult, comparisons: [{
+        ...comparison, effect: 1e-8, ci_lower: 5e-9, ci_upper: 1.5e-8,
+        strata: [{ ...comparison.strata[0], effect: 1e-8 }]
+      }] }
+    })));
+    const view = await renderIntoDocument(<LiveStatsSection />);
+    try {
+      await flushEffects();
+      await click(findButton(view.container, "Refresh live stats"));
+      await flushEffects();
+      expect(view.container.textContent).toContain(`Post-stratified effect ${effect} · CI [${lower}, ${upper}]`);
+      expect(view.container.textContent).toContain(`ios: 200 users · effect ${effect}`);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { p: 0.02499999, alpha: 0.025, breached: true, lower: 0.0100000001, shownLower: "1.00000001" },
+    { p: 0.02500001, alpha: 0.025, breached: false, lower: 0.0099999999, shownLower: "0.99999999" },
+    { p: 0.00004999999, alpha: 0.00005, breached: true, lower: 0.0100000001, shownLower: "1.00000001" },
+    { p: 0.025000001, alpha: 0.025000001, breached: false, lower: 0.01, shownLower: "1.0000" },
+    { p: 0.02499999, alpha: 0.025, breached: true, lower: 0.013000000000000001, margin: 0.013, shownLower: "1.3000000000000001" },
+    { p: 0.025, alpha: 0.025, breached: false, lower: 0.013000000000000001, margin: 0.013000000000000001, shownLower: "1.3000000000000001" }
+  ])("keeps live p=$p and the guardrail bound on their side of the thresholds", async ({
+    p, alpha, breached, lower, margin = 0.01, shownLower
+  }) => {
+    const status = breached ? "breached" : "warning";
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      ...liveStatsResponse,
+      stratified: { ...stratifiedResult, comparisons: [{
+        ...stratifiedResult.comparisons[0], alpha, p_value: p, is_significant: breached,
+        ci_lower: breached ? 1e-8 : p === alpha ? 0 : -1e-8
+      }] },
+      guardrail: { ...guardrailResult, status, any_breached: breached, metrics: [{
+        ...guardrailMetric, status, comparisons: [{
+          ...guardrailComparison, alpha, p_value: p, status, is_breached: breached,
+          margin, harm_lower_bound: lower
+        }]
+      }] }
+    })));
+    const view = await renderIntoDocument(<LiveStatsSection />);
+    try {
+      await click(findButton(view.container, "Refresh live stats"));
+      await flushEffects();
+      const rows = Array.from(view.container.querySelectorAll("span.muted"));
+      for (const label of ["Post-stratified effect", "one-sided lower bound"]) {
+        expect(rows.find(row => row.textContent?.includes(label))?.textContent).toContain(`p = ${p}`);
+      }
+      expect(view.container.textContent).toContain(`one-sided lower bound ${shownLower} pp`);
     } finally {
       await view.unmount();
     }

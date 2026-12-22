@@ -17,21 +17,21 @@ ROUTE_EXAMPLES = {
     "/readyz": 'curl http://127.0.0.1:8008/readyz',
     "/api/v1/diagnostics": 'curl http://127.0.0.1:8008/api/v1/diagnostics',
     "/api/v1/audit": (
-        'curl "http://127.0.0.1:8008/api/v1/audit?action=api_key_used" ^\n'
+        'curl "http://127.0.0.1:8008/api/v1/audit?action=api_key_used" \\\n'
         '  -H "X-API-Key: YOUR_READ_OR_WRITE_KEY"'
     ),
     "/api/v1/audit/export": (
-        'curl "http://127.0.0.1:8008/api/v1/audit/export?action=api_key_created" ^\n'
+        'curl "http://127.0.0.1:8008/api/v1/audit/export?action=api_key_created" \\\n'
         '  -H "X-API-Key: YOUR_WRITE_KEY"'
     ),
     "/api/v1/calculate": (
-        'curl -X POST http://127.0.0.1:8008/api/v1/calculate ^\n'
-        '  -H "Content-Type: application/json" ^\n'
+        'curl -X POST http://127.0.0.1:8008/api/v1/calculate \\\n'
+        '  -H "Content-Type: application/json" \\\n'
         '  -d "{\\"metric_type\\":\\"binary\\",\\"baseline_value\\":0.042,\\"mde_pct\\":5,\\"alpha\\":0.05,\\"power\\":0.8,\\"expected_daily_traffic\\":12000,\\"audience_share_in_test\\":0.6,\\"traffic_split\\":[50,50],\\"variants_count\\":2}"'
     ),
     "/api/v1/analyze": (
-        'curl -X POST http://127.0.0.1:8008/api/v1/analyze ^\n'
-        '  -H "Content-Type: application/json" ^\n'
+        'curl -X POST http://127.0.0.1:8008/api/v1/analyze \\\n'
+        '  -H "Content-Type: application/json" \\\n'
         '  -d @docs/demo/sample-project.json'
     ),
     "/api/v1/projects": 'curl http://127.0.0.1:8008/api/v1/projects',
@@ -41,44 +41,54 @@ ROUTE_EXAMPLES = {
     "/api/v1/projects/{project_id}/revisions": (
         'curl "http://127.0.0.1:8008/api/v1/projects/PROJECT_ID/revisions?limit=5"'
     ),
-    "/api/v1/projects/compare": (
+    ("GET", "/api/v1/projects/compare"): (
         'curl "http://127.0.0.1:8008/api/v1/projects/compare?base_id=BASE&candidate_id=CANDIDATE"'
     ),
+    ("POST", "/api/v1/projects/compare"): (
+        'curl -X POST "http://127.0.0.1:8008/api/v1/projects/compare?include_monte_carlo=true" \\\n'
+        '  -H "Content-Type: application/json" \\\n'
+        r'  -d "{\"project_ids\":[\"BASE\",\"CANDIDATE\"],\"analysis_run_ids\":{\"BASE\":\"BASE_RUN\"}}"'
+    ),
+    ("POST", "/api/v1/export/comparison"): (
+        'curl -X POST http://127.0.0.1:8008/api/v1/export/comparison \\\n'
+        '  -H "Content-Type: application/json" \\\n'
+        r'  -d "{\"project_ids\":[\"BASE\",\"CANDIDATE\"],\"analysis_run_ids\":{\"BASE\":\"BASE_RUN\"},\"format\":\"markdown\"}"'
+    ),
     ("GET", "/api/v1/keys"): (
-        'curl http://127.0.0.1:8008/api/v1/keys ^\n'
+        'curl http://127.0.0.1:8008/api/v1/keys \\\n'
         '  -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN"'
     ),
     ("POST", "/api/v1/keys"): (
-        'curl -X POST http://127.0.0.1:8008/api/v1/keys ^\n'
-        '  -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN" ^\n'
-        '  -H "Content-Type: application/json" ^\n'
+        'curl -X POST http://127.0.0.1:8008/api/v1/keys \\\n'
+        '  -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN" \\\n'
+        '  -H "Content-Type: application/json" \\\n'
         '  -d "{\\"name\\":\\"Partner read key\\",\\"scope\\":\\"read\\",\\"rate_limit_requests\\":60,\\"rate_limit_window_seconds\\":60}"'
     ),
     ("DELETE", "/api/v1/keys/{api_key_id}"): (
-        'curl -X DELETE http://127.0.0.1:8008/api/v1/keys/KEY_ID ^\n'
+        'curl -X DELETE http://127.0.0.1:8008/api/v1/keys/KEY_ID \\\n'
         '  -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN"'
     ),
     ("POST", "/api/v1/keys/{api_key_id}/revoke"): (
-        'curl -X POST http://127.0.0.1:8008/api/v1/keys/KEY_ID/revoke ^\n'
+        'curl -X POST http://127.0.0.1:8008/api/v1/keys/KEY_ID/revoke \\\n'
         '  -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN"'
     ),
     "/api/v1/workspace/export": 'curl http://127.0.0.1:8008/api/v1/workspace/export',
     "/api/v1/workspace/validate": (
-        'curl -X POST http://127.0.0.1:8008/api/v1/workspace/validate ^\n'
-        '  -H "Content-Type: application/json" ^\n'
+        'curl -X POST http://127.0.0.1:8008/api/v1/workspace/validate \\\n'
+        '  -H "Content-Type: application/json" \\\n'
         '  -d @workspace-backup.json'
     ),
     "/api/v1/workspace/import": (
-        'curl -X POST http://127.0.0.1:8008/api/v1/workspace/import ^\n'
-        '  -H "Content-Type: application/json" ^\n'
+        'curl -X POST http://127.0.0.1:8008/api/v1/workspace/import \\\n'
+        '  -H "Content-Type: application/json" \\\n'
         '  -d @workspace-backup.json'
     ),
     "/api/v1/projects/{project_id}/restore": (
         'curl -X POST http://127.0.0.1:8008/api/v1/projects/PROJECT_ID/restore'
     ),
     "/api/v1/export/markdown": (
-        'curl -X POST http://127.0.0.1:8008/api/v1/export/markdown ^\n'
-        '  -H "Content-Type: application/json" ^\n'
+        'curl -X POST http://127.0.0.1:8008/api/v1/export/markdown \\\n'
+        '  -H "Content-Type: application/json" \\\n'
         '  -d @report.json'
     ),
 }
@@ -118,6 +128,7 @@ def classify_route(path: str) -> str:
         "/api/v1/projects/{project_id}/history",
         "/api/v1/projects/{project_id}/revisions",
         "/api/v1/projects/{project_id}/analysis",
+        "/api/v1/projects/{project_id}/analysis/{analysis_run_id}",
         "/api/v1/projects/{project_id}/exports",
         "/api/v1/projects/{project_id}/restore",
     }:
@@ -232,7 +243,7 @@ def main() -> int:
         print(f"{OUTPUT_PATH} is up to date")
         return 0
 
-    OUTPUT_PATH.write_text(markdown, encoding="utf-8")
+    OUTPUT_PATH.write_text(markdown, encoding="utf-8", newline="\n")
     print(f"Wrote {OUTPUT_PATH}")
     return 0
 

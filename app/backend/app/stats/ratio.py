@@ -28,11 +28,15 @@ approximation the binary/continuous estimators in this package already rely on. 
 stdlib-only and holds pure functions; assembling the response shape lives in the service layer.
 """
 
-from math import sqrt
+from decimal import Context, Decimal, localcontext
+from fractions import Fraction
+from math import erfc, isfinite, sqrt
 from statistics import NormalDist
 from typing import Any
 
-from app.backend.app.stats.binary import standard_normal_sf
+from app.backend.app.stats.binary import two_sided_normal_critical
+from app.backend.app.stats.intervals import standardized_bound_near_zero
+from app.backend.app.stats.resampling import common_integer_units
 
 _STANDARD_NORMAL = NormalDist()
 
@@ -93,40 +97,33 @@ def ratio_estimate(stats: dict[str, Any]) -> dict[str, float] | None:
     linearization blow up).
     """
 
-    def _optional_centered(key: str) -> float | None:
-        value = stats.get(key)
-        return float(value) if value is not None else None
-
-    moments = ratio_sufficient_moments(
-        int(stats["n"]),
-        float(stats["sum_x"]),
-        float(stats["sum_x2"]),
-        float(stats["sum_y"]),
-        float(stats["sum_y2"]),
-        float(stats["sum_xy"]),
-        centered_sxx=_optional_centered("centered_sxx"),
-        centered_syy=_optional_centered("centered_syy"),
-        centered_sxy=_optional_centered("centered_sxy"),
-    )
-    if moments is None:
+    n = int(stats["n"])
+    sum_x, sum_y = float(stats["sum_x"]), float(stats["sum_y"])
+    if n < 2 or not sum_x or not (isfinite(sum_x) and isfinite(sum_y)):
         return None
-    mean_x = moments["mean_x"]
-    if mean_x == 0:
+    keys = ("centered_sxx", "centered_syy", "centered_sxy")
+    if any(stats.get(key) is None for key in keys):
+        keys = ("sum_x2", "sum_y2", "sum_xy")
+    products = [float(stats[key]) for key in keys]
+    if not all(map(isfinite, products)):
         return None
-    n = moments["n"]
-    ratio = moments["mean_y"] / mean_x
-    # Var(Y − R·X) = σ_Y² − 2R·σ_XY + R²·σ_X² is the variance of a real random variable, hence
-    # non-negative in exact arithmetic; clamp tiny negative round-off to 0.
-    linearized_variance = (
-        moments["var_y"] - 2.0 * ratio * moments["cov_xy"] + ratio * ratio * moments["var_x"]
-    )
-    variance = max(linearized_variance, 0.0) / (n * mean_x * mean_x)
+    # Residuals Y - R·X have zero sum, so either centered or raw products give their
+    # sum of squares. Keep the supplied aggregates exact through the division.
+    total_x = Fraction(sum_x)
+    ratio = Fraction(sum_y) / total_x
+    sxx, syy, sxy = map(Fraction, products)
+    residual_ss = syy + ratio * (ratio * sxx - 2 * sxy)
+    variance = max(residual_ss, Fraction(0)) * n / ((n - 1) * total_x**2)
+    try:
+        reported_ratio, reported_variance = float(ratio), float(variance)
+    except OverflowError:
+        return None
     return {
-        "ratio": ratio,
-        "variance": variance,
+        "ratio": reported_ratio,
+        "variance": reported_variance,
         "n": n,
-        "mean_x": mean_x,
-        "mean_y": moments["mean_y"],
+        "mean_x": sum_x / n,
+        "mean_y": sum_y / n,
     }
 
 
@@ -149,36 +146,98 @@ def compare_ratios(
     if control_estimate is None or treatment_estimate is None:
         return None
     variance = control_estimate["variance"] + treatment_estimate["variance"]
-    if variance <= 0:
+    if variance <= 0 or not isfinite(variance):
         return None
+    result = _ratio_inference(
+        Fraction(control["sum_y"]) / Fraction(control["sum_x"]),
+        Fraction(treatment["sum_y"]) / Fraction(treatment["sum_x"]),
+        Fraction(variance), alpha,
+    )
+    return {**result, "variance": variance, "standard_error": sqrt(variance)}
 
-    control_ratio = control_estimate["ratio"]
-    treatment_ratio = treatment_estimate["ratio"]
+
+def _sample_ratio_estimate(numerators: list[float], denominators: list[float]) -> tuple[Fraction, Fraction] | None:
+    """Compute the arm ratio and its delta variance from per-user residuals."""
+    n = len(numerators)
+    if n != len(denominators):
+        raise ValueError("ratio samples require a denominator for each numerator")
+    if n < 2:
+        return None
+    # A common unit cancels from the ratio and its variance. The residual sum of
+    # squares retains small deviations from proportionality even at large scales.
+    values, _ = common_integer_units(numerators + denominators)
+    ys, xs = values[:n], values[n:]
+    total_x = sum(xs)
+    if not total_x:
+        return None
+    ratio = Fraction(sum(ys), total_x)
+    residual_ss = sum(
+        (y * ratio.denominator - x * ratio.numerator) ** 2 for y, x in zip(ys, xs, strict=True)
+    )
+    variance = Fraction(n * residual_ss, (n - 1) * (total_x * ratio.denominator) ** 2)
+    return ratio, variance
+
+
+def compare_ratio_samples(
+    *, control_numerators: list[float], control_denominators: list[float],
+    treatment_numerators: list[float], treatment_denominators: list[float], alpha: float,
+) -> dict[str, Any] | None:
+    """Post-hoc comparison using the original pairs before aggregation loses precision."""
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must be between 0 and 1")
+    control = _sample_ratio_estimate(control_numerators, control_denominators)
+    treatment = _sample_ratio_estimate(treatment_numerators, treatment_denominators)
+    if control is None or treatment is None:
+        return None
+    variance = control[1] + treatment[1]
+    if not variance:
+        return None
+    return _ratio_inference(control[0], treatment[0], variance, alpha)
+
+
+def _ratio_inference(
+    control_ratio: Fraction, treatment_ratio: Fraction, variance: Fraction, alpha: float,
+) -> dict[str, Any]:
     effect = treatment_ratio - control_ratio
-    standard_error = sqrt(variance)
-    test_statistic = effect / standard_error
-    p_value = 2.0 * standard_normal_sf(abs(test_statistic))
-    z_critical = _STANDARD_NORMAL.inv_cdf(1.0 - alpha / 2.0)
-    ci_lower = effect - z_critical * standard_error
-    ci_upper = effect + z_critical * standard_error
-    relative_effect = (effect / control_ratio * 100.0) if control_ratio != 0 else None
+    relative_effect = 100 * effect / control_ratio if control_ratio else None
+    z_critical = two_sided_normal_critical(alpha)
+    with localcontext(Context(prec=40)):
+        # The variance can overflow or underflow a float while every reported field is finite.
+        standard_error = (Decimal(variance.numerator) / variance.denominator).sqrt()
+        difference = Decimal(effect.numerator) / effect.denominator
+        test_statistic = float(difference / standard_error)
+        p_value = erfc(abs(test_statistic) / sqrt(2))
+        margin = Decimal(z_critical) * standard_error
+        lower, upper = difference - margin, difference + margin
+        bound = standardized_bound_near_zero(p_value, alpha, lambda: _STANDARD_NORMAL.pdf(test_statistic))
+        if bound is not None:
+            if effect < 0:
+                upper = -Decimal(bound) * standard_error
+            else:
+                lower = Decimal(bound) * standard_error
+        ci_lower, ci_upper = float(lower), float(upper)
+    if not all(map(isfinite, (test_statistic, ci_lower, ci_upper))):
+        raise ValueError("ratio statistic or confidence interval exceeds the finite numeric range")
+    try:
+        reported_relative = float(relative_effect) if relative_effect is not None else None
+        reported_control, reported_treatment = float(control_ratio), float(treatment_ratio)
+    except OverflowError as exc:
+        raise ValueError("ratio estimate exceeds the finite numeric range") from exc
     # Achieved power of the two-sided z-test at the observed effect (same form as the binary /
     # continuous estimators): P(reject | observed |z|) = Φ(|z|−z_crit) + Φ(−z_crit−|z|).
     power_achieved = _STANDARD_NORMAL.cdf(abs(test_statistic) - z_critical) + _STANDARD_NORMAL.cdf(
         -z_critical - abs(test_statistic)
     )
     return {
-        "control_ratio": control_ratio,
-        "treatment_ratio": treatment_ratio,
-        "effect": effect,
-        "variance": variance,
-        "standard_error": standard_error,
+        "control_ratio": reported_control,
+        "treatment_ratio": reported_treatment,
+        "effect": float(effect),
         "test_statistic": test_statistic,
         "p_value": _bounded_probability(p_value),
         "ci_lower": ci_lower,
         "ci_upper": ci_upper,
         "ci_level": 1.0 - alpha,
-        "relative_effect": relative_effect,
+        "relative_effect": reported_relative,
         "is_significant": p_value < alpha,
         "power_achieved": _bounded_probability(power_achieved),
     }

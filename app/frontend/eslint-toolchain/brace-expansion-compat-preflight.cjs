@@ -5,10 +5,10 @@
  * Must run under brace-expansion-compat-preload.cjs (node -r ...).
  * Fails hard if:
  *   - preload is absent
- *   - installed brace-expansion is not the safe 5.0.8 override target
+ *   - installed brace-expansion differs from the manifest override
  *   - dual API (callable + .expand) is missing
  *   - plugin-resolved minimatch@3 cannot match brace globs
- *   - modern minimatch@10 brace API regresses
+ *   - modern minimatch brace API regresses
  */
 "use strict";
 
@@ -19,7 +19,7 @@ const { createRequire } = require("module");
 const toolchainDir = __dirname;
 const requireFromToolchain = createRequire(path.join(toolchainDir, "package.json"));
 
-const EXPECTED_BE_VERSION = "5.0.8";
+const EXPECTED_BE_VERSION = requireFromToolchain("./package.json").overrides["brace-expansion"];
 const BRACE_GLOB = "*.{ts,tsx}";
 const SAMPLE_FILE = "a.ts";
 
@@ -76,7 +76,7 @@ function assertBraceExpansionSafeAndDual() {
     );
   }
   if (typeof be.expand !== "function") {
-    fail("brace-expansion.expand must remain a function for minimatch@10 / modern consumers");
+    fail("brace-expansion.expand must remain a function for modern minimatch consumers");
   }
   if (typeof be.EXPANSION_MAX !== "number" || typeof be.EXPANSION_MAX_LENGTH !== "number") {
     fail(

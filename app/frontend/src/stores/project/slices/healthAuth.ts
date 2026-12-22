@@ -1,4 +1,5 @@
 /** Backend health, diagnostics, and session API token. */
+import { t } from "../../../i18n";
 import {
   clearApiSessionToken,
   hasApiSessionToken,
@@ -6,6 +7,8 @@ import {
   requestHealth,
   setApiSessionToken
 } from "../../../lib/api";
+import { retryAfterDeadline } from "../../../lib/api/client";
+import type { ApiDiagnosticsResponse } from "../../../lib/experiment";
 import { resolveErrorMessage } from "../helpers";
 import type {
   ApplyStoreUpdate,
@@ -13,9 +16,20 @@ import type {
   ProjectStoreGet
 } from "../types";
 
+const storageFailed = () => t("sidebarPanel.status.apiTokenStorageFailed");
+const tokenStatus = (key: string) => () => t(`sidebarPanel.apiSessionToken.${key}`);
+const checkingToken = tokenStatus("checking");
+const clearedToken = tokenStatus("cleared");
+
+function tokenAccessStatus(diagnostics: ApiDiagnosticsResponse | null) {
+  const auth = diagnostics?.auth;
+  return tokenStatus(!auth ? "unconfirmed" : !auth.enabled ? "open" : auth.session_can_write ? "writer" : "readOnly");
+}
+
 export function createHealthAuthActions(
   applyStoreUpdate: ApplyStoreUpdate,
-  get: ProjectStoreGet
+  get: ProjectStoreGet,
+  invalidateSessionRequests: () => void
 ): Pick<
   ProjectStoreActions,
   | "loadBackendHealth"
@@ -24,119 +38,131 @@ export function createHealthAuthActions(
   | "updateApiTokenDraft"
   | "saveRuntimeApiToken"
   | "clearRuntimeApiToken"
-> {
+> & { getSessionVersion: () => number } {
+  // A rejected storage operation supersedes feedback but leaves the current session valid.
+  let tokenAction = 0;
+  let sessionVersion = 0;
+  let diagnosticsRequest = 0;
+
+  // A refresh can update access feedback, but never replace a storage error or a cleared token.
+  function refreshTokenStatus(status: () => string) {
+    const { apiTokenConfigured, apiTokenStatus } = get();
+    return apiTokenConfigured && apiTokenStatus !== storageFailed ? { apiTokenStatus: status } : {};
+  }
+
+  async function changeSession(token: string | null) {
+    get().clearProjectError();
+    if (token === "") return null;
+    const action = ++tokenAction;
+    try {
+      if (token) setApiSessionToken(token);
+      else clearApiSessionToken();
+    } catch {
+      applyStoreUpdate({ apiTokenStatus: storageFailed });
+      return null;
+    }
+
+    const { importingWorkspace, workspaceImportSubmitted } = get();
+    sessionVersion += 1;
+    invalidateSessionRequests();
+    applyStoreUpdate({
+      apiTokenConfigured: hasApiSessionToken(),
+      apiTokenDraft: "",
+      apiTokenStatus: token ? checkingToken : clearedToken
+    });
+    if (!token) get().resetProjectSelection();
+    const diagnostics = await get().refreshBackendState({ suppressProjectErrors: true });
+    if (action !== tokenAction) return null;
+
+    const status = token ? tokenAccessStatus(diagnostics) : clearedToken;
+    // A submitted import may already have committed, even if its reply never arrives.
+    const notice = importingWorkspace ? () => status() + " " + t(workspaceImportSubmitted
+      ? "sidebarPanel.workspaceBackup.importUnconfirmed"
+      : "sidebarPanel.workspaceBackup.accessChanged") : status;
+    applyStoreUpdate({ apiTokenStatus: notice });
+    return notice();
+  }
+
   return {
+    getSessionVersion: () => sessionVersion,
     loadBackendHealth: async () => {
+      const session = sessionVersion;
       applyStoreUpdate({ loadingHealth: true });
 
       try {
         const health = await requestHealth();
+        if (session !== sessionVersion) return null;
         applyStoreUpdate({
           backendHealth: health,
+          healthRetry: null,
           healthError: ""
         });
         return health;
       } catch (error) {
+        if (session !== sessionVersion) return null;
         applyStoreUpdate({
           backendHealth: null,
+          healthRetry: retryAfterDeadline(error),
           healthError: resolveErrorMessage(error, "Unexpected backend health error")
         });
         return null;
       } finally {
-        applyStoreUpdate({ loadingHealth: false });
+        if (session === sessionVersion) applyStoreUpdate({ loadingHealth: false });
       }
     },
     loadBackendDiagnostics: async () => {
-      applyStoreUpdate({ loadingDiagnostics: true });
+      const session = sessionVersion;
+      const request = ++diagnosticsRequest;
+      const isCurrent = () => session === sessionVersion && request === diagnosticsRequest;
+      applyStoreUpdate({ loadingDiagnostics: true, ...refreshTokenStatus(checkingToken) });
 
       try {
         const diagnostics = await requestDiagnostics();
+        if (!isCurrent()) return null;
         applyStoreUpdate({
+          loadingDiagnostics: false,
           backendDiagnostics: diagnostics,
+          ...refreshTokenStatus(tokenAccessStatus(diagnostics)),
+          diagnosticsRetry: null,
           diagnosticsError: ""
         });
         return diagnostics;
       } catch (error) {
+        if (!isCurrent()) return null;
         applyStoreUpdate({
+          loadingDiagnostics: false,
           backendDiagnostics: null,
+          ...refreshTokenStatus(tokenAccessStatus(null)),
+          diagnosticsRetry: retryAfterDeadline(error),
           diagnosticsError: resolveErrorMessage(error, "Unexpected backend diagnostics error")
         });
         return null;
-      } finally {
-        applyStoreUpdate({ loadingDiagnostics: false });
       }
     },
     refreshBackendState: async (options = {}) => {
+      const session = sessionVersion;
       get().clearProjectError();
       const [health, diagnostics] = await Promise.all([
         get().loadBackendHealth(),
         get().loadBackendDiagnostics()
       ]);
 
-      if (health || diagnostics) {
+      if (session !== sessionVersion) return null;
+      if (options.includeProjects !== false && (health || diagnostics)) {
         const loaded = await get().refreshProjects();
+        if (session !== sessionVersion) return null;
         if (!loaded && options.suppressProjectErrors) {
           get().clearProjectError();
         }
       }
 
-      return diagnostics;
+      // A manual check can supersede these diagnostics while the catalog is loading.
+      return get().loadingDiagnostics ? null : get().backendDiagnostics;
     },
     updateApiTokenDraft: (value) => {
       applyStoreUpdate({ apiTokenDraft: value });
     },
-    saveRuntimeApiToken: async () => {
-      get().clearProjectError();
-      const normalizedToken = get().apiTokenDraft.trim();
-
-      if (!normalizedToken) {
-        return null;
-      }
-
-      setApiSessionToken(normalizedToken);
-      applyStoreUpdate({
-        apiTokenStatus: "Verifying token against backend diagnostics...",
-        apiTokenConfigured: hasApiSessionToken(),
-        apiTokenDraft: ""
-      });
-
-      const diagnostics = await get().refreshBackendState({ suppressProjectErrors: true });
-
-      if (!diagnostics) {
-        const message = "Token saved in this browser session, but backend access is still not confirmed.";
-        applyStoreUpdate({ apiTokenStatus: message });
-        return message;
-      }
-
-      if (!diagnostics.auth.enabled) {
-        const message = "Backend is open. A session token is not required for this runtime.";
-        applyStoreUpdate({ apiTokenStatus: message });
-        return message;
-      }
-
-      const message = diagnostics.auth.session_can_write
-        ? "Token accepted. Write-capable backend access is available in this browser session."
-        : "Token accepted, but this backend session remains read-only.";
-
-      applyStoreUpdate({ apiTokenStatus: message });
-      return message;
-    },
-    clearRuntimeApiToken: async () => {
-      get().clearProjectError();
-      clearApiSessionToken();
-      applyStoreUpdate({
-        apiTokenConfigured: false,
-        apiTokenDraft: ""
-      });
-      get().resetProjectSelection();
-      applyStoreUpdate({
-        savedProjects: []
-      });
-      const message = "Token cleared from this browser session.";
-      applyStoreUpdate({ apiTokenStatus: message });
-      await get().refreshBackendState({ suppressProjectErrors: true });
-      return message;
-    },
-
+    saveRuntimeApiToken: () => changeSession(get().apiTokenDraft.trim()),
+    clearRuntimeApiToken: () => changeSession(null)
   };
 }

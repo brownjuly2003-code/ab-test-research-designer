@@ -7,7 +7,7 @@ reduction may be negative when strata are unhelpful.
 """
 
 import sys
-from math import sqrt
+from math import erfc, inf, nextafter, sqrt, ulp
 from pathlib import Path
 
 import pytest
@@ -164,6 +164,52 @@ def test_significant_effect_is_flagged() -> None:
     assert combined is not None
     assert combined["is_significant"] is True
     assert combined["p_value"] < 0.05
+
+
+@pytest.mark.parametrize("direction", [-1.0, 1.0])
+def test_interval_matches_strict_two_sided_decision_at_threshold(direction: float) -> None:
+    z = 1.959963984540054
+    p_value = erfc(z / sqrt(2))
+    for alpha in [nextafter(p_value, 0), p_value, nextafter(p_value, inf)]:
+        result = stratification.combine_strata([{"n": 8, "delta": direction * z, "variance": 1}], alpha)
+        assert result is not None
+        endpoint = result["ci_lower"] if direction > 0 else -result["ci_upper"]
+        assert result["is_significant"] is (p_value < alpha)
+        assert (endpoint > 0) == (p_value < alpha)
+        assert (endpoint < 0) == (p_value > alpha)
+
+
+@pytest.mark.parametrize(("alpha", "critical"), [
+    (nextafter(1.0, 0.0), 1.3914582123358836e-16),
+    (1e-20, 9.33604484923406),
+    (ulp(0.0), 38.48540833556734),
+])
+def test_zero_effect_has_symmetric_interval_and_nominal_power(alpha: float, critical: float) -> None:
+    result = stratification.combine_strata([{"n": 8, "delta": 0, "variance": 1}], alpha)
+    assert result is not None
+    assert result["p_value"] == 1.0
+    assert result["power_achieved"] == alpha
+    assert result["ci_lower"] == -result["ci_upper"]
+    assert result["ci_upper"] == pytest.approx(critical, rel=2e-15, abs=0)
+
+
+def test_small_tail_preserves_subnormal_p_and_nonzero_power() -> None:
+    alpha = 1e-300
+    result = stratification.combine_strata([{"n": 8, "delta": 38.48, "variance": 1}], alpha)
+    assert result is not None
+    assert result["p_value"] == ulp(0.0)
+    weak = stratification.combine_strata([{"n": 8, "delta": 0.5, "variance": 1}], alpha)
+    assert weak is not None
+    critical = 37.06578788077213
+    power = (erfc((critical - 0.5) / sqrt(2)) + erfc((critical + 0.5) / sqrt(2))) / 2
+    assert weak["power_achieved"] == pytest.approx(power, rel=1e-12, abs=0)
+
+
+def test_both_rejection_tails_contribute_to_subnormal_power() -> None:
+    result = stratification.combine_strata([{"n": 8, "delta": 0.05, "variance": 1}], ulp(0.0))
+    assert result is not None
+    # SF(critical - 0.05) + SF(critical + 0.05) rounds once to three subnormal units.
+    assert result["power_achieved"] == 3 * ulp(0.0)
 
 
 # --- variance reduction reporting -----------------------------------------------------

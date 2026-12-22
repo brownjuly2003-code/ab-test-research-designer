@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 
 import "../i18n";
@@ -25,7 +25,7 @@ export default function ApiKeyManager() {
   const { t } = useTranslation();
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<Error | string>("");
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [actionKeyId, setActionKeyId] = useState<string | null>(null);
@@ -38,23 +38,36 @@ export default function ApiKeyManager() {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const openButtonRef = useRef<HTMLButtonElement | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const mounted = useRef(false);
+  const latestLoad = useRef(0);
 
-  async function loadKeys() {
+  const loadKeys = useCallback(async () => {
+    if (!mounted.current) return;
+    const request = ++latestLoad.current;
+    setLoading(true);
+    setError("");
     try {
-      setLoading(true);
-      setError("");
       const response = await listApiKeysRequest();
-      setKeys(Array.isArray(response.keys) ? response.keys : []);
+      if (request === latestLoad.current) {
+        setKeys(Array.isArray(response.keys) ? response.keys : []);
+      }
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : t("apiKeys.status.loadFailed"));
+      if (request === latestLoad.current) {
+        setError(loadError instanceof Error ? loadError : "apiKeys.status.loadFailed");
+      }
     } finally {
-      setLoading(false);
+      if (request === latestLoad.current) setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
+    mounted.current = true;
     void loadKeys();
-  }, []);
+    return () => {
+      mounted.current = false;
+      latestLoad.current += 1;
+    };
+  }, [loadKeys]);
 
   useEffect(() => {
     if (!createOpen) {
@@ -131,7 +144,7 @@ export default function ApiKeyManager() {
       setRateLimitWindowSeconds("");
       await loadKeys();
     } catch (createError) {
-      setError(createError instanceof Error ? createError.message : t("apiKeys.status.createFailed"));
+      setError(createError instanceof Error ? createError : "apiKeys.status.createFailed");
     } finally {
       setCreating(false);
     }
@@ -144,7 +157,7 @@ export default function ApiKeyManager() {
       await revokeApiKeyRequest(apiKeyId);
       await loadKeys();
     } catch (revokeError) {
-      setError(revokeError instanceof Error ? revokeError.message : t("apiKeys.status.revokeFailed"));
+      setError(revokeError instanceof Error ? revokeError : "apiKeys.status.revokeFailed");
     } finally {
       setActionKeyId(null);
     }
@@ -157,7 +170,7 @@ export default function ApiKeyManager() {
       await deleteApiKeyRequest(apiKeyId);
       await loadKeys();
     } catch (deleteError) {
-      setError(deleteError instanceof Error ? deleteError.message : t("apiKeys.status.deleteFailed"));
+      setError(deleteError instanceof Error ? deleteError : "apiKeys.status.deleteFailed");
     } finally {
       setActionKeyId(null);
     }
@@ -177,6 +190,7 @@ export default function ApiKeyManager() {
     }
   }
 
+  const errorMessage = error instanceof Error ? error.message : error ? t(error) : "";
   const notUsedYet = t("apiKeys.labels.notUsedYet");
 
   return (
@@ -196,7 +210,7 @@ export default function ApiKeyManager() {
             {t("apiKeys.actions.createNew")}
           </button>
         </div>
-        {error ? <div className="status">{error}</div> : null}
+        {errorMessage ? <div className="status">{errorMessage}</div> : null}
         {loading ? (
           <p className="muted">{t("apiKeys.loading")}</p>
         ) : keys.length > 0 ? (

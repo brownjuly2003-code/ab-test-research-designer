@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.middleware.base import RequestResponseEndpoint
@@ -26,8 +27,8 @@ from app.backend.app.http_utils import (
     build_auth_failure_response,
     build_error_response,
     extract_presented_token,
-    get_auth_mode,
     get_client_identifier,
+    get_effective_auth_mode,
     get_http_error_code,
     get_process_time_ms,
     get_request_body_limit,
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
 
 
 AuthScope = Literal["read", "write", "admin"]
+CORS_EXPOSE_HEADERS = ("Content-Disposition", "Retry-After")
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +285,13 @@ def register_http_runtime(
                 response.background = BackgroundTasks(tasks=[existing, audit_task])
 
         def finalize_response(response: Response) -> Response:
+            # Early rejections never reach the inner CORS middleware. Keep it
+            # inside this layer so preflights retain request IDs and timing.
+            origin = request.headers.get("origin")
+            if origin and (origin in settings.cors_origins or "*" in settings.cors_origins):
+                CORSMiddleware.allow_explicit_origin(response.headers, origin)
+                response.headers["Access-Control-Allow-Credentials"] = "true"
+                response.headers["Access-Control-Expose-Headers"] = ", ".join(CORS_EXPOSE_HEADERS)
             attach_pending_api_key_audit(response)
             return apply_standard_response_headers(
                 response,
@@ -322,11 +331,7 @@ def register_http_runtime(
                 path=request.url.path,
                 status_code=response.status_code,
                 process_time_ms=round(get_process_time_ms(request), 2),
-                auth_mode=get_auth_mode(
-                    settings.api_token,
-                    settings.readonly_api_token,
-                    repository.has_api_keys(),
-                ),
+                auth_mode=get_effective_auth_mode(settings, repository.has_api_keys()),
                 auth_scope=auth_scope,
                 error_code=resolved_error_code,
             )

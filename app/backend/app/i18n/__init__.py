@@ -23,19 +23,23 @@ def resolve_language(header_value: str | None) -> Language:
 
     ranked_languages: list[tuple[float, str]] = []
     for part in header_value.split(","):
-        candidate = part.strip()
-        if not candidate:
+        language_range, *parameters = part.split(";")
+        locale = language_range.strip().lower().replace("_", "-")
+        if not locale:
             continue
-        sections = [item.strip() for item in candidate.split(";") if item.strip()]
-        locale = sections[0].lower().replace("_", "-")
-        quality = 1.0
-        for section in sections[1:]:
-            if section.startswith("q="):
-                try:
-                    quality = float(section[2:])
-                except ValueError:
-                    quality = 1.0
-        ranked_languages.append((quality, locale))
+        quality = None
+        for parameter in parameters:
+            name, _, value = parameter.partition("=")
+            if name.strip().lower() != "q":
+                continue
+            # Accept the common shorthand ".8" as well as HTTP qvalues.
+            if quality is not None or not re.fullmatch(r"0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?|\.[0-9]{1,3}", value.strip()):
+                break
+            quality = float(value)
+            if quality == 0:
+                break
+        else:
+            ranked_languages.append((quality if quality is not None else 1.0, locale))
 
     ranked_languages.sort(key=lambda item: item[0], reverse=True)
     for _quality, locale in ranked_languages:

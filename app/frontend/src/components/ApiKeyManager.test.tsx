@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../lib/api", async (importOriginal) => {
@@ -14,16 +15,36 @@ vi.mock("../lib/api", async (importOriginal) => {
 });
 
 import ApiKeyManager from "./ApiKeyManager";
+import i18n from "../i18n";
 import {
   createApiKeyRequest,
   listApiKeysRequest,
-  revokeApiKeyRequest
+  revokeApiKeyRequest,
+  type ApiKeyRecord
 } from "../lib/api";
 import { changeValue, click, findButton, flushEffects, renderIntoDocument } from "../test/dom";
 
+const partnerKey = {
+  id: "key-4",
+  name: "Partner automation key",
+  scope: "read",
+  created_at: "2026-04-21T08:00:00Z",
+  last_used_at: null,
+  revoked_at: null,
+  rate_limit_requests: null,
+  rate_limit_window_seconds: null
+} satisfies ApiKeyRecord;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((complete, fail) => { resolve = complete; reject = fail; });
+  return { promise, resolve, reject };
+}
+
 describe("ApiKeyManager", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
   });
 
   afterEach(() => {
@@ -133,6 +154,75 @@ describe("ApiKeyManager", () => {
       expect(view.container.textContent).toContain("Partner write key");
     } finally {
       await view.unmount();
+    }
+  });
+
+  it.each(["empty list", "failure"])("preserves a newly created key when the initial list returns %s last", async (outcome) => {
+    const initial = deferred<Awaited<ReturnType<typeof listApiKeysRequest>>>();
+    vi.mocked(listApiKeysRequest)
+      .mockReturnValueOnce(initial.promise)
+      .mockResolvedValueOnce({ keys: [partnerKey], total: 1 });
+    vi.mocked(createApiKeyRequest).mockResolvedValue({ ...partnerKey, plaintext_key: "test-plaintext" });
+
+    const view = await renderIntoDocument(<ApiKeyManager />);
+    try {
+      await click(findButton(view.container, "Create new"));
+      await changeValue(view.container.querySelector<HTMLInputElement>("#api-key-name")!, partnerKey.name);
+      await click(findButton(view.container, "Create key"));
+      await flushEffects();
+      expect(view.container.querySelector("h4")?.textContent).toBe(partnerKey.name);
+
+      if (outcome === "failure") initial.reject(new Error("Initial list failed"));
+      else initial.resolve({ keys: [], total: 0 });
+      await flushEffects();
+      expect(view.container.querySelector("h4")?.textContent).toBe(partnerKey.name);
+      expect(view.container.textContent).not.toContain("Initial list failed");
+      expect(listApiKeysRequest).toHaveBeenCalledTimes(2);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("does not reload API keys when a mutation from a closed manager completes", async () => {
+    const revoked = deferred<Awaited<ReturnType<typeof revokeApiKeyRequest>>>();
+    vi.mocked(listApiKeysRequest)
+      .mockResolvedValueOnce({ keys: [partnerKey], total: 1 })
+      .mockResolvedValue({ keys: [], total: 0 });
+    vi.mocked(revokeApiKeyRequest).mockReturnValueOnce(revoked.promise);
+
+    const view = await renderIntoDocument(<ApiKeyManager />);
+    try {
+      await click(findButton(view.container, "Revoke"));
+      expect(revokeApiKeyRequest).toHaveBeenCalledWith(partnerKey.id);
+      await view.rerender(<></>);
+      await view.rerender(<ApiKeyManager />);
+      expect(listApiKeysRequest).toHaveBeenCalledTimes(2);
+
+      revoked.resolve({ ...partnerKey, revoked_at: "2026-04-21T08:20:00Z" });
+      await flushEffects();
+      expect(listApiKeysRequest).toHaveBeenCalledTimes(2);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("translates the list fallback after a locale change without loading again", async () => {
+    const initial = deferred<Awaited<ReturnType<typeof listApiKeysRequest>>>();
+    vi.mocked(listApiKeysRequest).mockReturnValueOnce(initial.promise);
+    await i18n.changeLanguage("en");
+
+    const view = await renderIntoDocument(<ApiKeyManager />);
+    try {
+      initial.reject(null);
+      await flushEffects();
+      expect(view.container.textContent).toContain("API key list unavailable.");
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      expect(view.container.textContent).toContain(i18n.t("apiKeys.status.loadFailed"));
+      expect(view.container.textContent).not.toContain("API key list unavailable.");
+      expect(listApiKeysRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      await view.unmount();
+      await i18n.changeLanguage("en");
     }
   });
 

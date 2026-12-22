@@ -62,9 +62,8 @@ ATTRIBUTION_HORIZON_DAYS = 14.0
 BOT_CONVERSION_EVENT_THRESHOLD = 100
 
 # Upper bound on the number of raw per-unit values accepted per arm by the post-hoc Mann–Whitney
-# (rank-sum) analyzer. The Hodges–Lehmann confidence interval materializes all n_c·n_t pairwise
-# differences, so this cap bounds that O(n_c·n_t) work; 1000 per arm (<= 1e6 pairs) is generous for a
-# manual paste-in analyzer, and large live datasets belong to the streaming path, not this endpoint.
+# (rank-sum) analyzer. This bounds the Hodges–Lehmann order statistics to at most a million
+# pairwise differences. Large live datasets use the streaming path.
 MAX_OBSERVED_SAMPLE_SIZE = 1000
 
 # Upper bound on each dimension (rows = groups, columns = outcome levels) of the contingency table
@@ -91,9 +90,11 @@ DEFAULT_CORS_HEADERS = ("Accept", "Content-Type")
 # Minimum Bayesian P(treatment > control) required to call a positive, frequentist-significant
 # result a "ship". 0.95 mirrors the default 95% credibility the planner uses elsewhere.
 DECISION_SHIP_PROBABILITY = 0.95
+# Set the smaller tail directly. Subtracting 0.99 from one would admit values above 1%.
+DECISION_STRONG_LOSS_PROBABILITY = 0.01
 # At or above this P(B>A) — or once a sequential design has run its full course — a verdict is
 # reported with "high" confidence rather than "medium".
-DECISION_STRONG_PROBABILITY = 0.99
+DECISION_STRONG_PROBABILITY = 1 - DECISION_STRONG_LOSS_PROBABILITY
 # Information fraction at/after which a group-sequential design is treated as complete (it has
 # accrued its planned sample size, so a still-inconclusive result reads as "no detectable effect"
 # rather than "keep collecting").

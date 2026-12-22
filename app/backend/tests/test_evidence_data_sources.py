@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import duckdb
 import psycopg
 import pytest
+import yaml
 from psycopg import sql
 
 from app.backend.app.evidence.data_sources import (
@@ -19,6 +22,7 @@ from app.backend.app.evidence.data_sources import (
     QueryExecutionError,
     QueryTimeoutError,
 )
+from app.backend.tests.postgres_fixtures import isolated_postgres
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "evidence" / "cross_engine.csv"
 POSTGRES_DSN_ENV = "AB_TEST_EVIDENCE_POSTGRES_DSN"
@@ -208,11 +212,20 @@ def test_duckdb_timeout_survives_an_interrupt_the_engine_never_saw(
     assert swallowed == [True]
 
 
-def test_cross_engine_fixture_matches_and_postgres_is_server_read_only() -> None:
+@pytest.fixture
+def evidence_postgres_dsn() -> Iterator[str]:
+    if os.environ.get("AB_TEST_POSTGRES_BIN"):
+        with isolated_postgres() as url:
+            yield url
+        return
     dsn = os.environ.get(POSTGRES_DSN_ENV)
     if not dsn:
-        pytest.skip(f"{POSTGRES_DSN_ENV} is required for the real PostgreSQL gate")
+        pytest.skip(f"Set AB_TEST_POSTGRES_BIN or {POSTGRES_DSN_ENV} for the real PostgreSQL gate")
+    yield dsn
 
+
+def test_cross_engine_fixture_matches_and_postgres_is_server_read_only(evidence_postgres_dsn: str) -> None:
+    dsn = evidence_postgres_dsn
     relation = f"evidence_fixture_{uuid4().hex[:12]}"
     identifier = sql.Identifier(relation)
     with psycopg.connect(dsn, autocommit=True) as connection:
@@ -292,3 +305,18 @@ def test_cross_engine_fixture_matches_and_postgres_is_server_read_only() -> None
     finally:
         with psycopg.connect(dsn, autocommit=True) as connection:
             connection.execute(sql.SQL("DROP TABLE {}").format(identifier))
+
+
+def test_ci_runs_cross_engine_comparison_on_the_postgres_service() -> None:
+    workflow_path = Path(__file__).resolve().parents[3] / ".github" / "workflows" / "test.yml"
+    workflow = yaml.load(workflow_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    job = workflow["jobs"]["verify-postgres"]
+    assert "postgres" in job["services"]
+    assert urlsplit(job["env"]["AB_DATABASE_URL"]).hostname in {"localhost", "127.0.0.1"}
+
+    comparison = test_cross_engine_fixture_matches_and_postgres_is_server_read_only
+    target = f"app/backend/tests/{Path(__file__).name}::{comparison.__name__}"
+    steps = [step for step in job["steps"] if target in step.get("run", "").split()]
+    assert len(steps) == 1
+    assert "pytest" in steps[0]["run"].split()
+    assert steps[0]["env"][POSTGRES_DSN_ENV] == "${{ env.AB_DATABASE_URL }}"

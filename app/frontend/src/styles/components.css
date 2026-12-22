@@ -170,6 +170,7 @@ select {
 
 .status {
   background: var(--color-warning-light);
+  overflow-wrap: anywhere;
 }
 
 .callout {

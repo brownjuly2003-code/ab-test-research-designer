@@ -1,4 +1,5 @@
 import type { CSSProperties } from "react";
+import { useTranslation } from "react-i18next";
 import {
   CartesianGrid,
   Line,
@@ -11,19 +12,24 @@ import {
 } from "recharts";
 
 import type { SensitivityCell } from "../lib/generated/api-contract";
+import { formatCurveSampleSize, formatMde, formatSensitivityNumber } from "../lib/formatNumber";
+
+export type ComparisonCurveSeries = {
+  id: string;
+  label: string;
+  cells: SensitivityCell[];
+  currentPower: number;
+  metricType: "binary" | "continuous";
+  sampleSizeUnit: string;
+};
 
 type PowerCurveChartProps = {
   cells?: SensitivityCell[];
   currentMde?: number;
   currentPower?: number;
   metricType?: "binary" | "continuous";
-  series?: Array<{
-    id: string;
-    label: string;
-    cells: SensitivityCell[];
-    currentPower: number;
-    metricType: "binary" | "continuous";
-  }>;
+  sampleSizeUnit?: string;
+  series?: ComparisonCurveSeries[];
 };
 
 type ChartRow = {
@@ -62,22 +68,11 @@ const tooltipRowStyle: CSSProperties = {
 };
 
 function buildPowerKey(power: number): string {
-  return `power_${power.toFixed(2).replace(".", "_")}`;
+  return `power_${String(power).replace(".", "_")}`;
 }
 
 function buildSampleKey(power: number): string {
-  return `sample_${power.toFixed(2).replace(".", "_")}`;
-}
-
-function formatCompactNumber(value: number): string {
-  return new Intl.NumberFormat(undefined, {
-    maximumFractionDigits: value >= 100 ? 0 : 2
-  }).format(value);
-}
-
-function formatMde(value: number, metricType: "binary" | "continuous"): string {
-  const suffix = metricType === "binary" ? "%" : "";
-  return `${formatCompactNumber(value)}${suffix}`;
+  return `sample_${String(power).replace(".", "_")}`;
 }
 
 function buildChartData(cells: SensitivityCell[]): { data: ChartRow[]; powerLevels: number[] } {
@@ -99,28 +94,20 @@ function buildChartData(cells: SensitivityCell[]): { data: ChartRow[]; powerLeve
 
 function buildComparisonSeriesData(
   series: NonNullable<PowerCurveChartProps["series"]>
-): Array<{ mde: number; [key: string]: number }> {
-  const rows = new Map<number, { mde: number; [key: string]: number }>();
-  const mdeValues = Array.from(
-    new Set(
-      series.flatMap((item) => item.cells.map((cell) => cell.mde))
-    )
-  ).sort((left, right) => left - right);
-
-  for (const mde of mdeValues) {
-    rows.set(mde, { mde });
-  }
-
-  for (const item of series) {
+): ChartRow[] {
+  const rows = new Map<number, ChartRow>();
+  for (const [index, item] of series.entries()) {
     for (const cell of item.cells) {
-      if (Math.abs(cell.power - item.currentPower) >= 0.0001) {
+      if (cell.power !== item.currentPower) {
         continue;
       }
-      rows.get(cell.mde)![`series_${item.id}`] = cell.sample_size_per_variant;
+      const row = rows.get(cell.mde) ?? { mde: cell.mde };
+      row[`series_${index}`] = cell.sample_size_per_variant;
+      rows.set(cell.mde, row);
     }
   }
 
-  return Array.from(rows.values());
+  return Array.from(rows.values()).sort((left, right) => left.mde - right.mde);
 }
 
 function CustomTooltip({
@@ -128,14 +115,17 @@ function CustomTooltip({
   payload,
   label,
   powerLevels,
-  metricType
+  metricType,
+  sampleSizeUnit
 }: {
   active?: boolean;
   payload?: Array<{ payload?: ChartRow }>;
   label?: number | string;
   powerLevels: number[];
   metricType: "binary" | "continuous";
+  sampleSizeUnit: string;
 }) {
+  const { t } = useTranslation();
   if (!active || !payload?.length || typeof label !== "number") {
     return null;
   }
@@ -158,9 +148,9 @@ function CustomTooltip({
           return (
             <div key={power} style={tooltipRowStyle}>
               <span style={{ color: powerColors[index % powerColors.length] }}>
-                {(power * 100).toFixed(0)}% power
+                {t("results.sensitivityOverview.cards.powerMeta", { power: formatSensitivityNumber(power, "percent") })}
               </span>
-              <span>{formatCompactNumber(sampleSize)} users / variant</span>
+              <span>{formatCurveSampleSize(sampleSize)} {sampleSizeUnit}</span>
             </div>
           );
         })}
@@ -174,10 +164,13 @@ export default function PowerCurveChart({
   currentMde,
   currentPower,
   metricType,
+  sampleSizeUnit = "users / variant",
   series
 }: PowerCurveChartProps) {
+  const { t } = useTranslation();
   if (series?.length) {
     const data = buildComparisonSeriesData(series);
+    const formatAxisMde = (value: number) => formatMde(value, series[0].metricType);
 
     return (
       <div style={{ display: "grid", gap: 12 }}>
@@ -202,25 +195,28 @@ export default function PowerCurveChart({
               <CartesianGrid strokeDasharray="3 3" stroke="var(--color-border)" />
               <XAxis
                 dataKey="mde"
-                tickFormatter={(value: number) => formatCompactNumber(value)}
+                type="number"
+                domain={["dataMin", "dataMax"]}
+                tickFormatter={formatAxisMde}
                 stroke="var(--color-text-secondary)"
               />
               <YAxis
-                tickFormatter={(value: number) => formatCompactNumber(value)}
+                tickFormatter={formatCurveSampleSize}
                 stroke="var(--color-text-secondary)"
               />
               <Tooltip
-                formatter={((value: number) => `${formatCompactNumber(value)} users / variant`) as never}
-                labelFormatter={((value: number) => `MDE: ${formatCompactNumber(value)}`) as never}
+                labelFormatter={((value: number) => `MDE: ${formatAxisMde(value)}`) as never}
               />
               {series.map((item, index) => (
                 <Line
                   key={item.id}
                   type="monotone"
-                  dataKey={`series_${item.id}`}
+                  dataKey={`series_${index}`}
                   name={item.label}
+                  formatter={value => typeof value === "number" ? `${formatCurveSampleSize(value)} ${item.sampleSizeUnit}` : value}
                   stroke={powerColors[index % powerColors.length]}
-                  dot={false}
+                  connectNulls
+                  dot={{ r: 3 }}
                   strokeWidth={2}
                   isAnimationActive={false}
                 />
@@ -247,11 +243,15 @@ export default function PowerCurveChart({
           <CartesianGrid strokeDasharray="3 3" stroke="var(--color-border)" />
           <XAxis
             dataKey="mde"
+            type="number"
+            domain={["dataMin", "dataMax"]}
+            niceTicks="none"
+            ticks={data.map((row) => row.mde)}
             tickFormatter={(value: number) => formatMde(value, metricType)}
             stroke="var(--color-text-secondary)"
           />
           <YAxis
-            tickFormatter={(value: number) => `${(value * 100).toFixed(0)}%`}
+            tickFormatter={(value: number) => formatSensitivityNumber(value, "percent")}
             domain={[0.5, 1]}
             stroke="var(--color-text-secondary)"
           />
@@ -260,17 +260,21 @@ export default function PowerCurveChart({
               <CustomTooltip
                 powerLevels={powerLevels}
                 metricType={metricType}
+                sampleSizeUnit={sampleSizeUnit}
               />
             }
           />
           <ReferenceLine
-            y={0.8}
+            y={currentPower}
             strokeDasharray="4 4"
             stroke="var(--color-warning)"
-            label={{ value: "80% target", fill: "var(--color-text-secondary)", fontSize: 12 }}
+            label={{
+              value: t("results.decision.policyPlannedPower", { power: formatSensitivityNumber(currentPower, "percent") }),
+              position: currentPower > 0.75 ? "insideTopRight" : "insideBottomRight",
+              fill: "var(--color-text-secondary)", fontSize: 12
+            }}
           />
           <ReferenceLine x={currentMde} stroke="var(--color-primary)" strokeDasharray="4 4" />
-          <ReferenceLine y={currentPower} stroke="var(--color-border-strong)" strokeDasharray="2 6" />
           {powerLevels.map((power, index) => (
             <Line
               key={power}

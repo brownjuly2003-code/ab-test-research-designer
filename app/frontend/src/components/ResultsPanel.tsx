@@ -1,13 +1,18 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
+import { useRetryMessage } from "../hooks/useRetryMessage";
+import { downloadFilename } from "../lib/api";
+import { retryAfterDeadline, type RetryDeadline } from "../lib/api/client";
 import type { ExportFormat, ResultsAnalysisResponse } from "../lib/experiment";
 import { apiUrl } from "../lib/experiment";
 import { formatLocalizedTimestamp } from "../lib/formatDate";
+import { formatSensitivityNumber } from "../lib/formatNumber";
 import { useAnalysisStore } from "../stores/analysisStore";
 import { useDraftStore } from "../stores/draftStore";
 import { useProjectStore } from "../stores/projectStore";
 import Accordion from "./Accordion";
+import { lazyPanel } from "./PanelRecovery";
 import ResultsSkeleton from "./ResultsSkeleton";
 import styles from "./ResultsPanel.module.css";
 import AiAdviceSection from "./results/AiAdviceSection";
@@ -28,11 +33,9 @@ import SequentialDesignSection from "./results/SequentialDesignSection";
 import SrmCheckSection from "./results/SrmCheckSection";
 import WarningsSection from "./results/WarningsSection";
 import type { SensitivityResponse } from "../lib/generated/api-contract";
-import { buildApiRequestHeaders } from "./results/resultsShared";
-import { buildSensitivityPayload, fetchSensitivityData, isAbortError } from "./results/sensitivityShared";
+import { buildApiRequestHeaders, requestExperimentResult } from "./results/resultsShared";
+import { buildSensitivityPayload, fetchSensitivityData } from "./results/sensitivityShared";
 import { usePostHocResults } from "./results/usePostHocResults";
-
-type ResultsPanelProps = { onExportReport?: (format: ExportFormat) => void; readonly [key: string]: unknown };
 
 // The four experiment-lifecycle stages the flat accordion list is grouped into (audit §6.2).
 type StageKey = "planning" | "posthoc" | "execution" | "decision";
@@ -40,23 +43,18 @@ type StageKey = "planning" | "posthoc" | "execution" | "decision";
 // so a Decision block surfaced to the top still reads as the final stage, not "step 1".
 const STAGE_ORDINAL: Record<StageKey, number> = { planning: 1, posthoc: 2, execution: 3, decision: 4 };
 
-// Code-split the omnibus analyzer into its own async chunk (like ComparisonDashboard / PosteriorPlot)
-// so it stays out of the main bundle, keeping index.js under the 500 kB chunkSizeWarningLimit.
-const OmnibusResultsSection = lazy(() => import("./results/OmnibusResultsSection"));
-// The survival section pulls in recharts for the Kaplan–Meier curve; code-split it into its own async
-// chunk for the same reason (keep recharts out of the main bundle).
-const SurvivalResultsSection = lazy(() => import("./results/SurvivalResultsSection"));
-// The remaining manual post-hoc analyzers are individually light, but the main bundle sits right at
-// the 500 kB warning limit (it crossed it when the survival section's accordion landed), so they are
-// code-split the same way — they only load when a user actually opens a post-hoc form.
-const RatioResultsSection = lazy(() => import("./results/RatioResultsSection"));
-const CategoricalResultsSection = lazy(() => import("./results/CategoricalResultsSection"));
-const PairedResultsSection = lazy(() => import("./results/PairedResultsSection"));
+// These analyzers first load when opened. A failed download must leave sibling forms intact.
+const OmnibusResultsSection = lazyPanel(() => import("./results/OmnibusResultsSection"));
+const SurvivalResultsSection = lazyPanel(() => import("./results/SurvivalResultsSection"));
+const RatioResultsSection = lazyPanel(() => import("./results/RatioResultsSection"));
+const CategoricalResultsSection = lazyPanel(() => import("./results/CategoricalResultsSection"));
+const PairedResultsSection = lazyPanel(() => import("./results/PairedResultsSection"));
 
-export default function ResultsPanel(_props: ResultsPanelProps) {
+export default function ResultsPanel() {
   const { t } = useTranslation();
   const analysis = useAnalysisStore();
   const project = useProjectStore();
+  const error = analysis.formatError?.() ?? (analysis.analysisError || project.projectError);
   const analysisMode = useDraftStore((state) => state.draft.constraints.analysis_mode ?? "frequentist");
   const displayedAnalysis = project.selectedHistoryRun?.analysis ?? analysis.analysisResult;
   const warnings = displayedAnalysis?.calculations.warnings ?? [];
@@ -70,112 +68,109 @@ export default function ResultsPanel(_props: ResultsPanelProps) {
   const warningBadgeColor = warnings.some((item) => item.severity === "high") ? "danger" : warnings.some((item) => item.severity === "medium") ? "warn" : "accent";
   const [sensitivityData, setSensitivityData] = useState<SensitivityResponse | null>(null);
   const [sensitivityLoading, setSensitivityLoading] = useState(false);
-  const [sensitivityError, setSensitivityError] = useState("");
+  const [sensitivityFailure, setSensitivityFailure] = useState<{ retry: () => void; deadline: RetryDeadline | null } | null>(null);
+  const sensitivityWait = useRetryMessage(sensitivityFailure?.deadline ?? null);
   const postHoc = usePostHocResults(analysis.isAnalyzing ? null : displayedAnalysis, project.activeProjectId, project.selectedHistoryRun?.id, project.isSavingProject);
-  const [standaloneExporting, setStandaloneExporting] = useState(false);
-  const [standaloneExportError, setStandaloneExportError] = useState("");
+  const [standaloneExport, setStandaloneExport] = useState({ revision: postHoc.revision, pending: false, error: "" });
+  const standaloneExporting = standaloneExport.revision === postHoc.revision && standaloneExport.pending;
+  const standaloneExportError = standaloneExport.revision === postHoc.revision ? standaloneExport.error : "";
   const [hasLiveData, setHasLiveData] = useState(false);
-  const exportProjectId = project.selectedHistoryRun?.project_id ?? analysis.resultsProjectId ?? project.activeProjectId;
-  const experimentId = project.selectedHistoryRun?.project_id ?? analysis.resultsProjectId ?? project.activeProjectId ?? null;
-  const linkedRunId =
-    project.selectedHistoryRun?.id ??
-    analysis.resultsAnalysisRunId ??
-    (project.activeProjectId === exportProjectId ? project.activeProject?.last_analysis_run_id ?? null : null);
-  const canExportPdf = Boolean(exportProjectId && linkedRunId);
+  const [probingLiveStats, setProbingLiveStats] = useState(false);
+  const exportProjectId = project.selectedHistoryRun?.project_id ?? analysis.resultsProjectId;
+  const linkedRunId = project.selectedHistoryRun?.id ?? analysis.resultsAnalysisRunId;
+  const experimentId = exportProjectId ?? project.activeProjectId;
+  const canExportSavedReport = Boolean(exportProjectId && linkedRunId);
 
   useEffect(() => {
-    if (!displayedAnalysis?.report || project.selectedHistoryRun) {
-      setSensitivityData(null);
-      setSensitivityLoading(false);
-      setSensitivityError(displayedAnalysis?.report && project.selectedHistoryRun ? t("results.panel.sensitivityUnavailableHistorical") : "");
-      return;
-    }
-    const payload = buildSensitivityPayload(displayedAnalysis, useDraftStore.getState().draft.metrics);
-    if (!payload) {
-      setSensitivityData(null);
-      setSensitivityLoading(false);
-      setSensitivityError(t("results.panel.sensitivityUnavailableCurrentDraft"));
-      return;
-    }
-    const controller = new AbortController();
     setSensitivityData(null);
-    setSensitivityLoading(true);
-    setSensitivityError("");
-    fetchSensitivityData(payload, controller.signal).then(setSensitivityData).catch((error) => {
-      if (!isAbortError(error)) setSensitivityError(error instanceof Error ? error.message : t("results.panel.sensitivityUnavailable"));
-    }).finally(() => {
-      if (!controller.signal.aborted) setSensitivityLoading(false);
-    });
+    setSensitivityFailure(null);
+    setSensitivityLoading(false);
+    if (!displayedAnalysis?.report) return;
+    const draftMetrics = project.selectedHistoryRun ? undefined : useDraftStore.getState().draft.metrics;
+    const payload = buildSensitivityPayload(displayedAnalysis, draftMetrics);
+    if (!payload) return;
+    const controller = new AbortController();
+    // A retry belongs to the displayed run, even if draft inputs or the UI language change.
+    const load = async () => {
+      setSensitivityLoading(true);
+      setSensitivityFailure(null);
+      try {
+        const data = await fetchSensitivityData(payload, controller.signal);
+        if (!controller.signal.aborted) setSensitivityData(data);
+      } catch (error) {
+        if (!controller.signal.aborted) setSensitivityFailure({ retry: load, deadline: retryAfterDeadline(error) });
+      } finally {
+        if (!controller.signal.aborted) setSensitivityLoading(false);
+      }
+    };
+    void load();
     return () => controller.abort();
-  }, [displayedAnalysis, project.selectedHistoryRun, t]);
+  }, [displayedAnalysis, project.selectedHistoryRun]);
 
-  // Lightweight probe that only decides the stage order: does this experiment have live
-  // execution data? If so we lead with the Decision readout instead of burying it under the
-  // planning sections. Sections keep their own on-demand fetch; this is abortable and stays
-  // silent on error (an anonymous/unsaved run simply keeps the default planning-first order).
+  // The probe only decides stage order. Check the deadline on a new report, never retry on expiry.
   useEffect(() => {
-    if (!displayedAnalysis?.report || !experimentId) {
-      setHasLiveData(false);
+    setHasLiveData(false);
+    const { resultRetry, deferResult } = useAnalysisStore.getState();
+    if (!displayedAnalysis?.report || !experimentId || (resultRetry["live-stats"]?.at ?? 0) > Date.now()) {
+      setProbingLiveStats(false);
       return;
     }
     const controller = new AbortController();
-    setHasLiveData(false);
-    fetch(apiUrl(`/api/v1/experiments/${encodeURIComponent(experimentId)}/live-stats`), {
-      method: "GET",
-      headers: buildApiRequestHeaders(),
-      signal: controller.signal
-    })
-      .then((response) => (response.ok ? response.json() : null))
+    setProbingLiveStats(true);
+    requestExperimentResult(experimentId, "live-stats", controller.signal)
       .then((body) => {
-        if (body && typeof body.exposures_total === "number") {
-          setHasLiveData(body.exposures_total > 0);
-        }
+        if (controller.signal.aborted || !body || (body.experiment_id != null && body.experiment_id !== experimentId)) return;
+        setHasLiveData(Number.isInteger(body.exposures_total) && body.exposures_total > 0);
       })
-      .catch(() => {
-        /* absence of live data just keeps the default planning-first order */
+      .catch((error) => {
+        if (!controller.signal.aborted) deferResult("live-stats", error);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setProbingLiveStats(false);
       });
     return () => controller.abort();
   }, [displayedAnalysis, experimentId]);
 
-  async function handleExportReport(format: "markdown" | "html") {
+  async function handleExport(format: ExportFormat | "csv" | "xlsx") {
     if (!project.canUseCompute) return analysis.showError(project.backendMutationMessage || t("results.panel.backendReadOnly"), "warning");
-    if (!displayedAnalysis?.report) return analysis.showError(t("results.panel.runAnalysisBeforeExportingReport"), "info");
-    analysis.clearFeedback();
-    const message = await project.exportReport(displayedAnalysis.report, format, exportProjectId, linkedRunId);
-    if (message) analysis.showStatus(message, "success");
-  }
-
-  async function handleExportPdf() {
-    if (!project.canUseCompute) return analysis.showError(project.backendMutationMessage || t("results.panel.backendReadOnly"), "warning");
-    if (!displayedAnalysis?.report) return analysis.showError(t("results.panel.runAnalysisBeforeExportingReport"), "info");
-    if (!exportProjectId || !linkedRunId) return analysis.showError(t("results.panel.saveProjectBeforePdf"), "info");
-    analysis.clearFeedback();
-    const message = await project.exportProjectPdf(exportProjectId, linkedRunId);
-    if (message) analysis.showStatus(message, "success");
-  }
-
-  async function handleExportProjectData(format: "csv" | "xlsx") {
-    if (!project.canUseCompute) return analysis.showError(project.backendMutationMessage || t("results.panel.backendReadOnly"), "warning");
-    if (!displayedAnalysis?.report) return analysis.showError(t("results.panel.runAnalysisBeforeExportingProjectData"), "info");
-    if (!exportProjectId) return analysis.showError(t("results.panel.saveProjectBeforeProjectData"), "info");
-    analysis.clearFeedback();
-    const message = await project.exportProjectData(exportProjectId, format);
+    if (!displayedAnalysis?.report) {
+      const data = format === "csv" || format === "xlsx";
+      return analysis.showError(t(data ? "results.panel.runAnalysisBeforeExportingProjectData" : "results.panel.runAnalysisBeforeExportingReport"), "info");
+    }
+    let message;
+    if (format === "markdown" || format === "html") {
+      analysis.clearFeedback();
+      message = await project.exportReport(displayedAnalysis.report, format, exportProjectId, linkedRunId);
+    } else {
+      if (!exportProjectId || !linkedRunId) return analysis.showError(t("results.panel.saveSnapshotBeforeExport"), "info");
+      analysis.clearFeedback();
+      message = format === "pdf"
+        ? await project.exportProjectPdf(exportProjectId, linkedRunId)
+        : await project.exportProjectData(exportProjectId, format, linkedRunId);
+    }
     if (message) analysis.showStatus(message, "success");
   }
 
   async function handleExportStandalone() {
-    if (!displayedAnalysis?.report) return setStandaloneExportError(t("results.panel.runAnalysisBeforeStandaloneExport"));
-    setStandaloneExporting(true);
-    setStandaloneExportError("");
+    const revision = postHoc.revision;
+    if (!displayedAnalysis?.report) {
+      setStandaloneExport({ revision, pending: false, error: t("results.panel.runAnalysisBeforeStandaloneExport") });
+      return;
+    }
+    const request = { revision, pending: true, error: "" };
+    setStandaloneExport(request);
+    let errorMessage = "";
     try {
       const draft = useDraftStore.getState().draft;
+      const projectName = project.selectedHistoryRun ? project.activeProject?.project_name : draft.project.project_name;
       const response = await fetch(apiUrl("/api/v1/export/html-standalone"), {
         method: "POST",
         headers: buildApiRequestHeaders(),
         body: JSON.stringify({
-          project_name: project.activeProject?.project_name || draft.project.project_name || "AB Test Research Designer",
+          project_name: projectName || "AB Test Research Designer",
           hypothesis: project.selectedHistoryRun ? null : draft.hypothesis.hypothesis_statement || draft.hypothesis.change_description || null,
           calculation: displayedAnalysis.calculations,
+          report_calculations: displayedAnalysis.report.calculations,
           design: displayedAnalysis.report.experiment_design,
           ai_advice: displayedAnalysis.advice,
           sensitivity: sensitivityData,
@@ -188,7 +183,7 @@ export default function ResultsPanel(_props: ResultsPanelProps) {
       }
       const blob = await response.blob();
       const objectUrl = window.URL.createObjectURL(blob);
-      const filename = /filename="([^"]+)"/i.exec(response.headers.get("content-disposition") ?? "")?.[1] ?? "ab-test-report.html";
+      const filename = downloadFilename(response.headers, "ab-test-report.html");
       const anchor = document.createElement("a");
       anchor.href = objectUrl;
       anchor.download = filename;
@@ -197,9 +192,9 @@ export default function ResultsPanel(_props: ResultsPanelProps) {
       anchor.remove();
       window.URL.revokeObjectURL(objectUrl);
     } catch (error) {
-      setStandaloneExportError(error instanceof Error ? error.message : t("results.panel.standaloneExportFailed"));
+      errorMessage = error instanceof Error ? error.message : t("results.panel.standaloneExportFailed");
     } finally {
-      setStandaloneExporting(false);
+      setStandaloneExport(current => current === request ? { revision, pending: false, error: errorMessage } : current);
     }
   }
 
@@ -231,15 +226,28 @@ export default function ResultsPanel(_props: ResultsPanelProps) {
       : { badge: t("results.panel.badges.review"), badgeColor: "warn" as const };
   }
 
+  const loadingResults = <p className="status" role="status">{t("app.loadingResults")}</p>;
+  const sensitivityProps = {
+    sensitivityData,
+    sensitivityLoading,
+    sensitivityUnavailableMessage: sensitivityFailure ? (
+      <>
+        <span role="status">{sensitivityWait || t("results.panel.sensitivityUnavailable")}</span>{" "}
+        <button type="button" className="btn secondary" disabled={!!sensitivityWait} onClick={sensitivityFailure.retry}>
+          {t("errorBoundary.retry")}
+        </button>
+      </>
+    ) : t(project.selectedHistoryRun ? "results.panel.sensitivityUnavailableHistorical" : "results.panel.sensitivityUnavailableCurrentDraft")
+  };
   const stageContent: Record<StageKey, ReactNode> = {
     planning: (
       <>
         <Accordion title={t("results.panel.accordion.experimentDesign")} badge={t("results.panel.variantsCount", { count: variantCount })}><ExperimentDesignSection /></Accordion>
         <Accordion title={t("results.panel.accordion.metricsPlan")} badge={t("results.panel.metricsCount", { count: metricsCount })}><MetricsPlanSection /></Accordion>
-        <Accordion title={t("results.panel.accordion.sensitivity")} badge={t("results.panel.variantsCount", { count: variantCount })} defaultOpen><SensitivitySection sensitivityData={sensitivityData} sensitivityLoading={sensitivityLoading} sensitivityUnavailableMessage={sensitivityError || t("results.panel.sensitivityUnavailableForConfiguration")} standaloneExporting={standaloneExporting} standaloneExportError={standaloneExportError} canExportPdf={canExportPdf} onExportReport={handleExportReport} onExportPdf={() => void handleExportPdf()} onExportProjectData={(format) => void handleExportProjectData(format)} onExportStandalone={() => void handleExportStandalone()} /></Accordion>
-        <Accordion title={t("results.panel.accordion.powerCurve")} badge={sensitivityData?.cells?.length ? t("results.panel.cellsCount", { count: sensitivityData.cells.length }) : t("results.panel.badges.pending")}><PowerCurveSection sensitivityData={sensitivityData} sensitivityLoading={sensitivityLoading} sensitivityUnavailableMessage={sensitivityError || t("results.panel.sensitivityUnavailableForConfiguration")} /></Accordion>
-        <Accordion title={t("results.panel.accordion.sequentialDesign")} badge={t("results.panel.looksCount", { count: displayedAnalysis?.calculations.sequential_boundaries?.length ?? 0 })}><SequentialDesignSection /></Accordion>
-        {showBayesianPosterior ? <Accordion title={t("results.panel.accordion.bayesianPosterior")} badge={displayedAnalysis?.calculations.bayesian_credibility != null ? t("results.panel.credibilityInterval", { percent: Math.round(displayedAnalysis.calculations.bayesian_credibility * 100) }) : t("results.panel.badges.planning")}><BayesianSection /></Accordion> : null}
+        <Accordion title={t("results.panel.accordion.sensitivity")} badge={t("results.panel.variantsCount", { count: variantCount })} defaultOpen><SensitivitySection {...sensitivityProps} standaloneExporting={standaloneExporting} standaloneExportError={standaloneExportError} canExportSavedReport={canExportSavedReport} onExportReport={handleExport} onExportPdf={() => void handleExport("pdf")} onExportProjectData={handleExport} onExportStandalone={() => void handleExportStandalone()} /></Accordion>
+        <Accordion mountOnOpen title={t("results.panel.accordion.powerCurve")} badge={sensitivityData?.cells.length ? t("results.panel.cellsCount", { count: sensitivityData.cells.length }) : t("results.panel.badges.pending")}><PowerCurveSection {...sensitivityProps} /></Accordion>
+        <Accordion mountOnOpen title={t("results.panel.accordion.sequentialDesign")} badge={t("results.panel.looksCount", { count: displayedAnalysis?.calculations.sequential_boundaries?.length ?? 0 })}><SequentialDesignSection /></Accordion>
+        {showBayesianPosterior ? <Accordion mountOnOpen title={t("results.panel.accordion.bayesianPosterior")} badge={displayedAnalysis?.calculations.bayesian_credibility != null ? t("results.panel.credibilityInterval", { percent: formatSensitivityNumber(displayedAnalysis.calculations.bayesian_credibility, "percent") }) : t("results.panel.badges.planning")}><BayesianSection /></Accordion> : null}
         <Accordion title={t("results.panel.accordion.bandit")} badge={t("results.panel.badges.planning")}><BanditSection key={postHoc.revision} displayedAnalysis={displayedAnalysis} /></Accordion>
         <Accordion title={t("results.panel.accordion.riskAssessment")} badge={t("results.panel.itemsCount", { count: riskItemsCount })}><RisksSection /></Accordion>
         <Accordion title={t("results.panel.accordion.warningsAndRisks")} badge={t("results.panel.warningsCount", { count: warnings.length })} badgeColor={warningBadgeColor} defaultOpen={warnings.length > 0}><WarningsSection /></Accordion>
@@ -250,15 +258,15 @@ export default function ResultsPanel(_props: ResultsPanelProps) {
         <Accordion title={t("results.panel.accordion.observedResults")} {...resultBadge(postHoc.observed, t("results.panel.badges.postTest"))} defaultOpen>
           <ObservedResultsSection onResultsAnalysisChange={postHoc.setObservedResult} />
         </Accordion>
-        <Accordion title={t("results.panel.accordion.ratioResults")} {...resultBadge(postHoc.ratio, t("results.panel.badges.manual"))}>
-          <Suspense fallback={<div className="status" aria-busy={true} />}>
+        <Accordion mountOnOpen title={t("results.panel.accordion.ratioResults")} {...resultBadge(postHoc.ratio, t("results.panel.badges.manual"))}>
+          <Suspense fallback={loadingResults}>
             <RatioResultsSection key={postHoc.revision} onResultsAnalysisChange={postHoc.setRatioResult} />
           </Suspense>
         </Accordion>
-        <Accordion title={t("results.panel.accordion.categoricalResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><CategoricalResultsSection key={postHoc.revision} /></Suspense></Accordion>
-        <Accordion title={t("results.panel.accordion.pairedResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><PairedResultsSection key={postHoc.revision} /></Suspense></Accordion>
-        <Accordion title={t("results.panel.accordion.omnibusResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><OmnibusResultsSection key={postHoc.revision} /></Suspense></Accordion>
-        <Accordion title={t("results.panel.accordion.survivalResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={<div className="status" aria-busy={true} />}><SurvivalResultsSection key={postHoc.revision} /></Suspense></Accordion>
+        <Accordion mountOnOpen title={t("results.panel.accordion.categoricalResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={loadingResults}><CategoricalResultsSection key={postHoc.revision} /></Suspense></Accordion>
+        <Accordion mountOnOpen title={t("results.panel.accordion.pairedResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={loadingResults}><PairedResultsSection key={postHoc.revision} /></Suspense></Accordion>
+        <Accordion mountOnOpen title={t("results.panel.accordion.omnibusResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={loadingResults}><OmnibusResultsSection key={postHoc.revision} /></Suspense></Accordion>
+        <Accordion mountOnOpen title={t("results.panel.accordion.survivalResults")} badge={t("results.panel.badges.manual")}><Suspense fallback={loadingResults}><SurvivalResultsSection key={postHoc.revision} /></Suspense></Accordion>
         <Accordion title={t("results.panel.accordion.srmCheck")} badge={t("results.panel.badges.manual")}><SrmCheckSection key={postHoc.revision} /></Accordion>
         <Accordion title={t("results.panel.accordion.multipleTesting")} badge={t("results.panel.badges.manual")}><MultipleTestingSection key={postHoc.revision} /></Accordion>
       </>
@@ -266,12 +274,12 @@ export default function ResultsPanel(_props: ResultsPanelProps) {
     execution: (
       <>
         <Accordion title={t("results.panel.accordion.assignment")} badge={t("results.panel.badges.execution")}><AssignmentSection /></Accordion>
-        <Accordion title={t("results.panel.accordion.liveStats")} badge={t("results.panel.badges.execution")}><LiveStatsSection /></Accordion>
+        <Accordion title={t("results.panel.accordion.liveStats")} badge={t("results.panel.badges.execution")}><LiveStatsSection probing={probingLiveStats} /></Accordion>
       </>
     ),
     decision: (
       <>
-        <Accordion key={`decision-${hasLiveData}`} title={t("results.panel.accordion.decision")} badge={t("results.panel.badges.execution")} defaultOpen={hasLiveData}><DecisionReadoutSection /></Accordion>
+        <Accordion key={`decision-${hasLiveData}`} title={t("results.panel.accordion.decision")} badge={t("results.panel.badges.execution")} defaultOpen={hasLiveData}><DecisionReadoutSection probing={probingLiveStats} /></Accordion>
         <Accordion title={t("results.panel.accordion.aiRecommendations")} badge={displayedAnalysis?.advice.available ? t("results.panel.badges.available") : t("results.panel.badges.offline")}><AiAdviceSection /></Accordion>
       </>
     )
@@ -303,8 +311,8 @@ export default function ResultsPanel(_props: ResultsPanelProps) {
         ))}
       </div> : null}
       {!displayedAnalysis?.report && !analysis.isAnalyzing && !project.projectComparison && !project.projectMultiComparison ? <div className="status">{t("results.panel.noAnalysisYet")}</div> : null}
-      {analysis.statusMessage ? <div className="status">{analysis.statusMessage}</div> : null}
-      {(analysis.analysisError || project.projectError) ? <div className="error">{analysis.analysisError || project.projectError}</div> : null}
+      {analysis.statusMessage ? <div className="status">{analysis.formatStatus?.() ?? analysis.statusMessage}</div> : null}
+      {error ? <div className="error">{error}</div> : null}
     </>
   );
 }

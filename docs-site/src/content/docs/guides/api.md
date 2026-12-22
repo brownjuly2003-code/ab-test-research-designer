@@ -50,7 +50,7 @@ curl http://127.0.0.1:8008/api/v1/diagnostics
 Get Audit Log
 
 ```bash
-curl "http://127.0.0.1:8008/api/v1/audit?action=api_key_used" ^
+curl "http://127.0.0.1:8008/api/v1/audit?action=api_key_used" \
   -H "X-API-Key: YOUR_READ_OR_WRITE_KEY"
 ```
 
@@ -59,7 +59,7 @@ curl "http://127.0.0.1:8008/api/v1/audit?action=api_key_used" ^
 Export Audit Log
 
 ```bash
-curl "http://127.0.0.1:8008/api/v1/audit/export?action=api_key_created" ^
+curl "http://127.0.0.1:8008/api/v1/audit/export?action=api_key_created" \
   -H "X-API-Key: YOUR_WRITE_KEY"
 ```
 
@@ -70,8 +70,8 @@ curl "http://127.0.0.1:8008/api/v1/audit/export?action=api_key_created" ^
 Analyze
 
 ```bash
-curl -X POST http://127.0.0.1:8008/api/v1/analyze ^
-  -H "Content-Type: application/json" ^
+curl -X POST http://127.0.0.1:8008/api/v1/analyze \
+  -H "Content-Type: application/json" \
   -d @docs/demo/sample-project.json
 ```
 
@@ -80,8 +80,8 @@ curl -X POST http://127.0.0.1:8008/api/v1/analyze ^
 Calculate
 
 ```bash
-curl -X POST http://127.0.0.1:8008/api/v1/calculate ^
-  -H "Content-Type: application/json" ^
+curl -X POST http://127.0.0.1:8008/api/v1/calculate \
+  -H "Content-Type: application/json" \
   -d "{\"metric_type\":\"binary\",\"baseline_value\":0.042,\"mde_pct\":5,\"alpha\":0.05,\"power\":0.8,\"expected_daily_traffic\":12000,\"audience_share_in_test\":0.6,\"traffic_split\":[50,50],\"variants_count\":2}"
 ```
 
@@ -100,7 +100,7 @@ Llm Advice
 List Api Keys
 
 ```bash
-curl http://127.0.0.1:8008/api/v1/keys ^
+curl http://127.0.0.1:8008/api/v1/keys \
   -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN"
 ```
 
@@ -109,9 +109,9 @@ curl http://127.0.0.1:8008/api/v1/keys ^
 Create Api Key
 
 ```bash
-curl -X POST http://127.0.0.1:8008/api/v1/keys ^
-  -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN" ^
-  -H "Content-Type: application/json" ^
+curl -X POST http://127.0.0.1:8008/api/v1/keys \
+  -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
   -d "{\"name\":\"Partner read key\",\"scope\":\"read\",\"rate_limit_requests\":60,\"rate_limit_window_seconds\":60}"
 ```
 
@@ -120,7 +120,7 @@ curl -X POST http://127.0.0.1:8008/api/v1/keys ^
 Delete Api Key
 
 ```bash
-curl -X DELETE http://127.0.0.1:8008/api/v1/keys/KEY_ID ^
+curl -X DELETE http://127.0.0.1:8008/api/v1/keys/KEY_ID \
   -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN"
 ```
 
@@ -129,7 +129,7 @@ curl -X DELETE http://127.0.0.1:8008/api/v1/keys/KEY_ID ^
 Revoke Api Key
 
 ```bash
-curl -X POST http://127.0.0.1:8008/api/v1/keys/KEY_ID/revoke ^
+curl -X POST http://127.0.0.1:8008/api/v1/keys/KEY_ID/revoke \
   -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN"
 ```
 
@@ -168,6 +168,10 @@ Update Project
 ### `POST /api/v1/projects/{project_id}/analysis`
 
 Record Project Analysis
+
+### `GET /api/v1/projects/{project_id}/analysis/{analysis_run_id}`
+
+Get Project Analysis Run
 
 ### `POST /api/v1/projects/{project_id}/exports`
 
@@ -212,7 +216,9 @@ curl "http://127.0.0.1:8008/api/v1/projects/compare?base_id=BASE&candidate_id=CA
 Compare Multiple Projects
 
 ```bash
-curl "http://127.0.0.1:8008/api/v1/projects/compare?base_id=BASE&candidate_id=CANDIDATE"
+curl -X POST "http://127.0.0.1:8008/api/v1/projects/compare?include_monte_carlo=true" \
+  -H "Content-Type: application/json" \
+  -d "{\"project_ids\":[\"BASE\",\"CANDIDATE\"],\"analysis_run_ids\":{\"BASE\":\"BASE_RUN\"}}"
 ```
 
 ## Workspace
@@ -230,8 +236,8 @@ curl http://127.0.0.1:8008/api/v1/workspace/export
 Import Workspace
 
 ```bash
-curl -X POST http://127.0.0.1:8008/api/v1/workspace/import ^
-  -H "Content-Type: application/json" ^
+curl -X POST http://127.0.0.1:8008/api/v1/workspace/import \
+  -H "Content-Type: application/json" \
   -d @workspace-backup.json
 ```
 
@@ -240,8 +246,8 @@ curl -X POST http://127.0.0.1:8008/api/v1/workspace/import ^
 Validate Workspace
 
 ```bash
-curl -X POST http://127.0.0.1:8008/api/v1/workspace/validate ^
-  -H "Content-Type: application/json" ^
+curl -X POST http://127.0.0.1:8008/api/v1/workspace/validate \
+  -H "Content-Type: application/json" \
   -d @workspace-backup.json
 ```
 
@@ -256,8 +262,8 @@ Export Html
 Export Markdown
 
 ```bash
-curl -X POST http://127.0.0.1:8008/api/v1/export/markdown ^
-  -H "Content-Type: application/json" ^
+curl -X POST http://127.0.0.1:8008/api/v1/export/markdown \
+  -H "Content-Type: application/json" \
   -d @report.json
 ```
 
@@ -355,6 +361,12 @@ recombine it, reducing variance when the stratum explains outcome variation.
 ### `POST /api/v1/export/comparison`
 
 Export Comparison
+
+```bash
+curl -X POST http://127.0.0.1:8008/api/v1/export/comparison \
+  -H "Content-Type: application/json" \
+  -d "{\"project_ids\":[\"BASE\",\"CANDIDATE\"],\"analysis_run_ids\":{\"BASE\":\"BASE_RUN\"},\"format\":\"markdown\"}"
+```
 
 ### `POST /api/v1/export/html-standalone`
 

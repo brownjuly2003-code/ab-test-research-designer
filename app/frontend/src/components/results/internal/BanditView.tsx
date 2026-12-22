@@ -1,11 +1,12 @@
-import { Suspense, lazy } from "react";
+import { Suspense } from "react";
 
 import i18n, { t } from "../../../i18n";
 import type { BanditSimulationResponse } from "../../../lib/api";
 import Icon from "../../Icon";
-import Skeleton from "../../Skeleton";
+import { lazyPanel } from "../../PanelRecovery";
+import ChartLoading from "../ChartLoading";
 
-const BanditRegretChart = lazy(() => import("../../BanditRegretChart"));
+const BanditRegretChart = lazyPanel(() => import("../../BanditRegretChart"));
 
 type BanditViewProps = {
   variantNames: string[];
@@ -128,7 +129,7 @@ export default function BanditView({
           </div>
           <div>
             <strong>{t("results.bandit.regretTitle")}</strong>
-            <Suspense fallback={<Skeleton height="260px" />}>
+            <Suspense fallback={<ChartLoading height="260px" />}>
               <BanditRegretChart
                 curve={result.regret_curve}
                 banditLabel={t("results.bandit.banditLabel")}

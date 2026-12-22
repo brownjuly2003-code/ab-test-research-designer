@@ -20,10 +20,19 @@ not taken on faith):
 The runtime is stdlib-only; no new dependency is introduced.
 """
 
+from fractions import Fraction
 from math import ceil
 from typing import Any
 
 from app.backend.app.constants import MAX_SUPPORTED_VARIANTS
+
+
+def _exact_design_effect(size: Fraction, icc: float) -> Fraction:
+    if size < 1:
+        raise ValueError("avg_cluster_size must be >= 1")
+    if not 0 <= icc <= 1:
+        raise ValueError("icc must be between 0 and 1")
+    return 1 + (size - 1) * Fraction(str(icc))
 
 
 def cluster_design_effect(avg_cluster_size: float, icc: float) -> float:
@@ -35,11 +44,7 @@ def cluster_design_effect(avg_cluster_size: float, icc: float) -> float:
     the exact simple-random-sampling case), and ``m = 1`` gives ``DEFF = 1`` for any ``icc`` (a single
     individual per "cluster" is not clustering).
     """
-    if avg_cluster_size < 1:
-        raise ValueError("avg_cluster_size must be >= 1")
-    if not 0 <= icc <= 1:
-        raise ValueError("icc must be between 0 and 1")
-    return 1.0 + (avg_cluster_size - 1.0) * icc
+    return float(_exact_design_effect(Fraction(str(avg_cluster_size)), icc))
 
 
 def inflate_for_cluster_design(
@@ -59,21 +64,23 @@ def inflate_for_cluster_design(
     * ``clusters_per_variant`` = ``ceil(n_ind * DEFF / m)`` (whole clusters per arm)
 
     ``icc = 0`` or ``m = 1`` return ``DEFF = 1`` and therefore ``sample_size_per_variant == n_ind``
-    exactly (``ceil`` of an integer times ``1.0``), so the cluster path degenerates numerically to the
-    non-cluster path — this is the guarantee the tests pin.
+    exactly, even above the range of consecutive integers representable by a float.
     """
     if individual_sample_size_per_variant < 1:
         raise ValueError("individual_sample_size_per_variant must be >= 1")
     if not 2 <= variants_count <= MAX_SUPPORTED_VARIANTS:
         raise ValueError(f"variants_count must be between 2 and {MAX_SUPPORTED_VARIANTS}")
 
-    deff = cluster_design_effect(avg_cluster_size, icc)
+    # Preserve both decimal inputs until each ceiling. In binary floating point
+    # 100 * 1.1 exceeds 110, adding both an individual and a cluster of two.
+    size = Fraction(str(avg_cluster_size))
+    deff = _exact_design_effect(size, icc)
     inflated = individual_sample_size_per_variant * deff
     sample_size_per_variant = ceil(inflated)
-    clusters_per_variant = ceil(inflated / avg_cluster_size)
+    clusters_per_variant = ceil(inflated / size)
 
     return {
-        "design_effect": deff,
+        "design_effect": float(deff),
         "avg_cluster_size": avg_cluster_size,
         "icc": icc,
         "individual_sample_size_per_variant": individual_sample_size_per_variant,

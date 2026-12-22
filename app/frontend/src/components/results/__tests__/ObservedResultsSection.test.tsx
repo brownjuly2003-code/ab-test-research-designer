@@ -4,6 +4,7 @@ import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import ObservedResultsSection from "../ObservedResultsSection";
+import { clearApiSessionToken } from "../../../lib/api";
 import { LEGACY_RESULTS_LINEAGE_DISCLOSURE, browserDraftStorageKey, cloneInitialState } from "../../../lib/experiment";
 import { useAnalysisStore } from "../../../stores/analysisStore";
 import { readDraftBootstrap, useDraftStore } from "../../../stores/draftStore";
@@ -83,6 +84,53 @@ describe("ObservedResultsSection", () => {
       const saved = JSON.parse(String(fetchMock.mock.calls[2][1]?.body)).additional_context.observed_results;
       expect(saved.analysis).toEqual(binaryResult);
       expect(saved.request.binary.control_conversions).toBe(10);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { metricType: "binary", pValue: 0.05039, significant: true, lower: 0.000001, interval: "[0.000001 pp, 13.0000 pp]" },
+    { metricType: "continuous", pValue: 0.05041, significant: false, lower: -0.000001, interval: "[-0.000001, 13.0000]" }
+  ] as const)("shows the submitted threshold and confidence interval for $metricType", async ({
+    metricType, pValue, significant, lower, interval
+  }) => {
+    seedResultsStores({ analysis: buildAnalysisResult({ metricType }) });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      ...binaryResult, metric_type: metricType, p_value: pValue, is_significant: significant,
+      ci_lower: lower, ci_level: 0.9496
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      const alphaInput = view.container.querySelector<HTMLInputElement>(`#results-alpha-${metricType}`)!;
+      await changeValue(alphaInput, "0.0504");
+      expect(alphaInput.validity.valid).toBe(true);
+      if (metricType === "binary") {
+        await runBinaryAnalysis(view.container);
+      } else {
+        for (const [field, value] of [
+          ["control-mean", "10"], ["control-std", "0.000002"], ["control-n", "100"],
+          ["treatment-mean", "14"], ["treatment-std", "0.000002"], ["treatment-n", "100"]
+        ]) {
+          await changeValue(view.container.querySelector<HTMLInputElement>(`#results-${field}`)!, value);
+        }
+        expect(view.container.querySelectorAll("input:invalid")).toHaveLength(0);
+        await click(findButton(view.container, "Analyze results"));
+      }
+      expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))[metricType].alpha).toBe(0.0504);
+      const cardValue = (title: string) => Array.from(view.container.querySelectorAll(".card > strong"))
+        .find(heading => heading.textContent === title)?.nextElementSibling?.textContent;
+      expect(cardValue("p-value")).toBe(String(pValue));
+      expect(cardValue("94.96% CI")).toBe(interval);
+      expect(view.container.querySelector('[role="img"]')?.getAttribute("aria-label")).toContain(
+        `confidence interval from ${significant ? "+" : ""}${lower}`
+      );
+
+      await changeValue(alphaInput, significant ? "0.01" : "0.08");
+      expect(cardValue("p-value")).toBe(String(pValue));
+      expect(cardValue("94.96% CI")).toBe(interval);
     } finally {
       await view.unmount();
     }
@@ -265,6 +313,46 @@ describe("ObservedResultsSection", () => {
       expect(String(url)).toMatch(/\/projects\/p-2$/);
       expect(JSON.parse(String(init?.body)).additional_context.observed_results.analysis).toEqual(current);
     } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["success", "error"])("can save results in a new session before an old save returns (%s)", async outcome => {
+    const oldSave = pendingResponse();
+    const newSave = pendingResponse();
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(binaryResult))
+      .mockReturnValueOnce(oldSave.promise)
+      .mockResolvedValueOnce(Response.json({ status: "ok", service: "test", version: "1", environment: "test" }))
+      .mockResolvedValueOnce(Response.json({
+        status: "ok", auth: { enabled: true, session_can_write: true, accepted_headers: [], read_only_methods: [] },
+        storage: {}, frontend: {}, llm: {}, logging: {}, guards: {}, runtime: {}
+      }))
+      .mockResolvedValueOnce(Response.json({ projects: [buildActiveProject()] }))
+      .mockReturnValueOnce(newSave.promise);
+    vi.stubGlobal("fetch", fetchMock);
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      await runBinaryAnalysis(view.container);
+      await click(findButton(view.container, "Save to project"));
+      await act(async () => {
+        useProjectStore.getState().updateApiTokenDraft("replacement");
+        await useProjectStore.getState().saveRuntimeApiToken();
+      });
+      expect(useProjectStore.getState().canMutateBackend).toBe(true);
+      const saveButton = findButton(view.container, "Save to project");
+      expect(saveButton.disabled).toBe(false);
+      await click(saveButton);
+      expect(fetchMock.mock.calls[5][1]?.method).toBe("PUT");
+      await act(() => oldSave.resolve(outcome === "success"
+        ? Response.json({ ...buildActiveProject(), project_name: "Previous session" })
+        : Response.json({ detail: "Previous session failed" }, { status: 500 })));
+      expect(view.container.textContent).not.toContain("Previous session");
+      expect(findButton(view.container, "Saving...").disabled).toBe(true);
+      await act(() => newSave.resolve(Response.json(buildActiveProject())));
+      expect(view.container.textContent).toContain("Observed results were saved to project Stored checkout test.");
+      expect(findButton(view.container, "Save to project").disabled).toBe(false);
+    } finally {
+      clearApiSessionToken();
       await view.unmount();
     }
   });
@@ -531,6 +619,159 @@ describe("ObservedResultsSection", () => {
     }
   });
 
+  it("restores a rounded Fisher result with the confidence level of its saved request", async () => {
+    const draft = cloneInitialState();
+    draft.additional_context.observed_results = {
+      request: { metric_type: "fisher_exact", binary: {
+        control_conversions: 8, control_users: 10, treatment_conversions: 1, treatment_users: 6, alpha: 0.034965
+      } },
+      analysis: { ...binaryResult, metric_type: "fisher_exact", ci_level: 0.965, p_value: 0.034965, is_significant: false }
+    };
+    localStorage.setItem(browserDraftStorageKey, JSON.stringify(draft));
+    useDraftStore.getState().readDraftBootstrap();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      expect(view.container.textContent).toContain("96.5035% CI");
+      expect(view.container.textContent).toContain("≥ 0.034965");
+      await changeValue(view.container.querySelector<HTMLInputElement>("#results-alpha-binary")!, "0.05");
+      expect(view.container.textContent).toContain("96.5035% CI");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    {
+      metricType: "fisher_exact", testLabel: "Fisher's exact (small samples)",
+      controlConversions: "8", treatmentConversions: "0", pValue: 0.05039, significant: true,
+      estimate: null, lower: 1.00001, upper: null, estimateLabel: "∞", interval: "94.96% CI: [1.00001, ∞]"
+    },
+    {
+      metricType: "boschloo_exact", testLabel: "Boschloo's exact (unconditional)",
+      controlConversions: "0", treatmentConversions: "6", pValue: 0.05041, significant: false,
+      estimate: 0, lower: 0, upper: 0.99999, estimateLabel: "0", interval: "94.96% CI: [0, 0.99999]"
+    },
+    {
+      metricType: "barnard_exact", testLabel: "Barnard's exact (unconditional)",
+      controlConversions: "0", treatmentConversions: "0", pValue: 1, significant: false,
+      estimate: null, lower: null, upper: null, estimateLabel: "—", interval: undefined
+    },
+    {
+      metricType: "fisher_exact", testLabel: "Fisher's exact (small samples)",
+      controlConversions: "20000", treatmentConversions: "0", users: "20001", pValue: 0, significant: true,
+      estimate: null, lower: null, upper: null, estimateLabel: "∞", interval: undefined
+    }
+  ])("shows the odds ratio and submitted significance threshold for $metricType ($estimateLabel)", async ({
+    metricType, testLabel, controlConversions, treatmentConversions, users = "10", pValue, significant,
+    estimate, lower, upper, estimateLabel, interval
+  }) => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      ...binaryResult, metric_type: metricType, p_value: pValue, is_significant: significant, ci_level: 0.9496,
+      test_statistic: 0, effect_size: estimate, effect_size_ci_lower: lower, effect_size_ci_upper: upper,
+      effect_size_label: "odds ratio"
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      await click(findButton(view.container, testLabel));
+      for (const [field, value] of [
+        ["control-conversions", controlConversions], ["control-users", users],
+        ["treatment-conversions", treatmentConversions], ["treatment-users", users], ["alpha-binary", "0.0504"]
+      ]) {
+        await changeValue(view.container.querySelector<HTMLInputElement>(`#results-${field}`)!, value);
+      }
+      await click(findButton(view.container, "Analyze results"));
+
+      expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).binary.alpha).toBe(0.0504);
+      const cardHeading = (title: string) => Array.from(view.container.querySelectorAll(".card > strong"))
+        .find(heading => heading.textContent === title);
+      const pValueLabel = pValue === 0 ? "< 0.001" : String(pValue);
+      expect.soft(cardHeading("p-value")?.nextElementSibling?.textContent).toBe(pValueLabel);
+      expect.soft(cardHeading("odds ratio")?.nextElementSibling?.textContent).toBe(estimateLabel);
+      expect.soft(cardHeading("odds ratio")?.nextElementSibling?.nextElementSibling?.textContent).toBe(interval);
+      expect.soft(cardHeading("Test statistic")).toBeUndefined();
+
+      await changeValue(view.container.querySelector<HTMLInputElement>("#results-alpha-binary")!, "0.05");
+      expect(cardHeading("p-value")?.nextElementSibling?.textContent).toBe(pValueLabel);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { test: "Mann–Whitney (non-parametric)", metricType: "mann_whitney" },
+    { test: "Bootstrap / permutation", metricType: "bootstrap" },
+    { test: "Quantile effect", metricType: "quantile", parameter: { field: "quantile", value: "0.995" } },
+    { test: "Trimmed t (robust)", metricType: "trimmed_t", parameter: { field: "trim", value: "0.495" } }
+  ] as const)("uses the submitted alpha for $metricType", async ({ test, metricType, parameter }) => {
+    seedResultsStores({ analysis: buildAnalysisResult({ metricType: "continuous" }) });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      ...binaryResult, metric_type: metricType, ci_level: 0.983326, p_value: 0.01667384780012071, is_significant: true
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      await click(findButton(view.container, test));
+      await changeValue(view.container.querySelector<HTMLTextAreaElement>("#results-mw-control")!, "1 2 3 4");
+      await changeValue(view.container.querySelector<HTMLTextAreaElement>("#results-mw-treatment")!, "5 6 7 8");
+      const alpha = view.container.querySelector<HTMLInputElement>("#results-alpha-ranked")!;
+      await changeValue(alpha, "0.016674");
+      expect.soft(alpha.validity.valid).toBe(true);
+      if (parameter) {
+        const input = view.container.querySelector<HTMLInputElement>(`#results-${parameter.field}-ranked`)!;
+        await changeValue(input, parameter.value);
+        expect.soft(input.validity.valid).toBe(true);
+      }
+
+      await click(findButton(view.container, "Analyze results"));
+      const request = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+      expect(request.metric_type).toBe(metricType);
+      expect(request.ranked.alpha).toBe(0.016674);
+      if (parameter) {
+        expect(request.ranked[parameter.field]).toBe(Number(parameter.value));
+      }
+      const pValue = Array.from(view.container.querySelectorAll(".card > strong"))
+        .find(heading => heading.textContent === "p-value")?.nextElementSibling;
+      expect.soft(pValue?.textContent).toBe("0.01667384780012071");
+      expect.soft(view.container.textContent).toContain("98.3326% CI");
+      await changeValue(alpha, "0.08");
+      expect.soft(pValue?.textContent).toBe("0.01667384780012071");
+      expect.soft(view.container.textContent).toContain("98.3326% CI");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    ["mann_whitney", undefined, 0.95, "95% CI", "≥ 0.05"],
+    ["bootstrap", 0.016674, 0.9833, "98.3326% CI", "≥ 0.016674"],
+    ["quantile", 0.016674, 0.9833, "98.3326% CI", "≥ 0.016674"],
+    ["trimmed_t", 0.016674, 0.9833, "98.3326% CI", "≥ 0.016674"]
+  ] as const)("restores the analyzed threshold and confidence level for %s", async (metricType, alpha, ciLevel, ciLabel, pLabel) => {
+    const analysis = buildAnalysisResult({ metricType: "continuous" });
+    analysis.calculations.calculation_summary.alpha = 0.08;
+    seedResultsStores({ analysis });
+    const draft = cloneInitialState();
+    draft.metrics.metric_type = "continuous";
+    draft.additional_context.observed_results = {
+      request: {
+        metric_type: metricType,
+        ranked: { control_values: [1, 2, 3, 4], treatment_values: [5, 6, 7, 8], alpha }
+      },
+      analysis: { ...binaryResult, metric_type: metricType, ci_level: ciLevel, p_value: alpha ?? 0.05 }
+    };
+    localStorage.setItem(browserDraftStorageKey, JSON.stringify(draft));
+    useDraftStore.getState().readDraftBootstrap();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      expect.soft(view.container.querySelector<HTMLInputElement>("#results-alpha-ranked")?.value).toBe(String(alpha ?? 0.05));
+      expect.soft(view.container.textContent).toContain(ciLabel);
+      expect(view.container.textContent).toContain(`p-value${pLabel}`);
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it("runs a Mann–Whitney analysis from raw samples on a continuous plan", async () => {
     seedResultsStores({ analysis: buildAnalysisResult({ metricType: "continuous" }) });
     const response = {
@@ -583,20 +824,22 @@ describe("ObservedResultsSection", () => {
   });
 
   it.each(["binary", "count"] as const)("runs a Poisson rate analysis from events over exposure on a %s plan", async (plan) => {
-    seedResultsStores({ analysis: buildAnalysisResult({ metricType: plan }) });
+    const analysis = buildAnalysisResult({ metricType: plan });
+    analysis.calculations.calculation_summary.alpha = 0.016674;
+    seedResultsStores({ analysis });
     const response = {
       metric_type: "count",
       observed_effect: 0.15,
       observed_effect_relative: 150,
       ci_lower: 0.034,
       ci_upper: 0.266,
-      ci_level: 0.95,
-      p_value: 0.016674,
+      ci_level: 0.983326,
+      p_value: 0.01667384780012071,
       test_statistic: 2.5,
       is_significant: true,
       power_achieved: 0.7,
-      verdict: "Statistically significant change at alpha=0.050",
-      interpretation: "Rate ratio 2.5000. Poisson exact two-sided p-value 0.016674; result is statistically significant.",
+      verdict: "Statistically significant change at alpha=0.016674",
+      interpretation: "Rate ratio 2.5000. Poisson exact two-sided p-value 0.01667384780012071; result is statistically significant.",
       effect_size: 2.5,
       effect_size_label: "rate ratio"
     };
@@ -614,10 +857,15 @@ describe("ObservedResultsSection", () => {
       expect(rateButton.getAttribute("aria-pressed")).toBe("true");
 
       const byId = (id: string) => view.container.querySelector<HTMLInputElement>(`#${id}`)!;
+      const alpha = byId("results-alpha-count");
+      expect(alpha.value).toBe("0.016674");
       await changeValue(byId("results-control-events"), "10");
-      await changeValue(byId("results-control-exposure"), "100");
+      await changeValue(byId("results-control-exposure"), "0.00005");
       await changeValue(byId("results-treatment-events"), "25");
-      await changeValue(byId("results-treatment-exposure"), "100");
+      await changeValue(byId("results-treatment-exposure"), "0.00005");
+      expect.soft(alpha.validity.valid).toBe(true);
+      expect.soft(byId("results-control-exposure").validity.valid).toBe(true);
+      expect.soft(byId("results-treatment-exposure").validity.valid).toBe(true);
 
       await click(findButton(view.container, "Analyze results"));
       await flushEffects();
@@ -628,14 +876,138 @@ describe("ObservedResultsSection", () => {
       expect(body.metric_type).toBe("count");
       expect(body.count).toEqual({
         control_events: 10,
-        control_exposure: 100,
+        control_exposure: 0.00005,
         treatment_events: 25,
-        treatment_exposure: 100,
-        alpha: 0.05
+        treatment_exposure: 0.00005,
+        alpha: 0.016674
       });
 
       expect(view.container.textContent).toContain("rate ratio");
       expect(view.container.textContent).toContain("Poisson exact two-sided p-value");
+      const pValue = Array.from(view.container.querySelectorAll(".card > strong"))
+        .find(heading => heading.textContent === "p-value")?.nextElementSibling;
+      expect(pValue?.textContent).toBe(String(response.p_value));
+      expect(view.container.textContent).toContain("98.3326% CI");
+      await changeValue(alpha, "0.01");
+      expect(pValue?.textContent).toBe(String(response.p_value));
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps a small saved rate change visible in both ratio cards", async () => {
+    seedResultsStores({ analysis: buildAnalysisResult({ metricType: "count" }) });
+    const draft = cloneInitialState();
+    draft.metrics.metric_type = "count";
+    const ratio = 100000 / 100001;
+    draft.additional_context.observed_results = {
+      request: {
+        metric_type: "count",
+        count: { control_events: 1, treatment_events: 1, control_exposure: 100000, treatment_exposure: 100001 }
+      },
+      analysis: {
+        ...binaryResult, metric_type: "count", observed_effect: -1 / 10000100000,
+        observed_effect_relative: -100 / 100001, control_rate: null, treatment_rate: null,
+        test_statistic: ratio, effect_size: ratio, effect_size_label: "rate ratio"
+      }
+    };
+    localStorage.setItem(browserDraftStorageKey, JSON.stringify(draft));
+    useDraftStore.getState().readDraftBootstrap();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      const cardValue = (title: string) => Array.from(view.container.querySelectorAll(".card > strong"))
+        .find(heading => heading.textContent === title)?.nextElementSibling?.textContent;
+      expect.soft(cardValue("Test statistic")).toBe("0.99999");
+      expect.soft(cardValue("rate ratio")).toBe("0.99999");
+      expect(Number.parseFloat(cardValue("Relative change")!)).toBeCloseTo(-100 / 100001, 12);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    [0, 5, null, "—", "—"],
+    [5, 0, 0, "0", "0"],
+    [0, 0, null, "—", undefined]
+  ] as const)("distinguishes a missing rate ratio from zero for saved event counts %i vs %i", async (
+    control, treatment, ratio, statistic, estimate
+  ) => {
+    seedResultsStores({ analysis: buildAnalysisResult({ metricType: "count" }) });
+    const draft = cloneInitialState();
+    draft.metrics.metric_type = "count";
+    draft.additional_context.observed_results = {
+      request: {
+        metric_type: "count",
+        count: { control_events: control, treatment_events: treatment, control_exposure: 10, treatment_exposure: 10 }
+      },
+      analysis: {
+        ...binaryResult, metric_type: "count", observed_effect: (treatment - control) / 10,
+        observed_effect_relative: control ? -100 : null, control_rate: null, treatment_rate: null,
+        test_statistic: 0, effect_size: ratio, effect_size_label: control || treatment ? "rate ratio" : null
+      }
+    };
+    localStorage.setItem(browserDraftStorageKey, JSON.stringify(draft));
+    useDraftStore.getState().readDraftBootstrap();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      const cardValue = (title: string) => Array.from(view.container.querySelectorAll(".card > strong"))
+        .find(heading => heading.textContent === title)?.nextElementSibling?.textContent;
+      await changeValue(view.container.querySelector<HTMLInputElement>("#results-control-events")!, control ? "0" : "5");
+      expect.soft(cardValue("Test statistic")).toBe(statistic);
+      expect.soft(cardValue("rate ratio")).toBe(estimate);
+      expect.soft(cardValue("Effect size")).toBeUndefined();
+      expect.soft(cardValue("Relative change")).toBe(control ? "-100.00%" : "n/a");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("distinguishes saved power close to one from certainty", async () => {
+    const draft = cloneInitialState();
+    draft.additional_context.observed_results = {
+      request: { metric_type: "binary", binary: {
+        control_conversions: 100, control_users: 1000, treatment_conversions: 200, treatment_users: 1000
+      } },
+      analysis: { ...binaryResult, power_achieved: 0.99996 }
+    };
+    localStorage.setItem(browserDraftStorageKey, JSON.stringify(draft));
+    useDraftStore.getState().readDraftBootstrap();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      const power = Array.from(view.container.querySelectorAll(".card > strong"))
+        .find(heading => heading.textContent?.startsWith("Power achieved"))?.nextElementSibling;
+      expect(power?.textContent).toBe("0.99996");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([undefined, 0.016674])("restores a saved Poisson calculation with alpha %s", async (savedAlpha) => {
+    const analysis = buildAnalysisResult({ metricType: "count" });
+    analysis.calculations.calculation_summary.alpha = 0.08;
+    seedResultsStores({ analysis });
+    const draft = cloneInitialState();
+    draft.metrics.metric_type = "count";
+    const alpha = savedAlpha ?? 0.05;
+    draft.additional_context.observed_results = {
+      request: {
+        metric_type: "count",
+        count: { control_events: 10, treatment_events: 25, control_exposure: 100, treatment_exposure: 100, alpha: savedAlpha }
+      },
+      analysis: {
+        ...binaryResult, metric_type: "count", ci_level: 1 - alpha, p_value: alpha, is_significant: true
+      }
+    };
+    localStorage.setItem(browserDraftStorageKey, JSON.stringify(draft));
+    useDraftStore.getState().readDraftBootstrap();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      expect(view.container.querySelector<HTMLInputElement>("#results-alpha-count")?.value).toBe(String(alpha));
+      const pValue = Array.from(view.container.querySelectorAll(".card > strong"))
+        .find(heading => heading.textContent === "p-value")?.nextElementSibling;
+      expect(pValue?.textContent).toBe(`< ${alpha}`);
+      await click(findButton(view.container, "z-test (normal approximation)"));
+      expect(pValue?.textContent).toBe(`< ${alpha}`);
     } finally {
       await view.unmount();
     }
@@ -650,7 +1022,7 @@ describe("ObservedResultsSection", () => {
       analysis: {
         metric_type: "binary", observed_effect: 4, observed_effect_relative: 40,
         control_rate: 10, treatment_rate: 14, ci_level: 0.95, ci_lower: -5.2, ci_upper: 13.3,
-        p_value: 0.38, test_statistic: 0.87, is_significant: false, power_achieved: 0.14,
+        p_value: 0.05, test_statistic: 0.87, is_significant: false, power_achieved: 0.14,
         verdict: "Inconclusive", interpretation: "Observed conversion increased by four percentage points."
       }
     };
@@ -663,6 +1035,7 @@ describe("ObservedResultsSection", () => {
       expect(view.container.querySelector("#results-control-events")).not.toBeNull();
       expect(view.container.textContent).toContain("+4.0000 pp");
       expect(view.container.textContent).toContain("[-5.2000 pp, 13.3000 pp]");
+      expect(view.container.textContent).toContain("p-value≥ 0.05");
       expect(view.container.textContent).toContain("Effect in percentage points");
       expect(view.container.textContent).toContain("Control rate");
     } finally {
@@ -1015,20 +1388,20 @@ describe("ObservedResultsSection", () => {
 
   it("runs a TOST equivalence analysis from summary statistics plus a margin", async () => {
     seedResultsStores({ analysis: buildAnalysisResult({ metricType: "continuous" }) });
+    const insideMargin = 0.00007999999999999999;
     const response = {
       metric_type: "equivalence",
-      observed_effect: 0.1,
-      observed_effect_relative: 1,
-      ci_lower: -0.13,
-      ci_upper: 0.33,
-      ci_level: 0.9,
-      p_value: 0.0026,
+      observed_effect: 0,
+      observed_effect_relative: 0,
+      ci_lower: -insideMargin,
+      ci_upper: insideMargin,
+      ci_level: 0.8992,
+      p_value: 0.05039,
       test_statistic: -2.83,
       is_significant: true,
       power_achieved: 0.56,
-      verdict: "Equivalent within ±0.5000 at alpha=0.050",
-      interpretation:
-        "Treatment mean 10.1000 vs control 10.0000. Effect +0.1000 tested against an equivalence margin of ±0.5000: equivalence demonstrated. The 90.0% confidence interval [-0.1300, 0.3300] is the TOST decision interval; two one-sided p-value 0.002600."
+      verdict: "Equivalent within ±0.00008 at alpha=0.0504",
+      interpretation: "Equivalence demonstrated using the TOST decision interval."
     };
     const fetchMock = vi.fn(async (..._args: unknown[]) => ({ ok: true, json: async () => response }));
     vi.stubGlobal("fetch", fetchMock);
@@ -1049,10 +1422,12 @@ describe("ObservedResultsSection", () => {
       await setNumber("#results-control-mean", "10");
       await setNumber("#results-control-std", "2");
       await setNumber("#results-control-n", "100");
-      await setNumber("#results-treatment-mean", "10.1");
+      await setNumber("#results-treatment-mean", "10");
       await setNumber("#results-treatment-std", "2");
       await setNumber("#results-treatment-n", "100");
-      await setNumber("#results-equivalence-margin", "0.5");
+      await setNumber("#results-alpha-continuous", "0.0504");
+      await setNumber("#results-equivalence-margin", "0.00008");
+      expect.soft(view.container.querySelector<HTMLInputElement>("#results-equivalence-margin")?.validity.valid).toBe(true);
 
       await click(findButton(view.container, "Analyze results"));
       await flushEffects();
@@ -1061,13 +1436,61 @@ describe("ObservedResultsSection", () => {
       const [, requestInit] = fetchMock.mock.calls[0] as [string, RequestInit];
       const body = JSON.parse(String(requestInit.body));
       expect(body.metric_type).toBe("equivalence");
-      expect(body.continuous.equivalence_margin).toBe(0.5);
+      expect(body.continuous.equivalence_margin).toBe(0.00008);
+      expect(body.continuous.alpha).toBe(0.0504);
       expect(body.continuous.control_mean).toBe(10);
-      expect(body.continuous.treatment_mean).toBe(10.1);
+      expect(body.continuous.treatment_mean).toBe(10);
 
-      // The equivalence prose is surfaced.
-      expect(view.container.textContent).toContain("equivalence demonstrated");
+      const cardValue = (title: string) => Array.from(view.container.querySelectorAll(".card > strong"))
+        .find(heading => heading.textContent === title)?.nextElementSibling?.textContent;
+      expect.soft(cardValue("p-value")).toBe("0.05039");
+      expect.soft(cardValue("89.92% CI")).toBe(`[-${insideMargin}, ${insideMargin}]`);
+      expect.soft(view.container.querySelector('[role="img"]')?.getAttribute("aria-label"))
+        .toContain(`confidence interval from -${insideMargin} to +${insideMargin}`);
+
+      await setNumber("#results-alpha-continuous", "0.01");
+      await setNumber("#results-equivalence-margin", "0.5");
+      expect(cardValue("p-value")).toBe("0.05039");
+      expect(cardValue("89.92% CI")).toBe(`[-${insideMargin}, ${insideMargin}]`);
       expect(view.container.textContent).toContain("TOST decision interval");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("restores the TOST margin and uses API default alpha for a legacy request", async () => {
+    const analysis = buildAnalysisResult({ metricType: "continuous" });
+    analysis.calculations.calculation_summary.alpha = 0.08;
+    seedResultsStores({ analysis });
+    const draft = cloneInitialState();
+    draft.metrics.metric_type = "continuous";
+    draft.additional_context.observed_results = {
+      request: {
+        metric_type: "equivalence",
+        continuous: {
+          control_mean: 1, treatment_mean: 1, control_std: 1, treatment_std: 1, control_n: 100, treatment_n: 100,
+          equivalence_margin: 0.5
+        }
+      },
+      analysis: {
+        ...binaryResult, metric_type: "equivalence", ci_level: 0.9, p_value: 0.05, is_significant: false,
+        observed_effect: -0.49999, ci_lower: -0.5000000000000001, ci_upper: -0.4999799999999999
+      }
+    };
+    localStorage.setItem(browserDraftStorageKey, JSON.stringify(draft));
+    useDraftStore.getState().readDraftBootstrap();
+    const view = await renderIntoDocument(<ObservedResultsSection onResultsAnalysisChange={vi.fn()} />);
+    try {
+      expect(view.container.querySelector<HTMLInputElement>("#results-alpha-continuous")?.value).toBe("0.05");
+      expect(view.container.querySelector<HTMLInputElement>("#results-equivalence-margin")?.value).toBe("0.5");
+      expect.soft(view.container.textContent).toContain("p-value≥ 0.05");
+      expect(view.container.textContent).toContain("90% CI[-0.5000000000000001, -0.4999799999999999]");
+      expect.soft(view.container.textContent).toContain("Effect-0.49999");
+      const graph = view.container.querySelector('[role="img"]');
+      expect.soft(graph?.getAttribute("aria-label")).toBe(
+        "Forest plot with effect -0.49999 and confidence interval from -0.5000000000000001 to -0.4999799999999999"
+      );
+      expect(graph?.textContent).toBe("-0.49999");
     } finally {
       await view.unmount();
     }

@@ -46,11 +46,16 @@ describe("compareMultipleProjectsRequest", () => {
 
     await compareMultipleProjectsRequest(["p-1", "p-2"], {
       includeMonteCarlo: true,
-      monteCarloSimulations: 10000
+      monteCarloSimulations: 10000,
+      analysisRunIds: { "p-1": "original-run" }
     });
 
     expect(String(vi.mocked(fetch).mock.calls[0]?.[0])).toContain(
       "/api/v1/projects/compare?include_monte_carlo=true&monte_carlo_simulations=10000"
     );
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0]?.[1]?.body))).toEqual({
+      project_ids: ["p-1", "p-2"],
+      analysis_run_ids: { "p-1": "original-run" }
+    });
   });
 });

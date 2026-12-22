@@ -21,11 +21,37 @@ Targeted runs while iterating:
 - Backend: `python -m pytest app/backend/tests -q` (with `ruff check app/backend/app scripts` and `mypy`)
 - Frontend: `npm --prefix app/frontend run test:unit`; typecheck from `app/frontend/` with `npm exec tsc -- --noEmit -p .`
 
+### PostgreSQL integration tests
+
+The live repository tests use a PostgreSQL 16 container by default. To run them
+with a local installation on Windows, set `AB_TEST_POSTGRES_BIN` to the absolute
+directory containing `initdb` and `pg_ctl` in your PowerShell session.
+
+```powershell
+$env:AB_TEST_POSTGRES_BIN = 'C:\Program Files\PostgreSQL\16\bin'
+python -m pytest -q app/backend/tests/test_postgres_backend.py app/backend/tests/test_postgres_migrations.py app/backend/tests/test_json_param.py app/backend/tests/test_evidence_data_sources.py
+```
+
+The fixture creates disposable clusters on loopback and removes them after the
+tests. Migration tests change the schema, so the fixture never uses an existing
+database or takes its connection string from `AB_DATABASE_URL`.
+
+The DuckDB and PostgreSQL comparison also uses a disposable cluster when
+`AB_TEST_POSTGRES_BIN` is set. Otherwise it uses `AB_TEST_EVIDENCE_POSTGRES_DSN`
+if provided. That database must allow creating and dropping the test table.
+
 ### Bundle budget policy
 
 `scripts/check_bundle_budget.py` caps the frontend JS payload (raw bytes of
-`dist/assets/*.js`). Entry and total ceilings are constants in that script. The gate also
-prints **per-chunk raw/gzip** sizes and total gzip for review signal.
+`dist/assets/*.js`). Entry and total ceilings are constants in that script.
+The report includes raw and gzip sizes for each chunk and the full build.
+
+After `npm --prefix app/frontend run build`, run `python scripts/check_bundle_budget.py`.
+The **initial JS** line counts each local module script and module preload in
+`dist/index.html` once. Use it to spot changes to the guest landing page.
+Scripts loaded on demand, such as the results and project panels, still count
+toward the full build. If the initial size is unavailable, check the generated
+HTML and its asset paths. This measurement is informational.
 
 Once headroom drops below **5%** of the total limit, revisit chunking/dependencies first.
 **Raising either hard budget requires an ADR** under `docs/adr/` (see

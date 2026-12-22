@@ -58,6 +58,22 @@ describe("plannedDesignSize", () => {
     ).toBe(457);
   });
 
+  it.each([
+    [21, 1.4, 15],
+    [21, 1.3999999999999997, 16],
+    [8, 2.6666666666666665, 4]
+  ])("uses the entered cluster size for %i people at %s per cluster", (sample, size, expected) => {
+    const planned = plannedDesignSize(makeCalculations({
+      clusters_per_variant: Math.ceil((sample - 1) / size),
+      avg_cluster_size: size,
+      sequential_adjusted_sample_size: sample,
+      sequential_total_sample_size: 2 * sample,
+      sequential_duration_days: 5
+    }));
+
+    expect(planned.clustersPerVariant).toBe(expected);
+  });
+
   it("keeps one design for an analysis saved before the sequential total and duration existed", () => {
     const planned = plannedDesignSize(makeCalculations({ sequential_adjusted_sample_size: 15308 }));
 

@@ -22,7 +22,9 @@ concurrency:
 jobs:
   verify:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # Ubuntu runs the serial Playwright suite (up to 20 min) after unit tests and the build.
+    # Leave time for setup, the final smoke test and artifact uploads.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -330,6 +332,13 @@ jobs:
       - name: Run Postgres backend smoke tests
         run: python -m pytest -p no:schemathesis app/backend/tests/test_postgres_backend.py -q
 
+      - name: Compare DuckDB and PostgreSQL evidence results
+        env:
+          AB_TEST_EVIDENCE_POSTGRES_DSN: ${{ env.AB_DATABASE_URL }}
+        run: >-
+          python -m pytest -p no:schemathesis -v
+          app/backend/tests/test_evidence_data_sources.py::test_cross_engine_fixture_matches_and_postgres_is_server_read_only
+
   docker:
     runs-on: ubuntu-latest
     env:
@@ -346,6 +355,13 @@ jobs:
 
       - name: Verify secure Docker compose flow
         run: python scripts/verify_docker_compose.py
+
+      # Verification removes its isolated image. Use the same source and
+      # cached layers to give the scanner a stable local image reference.
+      - name: Build the Compose image for scanning
+        env:
+          GIT_SHA: ${{ github.sha }}
+        run: docker compose build
 
       - name: Scan image for critical vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

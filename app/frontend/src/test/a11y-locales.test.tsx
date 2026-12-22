@@ -43,9 +43,11 @@ type AxeMatcher = {
 };
 
 describe.each([
-  { locale: "de", activeLabel: "DE" },
-  { locale: "es", activeLabel: "ES" }
-] as const)("Locale accessibility: $locale", ({ locale }) => {
+  { locale: "de", languageLabel: "Sprache auswählen" },
+  { locale: "es", languageLabel: "Seleccionar idioma" },
+  { locale: "fr", languageLabel: "Choisir la langue" },
+  { locale: "zh", languageLabel: "选择语言" }
+] as const)("Locale accessibility: $locale", ({ locale, languageLabel }) => {
   beforeEach(async () => {
     document.documentElement.lang = "en";
     window.localStorage.clear();
@@ -62,7 +64,7 @@ describe.each([
     try {
       await flushEffects();
 
-      const languageSelect = view.container.querySelector('[aria-label="Language preference"]');
+      const languageSelect = view.container.querySelector(`[aria-label="${languageLabel}"]`);
       expect(languageSelect).not.toBeNull();
       expect(languageSelect?.tagName).toBe("SELECT");
 

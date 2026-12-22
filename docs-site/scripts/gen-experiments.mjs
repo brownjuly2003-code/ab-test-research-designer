@@ -42,7 +42,7 @@ async function readStats() {
     if (!entry.isFile() || extname(entry.name).toLowerCase() !== '.py' || entry.name === '__init__.py') continue;
     const file = join(STATS_DIR, entry.name);
     const source = await readFile(file, 'utf8');
-    const functions = [...source.matchAll(/^def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/gm)].map((m) => m[1]);
+    const functions = [...source.matchAll(/^def\s+([a-zA-Z][a-zA-Z0-9_]*)\s*\(/gm)].map((m) => m[1]);
     tests.push({
       module: basename(entry.name, '.py'),
       functions,

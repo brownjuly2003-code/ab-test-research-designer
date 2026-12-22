@@ -10,6 +10,7 @@ import { renderIntoDocument } from "../test/dom";
 
 function makeResult(overrides: Partial<Record<string, unknown>> = {}): CalculationResponse {
   return {
+    calculation_summary: { planned_test: "z_test" },
     results: {
       sample_size_per_variant: 2980,
       estimated_duration_days: 12,
@@ -26,6 +27,73 @@ function makeResult(overrides: Partial<Record<string, unknown>> = {}): Calculati
 }
 
 describe("LivePreviewPanel", () => {
+  it.each([
+    [64.00000000000001, "64%"],
+    [0.01, "0.01%"],
+    [99.99999850988388, "99.9999985%"]
+  ] as const)("shows meaningful CUPED variance reduction for %s", async (reduction, label) => {
+    const result = makeResult({ cuped_sample_size_per_variant: 1073, cuped_variance_reduction_pct: reduction });
+    const view = await renderIntoDocument(<LivePreviewPanel result={result} isLoading={false} error={null} />);
+    try {
+      expect(view.container.querySelector(".preview-badge")?.textContent).toBe(`${label} variance reduction`);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    [[4, 1], null, "users / variant on average"],
+    [[1, 1], null, "users / variant"],
+    [[4, 1], 2.98, "users / variant"]
+  ] as const)("labels the sizing units for traffic %s and design effect %s", async (split, designEffect, unit) => {
+    const result = makeResult({ design_effect: designEffect, cuped_sample_size_per_variant: 2235 });
+    const view = await renderIntoDocument(
+      <LivePreviewPanel result={result} trafficSplit={[...split]} isLoading={false} error={null} />
+    );
+    try {
+      const labels = Array.from(view.container.querySelectorAll(".preview-unit"), item => item.textContent);
+      expect(labels).toEqual([unit, "based on current traffic", unit]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("labels an unequal estimate with no recorded method without implying a per-variant count", async () => {
+    const result = makeResult({ calculation_summary: {}, cuped_sample_size_per_variant: 2235 });
+    const view = await renderIntoDocument(
+      <LivePreviewPanel result={result} trafficSplit={[4, 1]} isLoading={false} error={null} />
+    );
+    try {
+      expect(view.container.querySelector(".preview-title")?.textContent).toBe("Sample size");
+      const labels = Array.from(view.container.querySelectorAll(".preview-unit"), item => item.textContent);
+      expect(labels).toEqual(["users", "based on current traffic", "users"]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("preserves a daily allocation below one user", async () => {
+    const result = makeResult();
+    result.results.allocated_daily_traffic = 0.125;
+    const view = await renderIntoDocument(<LivePreviewPanel result={result} isLoading={false} error={null} />);
+    try {
+      expect(view.container.textContent).toContain("0.125");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("shows the updating status while waiting for the first estimate", async () => {
+    const view = await renderIntoDocument(<LivePreviewPanel result={null} isLoading={true} error={null} />);
+
+    try {
+      expect(view.container.querySelector(".live-preview-status")?.textContent).toContain("Updating");
+      expect(view.container.querySelector(".live-preview-message")).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it("shows the sequential maximum when the plan has interim looks", async () => {
     const view = await renderIntoDocument(
       <LivePreviewPanel

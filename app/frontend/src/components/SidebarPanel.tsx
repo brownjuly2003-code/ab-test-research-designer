@@ -33,6 +33,14 @@ const SidebarPanel = memo(function SidebarPanel() {
     workspaceImportRef.current?.click();
   }
 
+  function tabButton(tab: SidebarTab, label: string) {
+    return (
+      <button type="button" className="btn" aria-pressed={activeTab === tab} onClick={() => setActiveTab(tab)}>
+        {label}
+      </button>
+    );
+  }
+
   return (
     <aside className={`panel ${styles.sidebar}`}>
       <input
@@ -44,56 +52,11 @@ const SidebarPanel = memo(function SidebarPanel() {
         onChange={handleWorkspaceImport}
       />
       {isAdmin ? (
-      <div
-        style={{
-          display: "inline-flex",
-          gap: 8,
-          padding: 6,
-          borderRadius: 999,
-          background: "var(--color-surface-elevated)",
-          border: "1px solid var(--line)",
-          alignSelf: "flex-start"
-        }}
-      >
-        <button
-          type="button"
-          className="btn"
-          style={{
-            background: activeTab === "projects" ? "var(--color-secondary)" : "transparent",
-            color: activeTab === "projects" ? "#ffffff" : "var(--muted)",
-            boxShadow: activeTab === "projects" ? "0 6px 16px var(--color-primary-ring)" : "none"
-          }}
-          onClick={() => setActiveTab("projects")}
-        >
-          {t("sidebarPanel.tabs.projects")}
-        </button>
-        <button
-          type="button"
-          className="btn"
-          style={{
-            background: activeTab === "system" ? "var(--color-secondary)" : "transparent",
-            color: activeTab === "system" ? "#ffffff" : "var(--muted)",
-            boxShadow: activeTab === "system" ? "0 6px 16px var(--color-primary-ring)" : "none"
-          }}
-          onClick={() => setActiveTab("system")}
-        >
-          {t("sidebarPanel.tabs.system")}
-        </button>
-        {adminToken.configured ? (
-          <button
-            type="button"
-            className="btn"
-            style={{
-              background: activeTab === "apiKeys" ? "var(--color-secondary)" : "transparent",
-              color: activeTab === "apiKeys" ? "#ffffff" : "var(--muted)",
-              boxShadow: activeTab === "apiKeys" ? "0 6px 16px var(--color-primary-ring)" : "none"
-            }}
-            onClick={() => setActiveTab("apiKeys")}
-          >
-            {t("sidebarPanel.tabs.apiKeys")}
-          </button>
-        ) : null}
-      </div>
+        <div className={styles.tabs}>
+          {tabButton("projects", t("sidebarPanel.tabs.projects"))}
+          {tabButton("system", t("sidebarPanel.tabs.system"))}
+          {adminToken.configured ? tabButton("apiKeys", t("sidebarPanel.tabs.apiKeys")) : null}
+        </div>
       ) : null}
 
       {activeTab === "apiKeys" ? (

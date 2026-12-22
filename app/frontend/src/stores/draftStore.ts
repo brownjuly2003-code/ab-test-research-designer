@@ -4,6 +4,7 @@ import {
   browserDraftStorageKey,
   buildDraftTransferFile,
   cloneInitialState,
+  invalidDraftJson,
   parseImportedDraft,
   setSectionFieldValue,
   type DraftFieldValue,
@@ -11,7 +12,7 @@ import {
   type FullPayloadSectionKey
 } from "../lib/experiment";
 
-export type StorageWarningLevel = "full" | "nearFull" | "cleared" | null;
+export type StorageWarningLevel = "full" | "nearFull" | "cleared" | "unavailable" | null;
 
 export type DraftBootstrap = {
   form: FullPayload;
@@ -45,7 +46,6 @@ type InternalDraftState = {
   // Identifies the loaded draft across field edits and changes when a different draft is opened.
   draftGeneration: number;
   restoreWarningLevel: StorageWarningLevel;
-  restoreWarningMessage: string | null;
 };
 
 type StorageWarningState = Pick<
@@ -96,10 +96,11 @@ function clearStorageWarningState(): StorageWarningState {
   };
 }
 
-function buildRestoredDraftWarning(error: unknown): StorageWarningState {
+function unavailableDraft(fallback: DraftBootstrap, error: unknown): DraftBootstrap {
   return {
-    draftStorageWarning: "cleared",
-    draftStorageMessage: `Stored browser draft could not be restored: ${describeStorageError(error)}`
+    ...fallback,
+    warningLevel: "unavailable",
+    warningMessage: `Browser draft could not be read: ${describeStorageError(error)}. Changes are only kept in this tab. Use Export to keep a copy.`
   };
 }
 
@@ -117,7 +118,7 @@ function isSectionKey(value: string): value is Extract<FullPayloadSectionKey, st
 }
 
 export function readDraftBootstrap(): DraftBootstrap {
-  const fallback = {
+  const fallback: DraftBootstrap = {
     form: cloneInitialState(),
     restored: false,
     warningLevel: null,
@@ -128,12 +129,20 @@ export function readDraftBootstrap(): DraftBootstrap {
     return fallback;
   }
 
+  let storage: Storage;
+  let storedDraft: string | null;
   try {
-    const storedDraft = window.localStorage.getItem(browserDraftStorageKey);
-    if (!storedDraft) {
-      return fallback;
-    }
+    storage = window.localStorage;
+    storedDraft = storage.getItem(browserDraftStorageKey);
+  } catch (error) {
+    return unavailableDraft(fallback, error);
+  }
 
+  if (!storedDraft) {
+    return fallback;
+  }
+
+  try {
     return {
       form: parseImportedDraft(storedDraft),
       restored: true,
@@ -141,18 +150,19 @@ export function readDraftBootstrap(): DraftBootstrap {
       warningMessage: null
     };
   } catch (error) {
-    console.warn("localStorage restore failed:", error);
-    try {
-      window.localStorage.removeItem(browserDraftStorageKey);
-    } catch (cleanupError) {
-      console.warn("localStorage cleanup failed:", cleanupError);
+    // A valid JSON document may belong to a different version of the app.
+    if (!(error instanceof Error) || error.message !== invalidDraftJson) {
+      return unavailableDraft(fallback, error);
     }
-    const warning = buildRestoredDraftWarning(error);
-
+    try {
+      storage.removeItem(browserDraftStorageKey);
+    } catch (cleanupError) {
+      return unavailableDraft(fallback, cleanupError);
+    }
     return {
       ...fallback,
-      warningLevel: warning.draftStorageWarning,
-      warningMessage: warning.draftStorageMessage
+      warningLevel: "cleared",
+      warningMessage: `Stored browser draft could not be restored: ${describeStorageError(error)}`
     };
   }
 }
@@ -160,35 +170,21 @@ export function readDraftBootstrap(): DraftBootstrap {
 const initialBootstrap = readDraftBootstrap();
 
 function persistSerializedDraft(serializedDraft: string) {
-  if (typeof window === "undefined") {
+  // Dismissing the warning must never authorize overwriting an unread draft.
+  if (typeof window === "undefined" || useDraftStore.getState().restoreWarningLevel === "unavailable") {
     return;
   }
 
   try {
-    window.localStorage.setItem(browserDraftStorageKey, serializedDraft);
-    useDraftStore.setState((state) => {
-      const keepWarning =
-        state.draftStorageWarning !== null &&
-        state.draftStorageWarning === state.restoreWarningLevel &&
-        state.draftStorageMessage === state.restoreWarningMessage;
-      const nextWarning = keepWarning
-        ? {
-            draftStorageWarning: state.draftStorageWarning,
-            draftStorageMessage: state.draftStorageMessage
-          }
-        : clearStorageWarningState();
-
-      if (
-        state.draftStorageWarning === nextWarning.draftStorageWarning &&
-        state.draftStorageMessage === nextWarning.draftStorageMessage
-      ) {
-        return state;
-      }
-
-      return nextWarning;
-    });
+    const storage = window.localStorage;
+    storage.setItem(browserDraftStorageKey, serializedDraft);
+    if (storage.getItem(browserDraftStorageKey) !== serializedDraft) {
+      throw new Error("Browser did not retain the draft");
+    }
+    if (useDraftStore.getState().draftStorageWarning) {
+      useDraftStore.setState(clearStorageWarningState());
+    }
   } catch (error) {
-    console.warn("localStorage save failed:", error);
     useDraftStore.setState(buildDraftSaveWarning(error));
   }
 }
@@ -221,11 +217,15 @@ export const useDraftStore = create<DraftStoreState & InternalDraftState>((set, 
   isDirty: false,
   restoredFromBootstrap: initialBootstrap.restored,
   restoreWarningLevel: initialBootstrap.warningLevel,
-  restoreWarningMessage: initialBootstrap.warningMessage,
   draftStorageWarning: initialBootstrap.warningLevel,
   draftStorageMessage: initialBootstrap.warningMessage,
   readDraftBootstrap: () => {
     const bootstrap = readDraftBootstrap();
+    // The initial read may have removed broken JSON before React mounts.
+    if (!bootstrap.restored && !bootstrap.warningLevel && get().draftStorageWarning === "cleared") {
+      bootstrap.warningLevel = "cleared";
+      bootstrap.warningMessage = get().draftStorageMessage;
+    }
     const serializedDraft = serializeDraft(bootstrap.form);
 
     set({
@@ -235,12 +235,9 @@ export const useDraftStore = create<DraftStoreState & InternalDraftState>((set, 
       isDirty: false,
       restoredFromBootstrap: bootstrap.restored,
       restoreWarningLevel: bootstrap.warningLevel,
-      restoreWarningMessage: bootstrap.warningMessage,
       draftStorageWarning: bootstrap.warningLevel,
       draftStorageMessage: bootstrap.warningMessage
     });
-    persistSerializedDraft(serializedDraft);
-
     return bootstrap;
   },
   updateDraft: (partial) => {

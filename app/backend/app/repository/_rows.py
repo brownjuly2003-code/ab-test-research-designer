@@ -4,13 +4,14 @@ import sqlite3
 from typing import Any
 
 from app.backend.app.repository._utils import decode_json_value
+from app.backend.app.services.calculations_service import sequential_design_sizes
 
 
 def row_to_project(row: sqlite3.Row) -> dict[str, Any]:
     project = dict(row)
     payload_json = project.pop("payload_json")
     project["payload"] = decode_json_value(payload_json)
-    project["has_analysis_snapshot"] = bool(project.get("last_analysis_run_id"))
+    project["has_analysis_snapshot"] = bool(project.get("has_analysis_snapshot"))
     project["is_archived"] = bool(project.get("archived_at"))
     return project
 
@@ -18,21 +19,9 @@ def row_to_project(row: sqlite3.Row) -> dict[str, Any]:
 def build_analysis_summary(analysis_payload: dict[str, Any]) -> dict[str, Any]:
     calculations = analysis_payload.get("calculations", {})
     calculation_summary = calculations.get("calculation_summary", {})
-    results = calculations.get("results", {})
+    planned = sequential_design_sizes(calculations) or calculations.get("results", {})
     warnings = calculations.get("warnings", [])
     advice = analysis_payload.get("advice", {})
-
-    # The plan the analysis reported: the sequential maximum when the design has interim looks
-    # (same rule as ``services.calculations_service.planned_design_size``; analyses stored
-    # before the sequential total and duration existed keep their fixed-horizon numbers).
-    if calculations.get("sequential_duration_days") is not None:
-        planned = {
-            "sample_size_per_variant": calculations.get("sequential_adjusted_sample_size"),
-            "total_sample_size": calculations.get("sequential_total_sample_size"),
-            "estimated_duration_days": calculations.get("sequential_duration_days"),
-        }
-    else:
-        planned = results
 
     return {
         "metric_type": calculation_summary.get("metric_type"),

@@ -74,6 +74,10 @@ class ProjectRevisionHistoryResponse(BaseModel):
     revisions: list[ProjectRevisionRecord]
 
 
+class ComparisonSensitivity(SensitivityResponse):
+    sample_size_basis: Literal["per_variant", "average", "unknown"] = "unknown"
+
+
 class ProjectComparisonItem(BaseModel):
     id: str
     project_name: str
@@ -94,7 +98,7 @@ class ProjectComparisonItem(BaseModel):
     executive_summary: str
     warning_severity: str
     recommendation_highlights: list[str]
-    sensitivity: SensitivityResponse | None = None
+    sensitivity: ComparisonSensitivity | None = None
     observed_results: ObservedResultsResponse | None = None
 
 
@@ -127,6 +131,10 @@ class MultiProjectComparisonRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     project_ids: list[str] = Field(min_length=2, max_length=5)
+    analysis_run_ids: dict[str, str] = Field(
+        default_factory=dict,
+        description="Analysis run IDs by project ID. Projects without an entry use their latest analysis run.",
+    )
 
     @model_validator(mode="after")
     def validate_project_ids(self) -> "MultiProjectComparisonRequest":
@@ -140,6 +148,10 @@ class MultiProjectComparisonRequest(BaseModel):
                 raise ValueError("project_ids must be unique")
             seen.add(cleaned)
             normalized_ids.append(cleaned)
+        if self.analysis_run_ids.keys() - seen:
+            raise ValueError("analysis_run_ids must only contain keys from project_ids")
+        if any(not run_id.strip() for run_id in self.analysis_run_ids.values()):
+            raise ValueError("analysis_run_ids must not contain empty values")
         self.project_ids = normalized_ids
         return self
 

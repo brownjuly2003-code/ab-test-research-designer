@@ -23,9 +23,26 @@ import {
   deleteWebhookRequest,
   listWebhookDeliveriesRequest,
   listWebhooksRequest,
-  testWebhookRequest
+  testWebhookRequest,
+  type WebhookSubscriptionRecord
 } from "../lib/api";
 import { changeValue, click, findButton, flushEffects, renderIntoDocument } from "../test/dom";
+
+const partnerAlerts: WebhookSubscriptionRecord = {
+  id: "hook-1",
+  name: "Partner alerts",
+  target_url: "https://example.com/webhook",
+  secret: null,
+  format: "generic",
+  event_filter: ["api_key_created"],
+  scope: "global",
+  api_key_id: null,
+  created_at: "2026-04-21T08:00:00Z",
+  updated_at: "2026-04-21T08:00:00Z",
+  last_delivered_at: null,
+  last_error_at: null,
+  enabled: true
+};
 
 describe("WebhookManager", () => {
   beforeEach(async () => {
@@ -49,23 +66,7 @@ describe("WebhookManager", () => {
 
   it("renders existing subscriptions", async () => {
     vi.mocked(listWebhooksRequest).mockResolvedValue({
-      subscriptions: [
-        {
-          id: "hook-1",
-          name: "Partner alerts",
-          target_url: "https://example.com/webhook",
-          secret: null,
-          format: "generic",
-          event_filter: ["api_key_created"],
-          scope: "global",
-          api_key_id: null,
-          created_at: "2026-04-21T08:00:00Z",
-          updated_at: "2026-04-21T08:00:00Z",
-          last_delivered_at: null,
-          last_error_at: null,
-          enabled: true
-        }
-      ],
+      subscriptions: [partnerAlerts],
       total: 1
     });
 
@@ -81,9 +82,13 @@ describe("WebhookManager", () => {
     }
   });
 
-  it("creates a subscription from the modal and closes on Escape", async () => {
+  it("keeps the created subscription when the initial list arrives late and closes on Escape", async () => {
+    let resolveInitialList: () => void;
+    const initialList = new Promise<Awaited<ReturnType<typeof listWebhooksRequest>>>((resolve) => {
+      resolveInitialList = () => resolve({ subscriptions: [], total: 0 });
+    });
     vi.mocked(listWebhooksRequest)
-      .mockResolvedValueOnce({ subscriptions: [], total: 0 })
+      .mockReturnValueOnce(initialList)
       .mockResolvedValueOnce({
         subscriptions: [
           {
@@ -169,7 +174,13 @@ describe("WebhookManager", () => {
         event_filter: ["project.archive"],
         scope: "global"
       });
-      expect(view.container.textContent).toContain("Slack alerts");
+      const subscriptionRow = () => view.container.querySelector('[data-testid="webhook-subscription-row"]');
+      expect(subscriptionRow()?.querySelector("h4")?.textContent).toBe("Slack alerts");
+
+      await act(async () => {
+        resolveInitialList();
+      });
+      expect(subscriptionRow()?.querySelector("h4")?.textContent).toBe("Slack alerts");
 
       await click(findButton(view.container, "Create webhook"));
       await flushEffects();
@@ -260,5 +271,28 @@ describe("WebhookManager", () => {
     } finally {
       await view.unmount();
     }
+  });
+
+  it("does not reload subscriptions when deletion completes after unmount", async () => {
+    vi.mocked(listWebhooksRequest).mockResolvedValue({ subscriptions: [partnerAlerts], total: 1 });
+    let resolveDeletion: () => void;
+    const deletion = new Promise<Awaited<ReturnType<typeof deleteWebhookRequest>>>((resolve) => {
+      resolveDeletion = () => resolve({ id: partnerAlerts.id, deleted: true });
+    });
+    vi.mocked(deleteWebhookRequest).mockReturnValueOnce(deletion);
+
+    const view = await renderWebhookManager();
+    try {
+      await click(findButton(view.container, "Delete"));
+      expect(deleteWebhookRequest).toHaveBeenCalledWith(partnerAlerts.id);
+      expect(listWebhooksRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      await view.unmount();
+    }
+
+    await act(async () => {
+      resolveDeletion();
+    });
+    expect(listWebhooksRequest).toHaveBeenCalledTimes(1);
   });
 });

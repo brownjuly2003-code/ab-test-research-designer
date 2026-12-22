@@ -18,7 +18,17 @@ from app.backend.app.stats.unconditional_exact import (
     boschloo_exact_test,
 )
 
-from .common import _bounded_probability, _verdict, standard_normal_cdf
+from .common import (
+    _bounded_probability,
+    _confidence_percent,
+    _format_compared_value,
+    _format_observed_pair,
+    _format_observed_value,
+    _format_p_value_at_alpha,
+    _significance_text,
+    _verdict,
+    standard_normal_cdf,
+)
 
 
 def _analyze_fisher_exact(obs: ObservedResultsBinary | None) -> ResultsResponse:
@@ -93,13 +103,13 @@ def _binary_exact_response(
     metric_type: str,
     interpretation_key: str,
 ) -> ResultsResponse:
-    """Assemble the ``ResultsResponse`` for a 2x2 exact analyzer (Fisher or Boschloo).
+    """Assemble the ``ResultsResponse`` for a 2x2 exact analyzer.
 
-    Both exact tests read the same 2x2 counts and report the same descriptive effect (risk difference +
+    All three tests read the same 2x2 counts and report the same descriptive effect (risk difference +
     Newcombe CI, odds ratio + mid-p conditional CI, descriptive large-sample power) — they differ only
     in the p-value (supplied in ``result``), the ``metric_type`` tag, and the interpretation sentence's
     lead-in key. ``result`` carries the p-value plus the test-agnostic table statistics (rates, odds
-    ratio, risk difference) produced by :func:`fisher_exact_test` / :func:`boschloo_exact_test`.
+    ratio, risk difference).
     """
     p1 = result["control_rate"]
     p2 = result["treatment_rate"]
@@ -141,27 +151,19 @@ def _binary_exact_response(
         obs.treatment_users,
         obs.alpha,
     )
-    if odds_ratio_ci is None:
-        effect_size_ci_lower: float | None = None
-        effect_size_ci_upper: float | None = None
-    else:
-        or_lower, or_upper = odds_ratio_ci
-        effect_size_ci_lower = round(or_lower, 4)
-        effect_size_ci_upper = None if or_upper is None else round(or_upper, 4)
-
     return ResultsResponse(
         metric_type=metric_type,
-        observed_effect=round(effect * 100, 4),
-        observed_effect_relative=round(relative_effect * 100, 2) if relative_effect is not None else None,
-        control_rate=round(p1 * 100, 4),
-        treatment_rate=round(p2 * 100, 4),
-        ci_lower=round(ci_lower * 100, 4),
-        ci_upper=round(ci_upper * 100, 4),
-        ci_level=round(1 - obs.alpha, 4),
-        p_value=round(_bounded_probability(p_value), 6),
-        test_statistic=round(odds_ratio, 4) if odds_ratio is not None else 0.0,
+        observed_effect=effect * 100,
+        observed_effect_relative=relative_effect * 100 if relative_effect is not None else None,
+        control_rate=p1 * 100,
+        treatment_rate=p2 * 100,
+        ci_lower=ci_lower * 100,
+        ci_upper=ci_upper * 100,
+        ci_level=1 - obs.alpha,
+        p_value=p_value,
+        test_statistic=odds_ratio if odds_ratio is not None else 0.0,
         is_significant=is_significant,
-        power_achieved=round(_bounded_probability(power_achieved), 3),
+        power_achieved=_bounded_probability(power_achieved),
         verdict=_verdict(is_significant, effect, obs.alpha),
         interpretation=_interpretation_binary_exact(
             interpretation_key=interpretation_key,
@@ -172,12 +174,12 @@ def _binary_exact_response(
             p_value=p_value,
             is_significant=is_significant,
             odds_ratio_ci=odds_ratio_ci,
-            ci_level=1 - obs.alpha,
+            alpha=obs.alpha,
         ),
-        effect_size=round(odds_ratio, 4) if odds_ratio is not None else None,
+        effect_size=odds_ratio,
         effect_size_label=translate("results.effect_size.odds_ratio"),
-        effect_size_ci_lower=effect_size_ci_lower,
-        effect_size_ci_upper=effect_size_ci_upper,
+        effect_size_ci_lower=odds_ratio_ci[0] if odds_ratio_ci else None,
+        effect_size_ci_upper=odds_ratio_ci[1] if odds_ratio_ci else None,
     )
 
 
@@ -191,27 +193,24 @@ def _interpretation_binary_exact(
     p_value: float,
     is_significant: bool,
     odds_ratio_ci: tuple[float, float | None] | None = None,
-    ci_level: float,
+    alpha: float,
 ) -> str:
-    significance_text = translate(
-        "results.significance.significant"
-        if is_significant
-        else "results.significance.not_significant"
-    )
-    odds_ratio_text = (
-        f"{odds_ratio:.4f}"
-        if odds_ratio is not None
-        else translate("results.fisher_exact.odds_ratio_undefined")
-    )
+    if odds_ratio is not None:
+        odds_ratio_text = _format_compared_value(odds_ratio, 1)
+    elif p1 > p2:
+        odds_ratio_text = "∞"
+    else:
+        odds_ratio_text = translate("results.fisher_exact.odds_ratio_undefined")
+    control, treatment = _format_observed_pair(p1 * 100, p2 * 100)
     interpretation = translate(
         interpretation_key,
         {
-            "treatment": f"{p2 * 100:.4f}",
-            "control": f"{p1 * 100:.4f}",
-            "effect": f"{effect * 100:+.4f}",
+            "treatment": treatment,
+            "control": control,
+            "effect": _format_observed_value(effect * 100, signed=True),
             "oddsRatio": odds_ratio_text,
-            "pValue": f"{p_value:.6f}",
-            "significance": significance_text,
+            "pValue": _format_p_value_at_alpha(p_value, alpha),
+            "significance": _significance_text(is_significant),
         },
     )
     if odds_ratio_ci is not None:
@@ -219,9 +218,9 @@ def _interpretation_binary_exact(
         interpretation += " " + translate(
             "results.fisher_exact.odds_ratio_midp_ci",
             {
-                "ciLevel": f"{ci_level * 100:.1f}",
-                "lower": f"{or_lower:.4f}",
-                "upper": "∞" if or_upper is None else f"{or_upper:.4f}",
+                "ciLevel": _confidence_percent(alpha, keep_decimal=True),
+                "lower": _format_compared_value(or_lower, 1),
+                "upper": "∞" if or_upper is None else _format_compared_value(or_upper, 1),
             },
         )
     return interpretation

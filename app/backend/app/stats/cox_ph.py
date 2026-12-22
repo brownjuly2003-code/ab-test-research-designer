@@ -44,6 +44,7 @@ from fractions import Fraction
 from statistics import NormalDist
 
 from app.backend.app.stats.binary import standard_normal_sf
+from app.backend.app.stats.intervals import symmetric_test_interval
 from app.backend.app.stats.survival import (
     MAX_SURVIVAL_TOTAL,
     _event_risk_sets,
@@ -140,17 +141,9 @@ def cox_ph_treatment_effect(
     p_value = 2.0 * standard_normal_sf(abs(z_statistic))
     p_value = min(1.0, max(0.0, p_value))
     z_critical = -_STANDARD_NORMAL.inv_cdf(alpha / 2.0)
-    margin = z_critical * standard_error
-    log_lower, log_upper = beta - margin, beta + margin
-    if abs(abs(z_statistic) - z_critical) <= 8 * math.ulp(z_critical):
-        # Subtracting nearly equal z-scores can put the near-null limit on the wrong
-        # side of one. The two-sided tail has derivative -2φ(z) at |z|, so recover
-        # the tiny difference from p - alpha; the quadratic term is below precision here.
-        delta = (p_value - alpha) / (2 * _STANDARD_NORMAL.pdf(z_statistic)) * standard_error
-        if beta < 0:
-            log_upper = delta
-        else:
-            log_lower = -delta
+    log_lower, log_upper = symmetric_test_interval(
+        beta, standard_error, z_critical, p_value, alpha, _STANDARD_NORMAL.pdf
+    )
     return {
         "log_hazard_ratio": beta,
         "standard_error": standard_error,

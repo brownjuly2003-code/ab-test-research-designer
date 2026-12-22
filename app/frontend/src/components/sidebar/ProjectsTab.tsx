@@ -9,6 +9,7 @@ import { formatProjectTimestamp } from "./formatters";
 import type { ProjectFilters } from "./useProjectFilters";
 import { useProjectStats } from "./useProjectStats";
 import { useSidebarActions } from "./useSidebarActions";
+import WorkspaceBackup from "./WorkspaceBackup";
 
 type ProjectsTabProps = {
   filters: ProjectFilters;
@@ -20,8 +21,6 @@ export default function ProjectsTab({ filters, isAdmin, onImportWorkspace }: Pro
   const { t } = useTranslation();
   const {
     loadingProjects,
-    importingWorkspace,
-    exportingWorkspace,
     deletingProjectId,
     restoringProjectId,
     savedProjects: allSavedProjects,
@@ -162,12 +161,13 @@ export default function ProjectsTab({ filters, isAdmin, onImportWorkspace }: Pro
         </div>
         {!activeProjectId ? (
           <p className="muted">{t("sidebarPanel.projectHistory.empty")}</p>
-        ) : projectHistoryError ? (
+        ) : projectHistoryError && !projectHistory ? (
           <div className="status">{t("sidebarPanel.projectHistory.unavailable")} {projectHistoryError}</div>
         ) : loadingProjectHistory && !projectHistory ? (
           <p className="muted">{t("sidebarPanel.projectHistory.loading")}</p>
         ) : projectHistory ? (
           <>
+            {projectHistoryError ? <div className="status" role="status">{t("sidebarPanel.common.refreshFailed")} {projectHistoryError}</div> : null}
             <p className="muted">
               {t("sidebarPanel.projectHistory.summary", {
                 analysisVisible: projectHistory.analysis_runs.length,
@@ -284,12 +284,13 @@ export default function ProjectsTab({ filters, isAdmin, onImportWorkspace }: Pro
         </div>
         {!activeProjectId ? (
           <p className="muted">{t("sidebarPanel.revisions.empty")}</p>
-        ) : projectRevisionsError ? (
+        ) : projectRevisionsError && !projectRevisions ? (
           <div className="status">{t("sidebarPanel.revisions.unavailable")} {projectRevisionsError}</div>
         ) : loadingProjectRevisions && !projectRevisions ? (
           <p className="muted">{t("sidebarPanel.revisions.loading")}</p>
         ) : projectRevisions ? (
           <>
+            {projectRevisionsError ? <div className="status" role="status">{t("sidebarPanel.common.refreshFailed")} {projectRevisionsError}</div> : null}
             <p className="muted">
               {t("sidebarPanel.revisions.summary", {
                 visible: projectRevisions.revisions.length,
@@ -370,7 +371,7 @@ export default function ProjectsTab({ filters, isAdmin, onImportWorkspace }: Pro
             <p className="muted">
               {t("sidebarPanel.savedProjects.shownExperiments", { count: filters.filteredProjects.length })}
             </p>
-            {filters.compareCandidates.length > 0 ? (
+            {filters.compareCandidateIds.size > 0 ? (
               <>
                 <p className="muted">{t("sidebarPanel.savedProjects.compareDescription")}</p>
                 <div className="actions">
@@ -450,13 +451,14 @@ export default function ProjectsTab({ filters, isAdmin, onImportWorkspace }: Pro
                     </div>
                   </div>
                   <div className="actions">
-                    {project.has_analysis_snapshot && !project.is_archived ? (
+                    {filters.compareCandidateIds.has(project.id) ? (
                       <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                         <input
                           data-project-id={project.id}
                           data-testid="project-compare-checkbox"
                           type="checkbox"
                           checked={filters.selectedComparisonProjectIds.includes(project.id)}
+                          disabled={filters.comparisonLimitReached && !filters.selectedComparisonProjectIds.includes(project.id)}
                           onChange={(event) => filters.toggleComparisonSelection(project.id, event.target.checked)}
                         />
                         <span>{t("sidebarPanel.savedProjects.actions.selectForComparison")}</span>
@@ -579,24 +581,11 @@ export default function ProjectsTab({ filters, isAdmin, onImportWorkspace }: Pro
         </div>
       ) : null}
 
-      <div className="card">
-        <div className="section-heading">
-          <div>
-            <h3>{t("sidebarPanel.workspaceBackup.title")}</h3>
-            <p className={`muted ${styles["compact-text"]}`}>
-              {t("sidebarPanel.workspaceBackup.projectsDescription")}
-            </p>
-          </div>
-        </div>
-        <div className="actions">
-          <button className="btn ghost" disabled={exportingWorkspace} onClick={onExportWorkspace}>
-            {exportingWorkspace ? t("sidebarPanel.workspaceBackup.exporting") : t("sidebarPanel.workspaceBackup.export")}
-          </button>
-          <button className="btn secondary" disabled={!canMutateBackend || importingWorkspace} onClick={onImportWorkspace}>
-            {importingWorkspace ? t("sidebarPanel.workspaceBackup.importing") : t("sidebarPanel.workspaceBackup.import")}
-          </button>
-        </div>
-      </div>
+      <WorkspaceBackup
+        description={t("sidebarPanel.workspaceBackup.projectsDescription")}
+        onImport={onImportWorkspace}
+        onExport={onExportWorkspace}
+      />
     </>
   );
 }

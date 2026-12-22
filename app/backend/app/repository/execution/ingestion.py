@@ -1,7 +1,6 @@
 """Exposure/conversion/identity/strata ingestion and summary counts."""
 from __future__ import annotations
 
-import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -9,11 +8,11 @@ from typing import Any
 from app.backend.app.constants import (
     HOLDOUT_VARIATION_INDEX,
 )
-from app.backend.app.repository._core import _BackendCore
-from app.backend.app.repository._utils import _normalize_occurred_at
+from app.backend.app.repository._monitoring import _MonitoringPlansMixin
+from app.backend.app.repository._utils import _normalize_occurred_at, decode_json_value
 
 
-class _IngestionMixin(_BackendCore):
+class _IngestionMixin(_MonitoringPlansMixin):
     def record_exposures(self, experiment_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
         """Record exposure events with first-exposure-wins dedup.
 
@@ -25,7 +24,7 @@ class _IngestionMixin(_BackendCore):
         timestamp = datetime.now(UTC).isoformat()
         recorded = 0
         with self._transaction() as connection:
-            self._ensure_project_active(connection, experiment_id)
+            project = self._require_active_project(self._lock_monitoring_project(connection, experiment_id))
             for item in items:
                 cursor = connection.execute(
                     """
@@ -44,6 +43,8 @@ class _IngestionMixin(_BackendCore):
                 )
                 if cursor.rowcount == 1:
                     recorded += 1
+            if items:
+                self._bind_monitoring_plan(connection, experiment_id, decode_json_value(project["payload_json"]))
         received = len(items)
         return {"received": received, "recorded": recorded, "deduplicated": received - recorded}
 
@@ -274,63 +275,6 @@ class _IngestionMixin(_BackendCore):
                     recorded += 1
         received = len(items)
         return {"received": received, "recorded": recorded, "deduplicated": received - recorded}
-
-    def get_monitoring_plan(self, experiment_id: str) -> dict[str, Any] | None:
-        """The stored monitoring plan of an experiment, or ``None`` when none is bound yet."""
-        with self._transaction() as connection:
-            row = connection.execute(
-                "SELECT plan_json FROM monitoring_plans WHERE experiment_id = ?",
-                (experiment_id,),
-            ).fetchone()
-        if row is None:
-            return None
-        plan = json.loads(row["plan_json"])
-        return plan if isinstance(plan, dict) else None
-
-    def save_monitoring_plan(
-        self,
-        experiment_id: str,
-        plan: dict[str, Any],
-        replaces: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Bind the monitoring plan and return the plan now in force.
-
-        The first stored plan wins: with ``replaces=None`` the plan is inserted only when the
-        experiment has none, so two writers that both found no plan (say, two application
-        versions with different sizing code during a rolling upgrade) end up with one plan,
-        and the later one gets the earlier one back. ``replaces`` is the stored plan the caller
-        read and wants to supersede after a design edit; the swap happens only while that plan
-        is still the stored one.
-
-        Archived experiments are still read, so there is no active-project check here.
-        """
-        timestamp = datetime.now(UTC).isoformat()
-        plan_json = json.dumps(plan, sort_keys=True)
-        with self._transaction() as connection:
-            if replaces is None:
-                connection.execute(
-                    """
-                    INSERT INTO monitoring_plans (experiment_id, plan_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(experiment_id) DO NOTHING
-                    """,
-                    (experiment_id, plan_json, timestamp, timestamp),
-                )
-            else:
-                connection.execute(
-                    """
-                    UPDATE monitoring_plans
-                    SET plan_json = ?, updated_at = ?
-                    WHERE experiment_id = ? AND plan_json = ?
-                    """,
-                    (plan_json, timestamp, experiment_id, json.dumps(replaces, sort_keys=True)),
-                )
-            row = connection.execute(
-                "SELECT plan_json FROM monitoring_plans WHERE experiment_id = ?",
-                (experiment_id,),
-            ).fetchone()
-        stored = json.loads(row["plan_json"]) if row is not None else None
-        return stored if isinstance(stored, dict) else plan
 
     def get_user_exposure(self, experiment_id: str, user_id: str) -> dict[str, Any] | None:
         """The recorded (first-exposure-wins) exposure for one user, or ``None``.

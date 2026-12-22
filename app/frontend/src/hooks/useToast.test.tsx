@@ -4,6 +4,7 @@ import { act } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import ToastSystem from "../components/ToastSystem";
+import i18n from "../i18n";
 import { renderIntoDocument, click, flushEffects } from "../test/dom";
 import { useToast } from "./useToast";
 
@@ -27,6 +28,35 @@ function ToastHarness() {
 }
 
 describe("useToast", () => {
+  it.each([
+    { locale: "ar", label: "إغلاق", name: "إغلاق الإشعار" },
+    { locale: "de", label: "Schließen", name: "Benachrichtigung schließen" },
+    { locale: "en", label: "Close", name: "Close notification" },
+    { locale: "es", label: "Cerrar", name: "Cerrar notificación" },
+    { locale: "fr", label: "Fermer", name: "Fermer la notification" },
+    { locale: "ru", label: "Закрыть", name: "Закрыть уведомление" },
+    { locale: "zh", label: "关闭", name: "关闭通知" }
+  ])("labels the notification close button in $locale", async ({ locale, label, name }) => {
+    const previousLanguage = i18n.language;
+    await i18n.changeLanguage(locale);
+    const view = await renderIntoDocument(<ToastHarness />);
+    try {
+      expect(i18n.resolvedLanguage).toBe(locale);
+      const addToastButton = view.container.querySelector("button");
+      if (!(addToastButton instanceof HTMLButtonElement)) {
+        throw new Error("Add toasts button was not rendered");
+      }
+      await click(addToastButton);
+
+      const button = view.container.querySelector('[role="alert"] button');
+      expect(button?.textContent).toBe(label);
+      expect(button?.getAttribute("aria-label")).toBe(name);
+    } finally {
+      await view.unmount();
+      await i18n.changeLanguage(previousLanguage);
+    }
+  });
+
   it("stacks multiple toasts, auto-dismisses non-errors, and keeps errors persistent", async () => {
     vi.useFakeTimers();
     const view = await renderIntoDocument(<ToastHarness />);
@@ -57,7 +87,7 @@ describe("useToast", () => {
       expect(alerts.some((alert) => alert.textContent?.includes("Analysis failed") ?? false)).toBe(true);
 
       const closeButton = Array.from(document.body.querySelectorAll("button")).find(
-        (button) => button.getAttribute("aria-label") === "Dismiss toast"
+        (button) => button.getAttribute("aria-label") === "Close notification"
       );
       if (!(closeButton instanceof HTMLButtonElement)) {
         throw new Error("Toast close button was not rendered");

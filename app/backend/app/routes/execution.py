@@ -19,7 +19,6 @@ from app.backend.app.schemas.api import (
 )
 from app.backend.app.services.decision_service import synthesize_decision
 from app.backend.app.services.live_stats_service import build_live_stats
-from app.backend.app.services.monitoring_plan_service import bind_monitoring_plan
 
 if TYPE_CHECKING:
     from app.backend.app.config import Settings
@@ -51,11 +50,6 @@ def create_execution_router(
             experiment_id,
             [event.model_dump() for event in payload.exposures],
         )
-        if result["received"] > 0:
-            # The experiment is running: bind the plan it is read against. This is the
-            # write-authorized moment for it (the reads stay reads), and a storage error
-            # surfaces here as a failed request; exposures dedup, so the retry is safe.
-            bind_monitoring_plan(repository, experiment_id)
         return IngestResultResponse.model_validate(result)
 
     @router.post(

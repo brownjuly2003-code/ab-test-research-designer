@@ -6,7 +6,7 @@ Editable installs resolve ``__file__``-relative reads against the source tree, s
 non-editable wheel and checks its namelist:
 
 * required runtime resources present (ABX schemas, i18n catalogs, built-in
-  YAML templates) — names taken from the filesystem;
+  YAML templates, PDF fonts and their license);
 * tests, sqlite databases, ``.env``, frontend sources, ``node_modules`` and the
   the remaining reserved legacy module absent.
 
@@ -90,10 +90,14 @@ def collect_required_payload_paths(repo_root: Path) -> tuple[list[str], list[str
     Returns ``(paths, errors)``. *errors* is non-empty when a required group
     has no files on disk (a silent empty glob would otherwise pass).
     """
+    pdf_fonts = repo_root / "app" / "backend" / "app" / "services" / "fonts"
     groups: tuple[tuple[str, Path, str], ...] = (
         ("ABX schemas", repo_root / "app" / "backend" / "app" / "evidence" / "contracts" / "schemas" / "abx" / "0.1", "*.json"),
         ("i18n catalogs", repo_root / "app" / "backend" / "app" / "i18n", "*.json"),
         ("built-in templates", repo_root / "app" / "backend" / "templates", "*.yaml"),
+        ("Devanagari PDF regular font", pdf_fonts, "NotoSansDevanagari-Regular.ttf"),
+        ("Devanagari PDF bold font", pdf_fonts, "NotoSansDevanagari-Bold.ttf"),
+        ("Devanagari PDF font license", pdf_fonts, "OFL.txt"),
     )
     paths: list[str] = []
     errors: list[str] = []

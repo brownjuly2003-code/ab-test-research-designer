@@ -30,3 +30,11 @@ def test_interior_count_gt_zero_keeps_wilson_lower_bound() -> None:
     assert verdict.status == "breached"
     assert verdict.bound == expected
     assert expected > 0.0
+
+
+def test_single_failure_keeps_the_guardrail_below_the_breach_threshold() -> None:
+    users = 4_000_000_000_000_000
+    verdict = compute_guardrail_harm_verdict(users - 1, users, "gte", 0.999999999999999, 0.05)
+    # The lower root of the Wilson score equation, evaluated at 80-digit precision.
+    assert verdict.status == "warning"
+    assert verdict.bound == 0.9999999999999989

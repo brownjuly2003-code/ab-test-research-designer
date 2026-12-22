@@ -10,6 +10,7 @@ import uuid
 from datetime import UTC, datetime
 
 from app.backend.app.repository._utils import JsonParam
+from app.backend.app.schemas.legacy_guardrails import migrate_named_guardrails
 
 
 def create_history_tables(connection: sqlite3.Connection) -> None:
@@ -526,38 +527,11 @@ def migrate_db(connection: sqlite3.Connection) -> None:
         else:
             return None
 
-        metrics = payload.get("metrics")
-        if not isinstance(metrics, dict):
+        if not isinstance(payload, dict):
             return None
-
-        guardrail_metrics = metrics.get("guardrail_metrics")
-        if not isinstance(guardrail_metrics, list):
-            return None
-
-        normalized_guardrails = []
-        changed = False
-        for item in guardrail_metrics:
-            if item == "payment_error_rate":
-                normalized_guardrails.append(
-                    {
-                        "name": "Payment error rate",
-                        "metric_type": "binary",
-                        "baseline_rate": 2.4,
-                    }
-                )
-                changed = True
-            else:
-                normalized_guardrails.append(item)
-
-        if not changed:
-            return None
-
-        normalized_metrics = dict(metrics)
-        normalized_metrics["guardrail_metrics"] = normalized_guardrails
-        normalized_payload = dict(payload)
-        normalized_payload["metrics"] = normalized_metrics
+        normalized_payload = migrate_named_guardrails(payload)
         # JsonParam so PostgreSQL JSONB columns get typed Jsonb, not a guessed string.
-        return JsonParam(normalized_payload)
+        return None if normalized_payload is payload else JsonParam(normalized_payload)
 
     create_history_tables(connection)
     create_audit_tables(connection)
@@ -595,7 +569,7 @@ def backfill_analysis_runs(connection: sqlite3.Connection) -> None:
             SELECT id
             FROM analysis_runs
             WHERE project_id = ?
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id DESC
             LIMIT 1
             """,
             (row["id"],),
@@ -624,7 +598,7 @@ def backfill_analysis_runs(connection: sqlite3.Connection) -> None:
 def backfill_project_revisions(connection: sqlite3.Connection) -> None:
     rows = connection.execute(
         """
-        SELECT id, payload_json, created_at
+        SELECT id, payload_json, created_at, updated_at
         FROM projects
         WHERE id NOT IN (
             SELECT project_id
@@ -634,6 +608,9 @@ def backfill_project_revisions(connection: sqlite3.Connection) -> None:
     ).fetchall()
 
     for row in rows:
+        # A legacy project stores its latest design, which may postdate a saved analysis.
+        revision_at = row["updated_at"]
+        source = "create" if revision_at == row["created_at"] else "update"
         connection.execute(
             """
             INSERT INTO project_revisions (id, project_id, payload_json, source, created_at)
@@ -643,7 +620,7 @@ def backfill_project_revisions(connection: sqlite3.Connection) -> None:
                 str(uuid.uuid4()),
                 row["id"],
                 row["payload_json"],
-                "create",
-                row["created_at"],
+                source,
+                revision_at,
             ),
         )

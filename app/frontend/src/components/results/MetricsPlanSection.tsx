@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
 
+import { formatSensitivityNumber } from "../../lib/formatNumber";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { useProjectStore } from "../../stores/projectStore";
 import styles from "./MetricsPlanSection.module.css";
@@ -38,23 +39,31 @@ export default function MetricsPlanSection() {
           <h3>{t("results.metricsPlan.guardrailMetrics")}</h3>
           <p className="muted">{t("results.metricsPlan.guardrailMetricsDescription")}</p>
           <div className={styles["guardrail-stack"]}>
-            {(displayedAnalysis.report.guardrail_metrics ?? []).map((guardrail, index) => (
-              <div key={`${guardrail.name}-${index}`} className={styles["guardrail-report-row"]}>
-                <div>
-                  <strong>{guardrail.name}</strong>
-                  <div className="muted">
-                    {t("results.metricsPlan.baseline")}: {guardrail.baseline}
-                    {guardrail.metric_type === "binary" ? "%" : ""}
+            {(displayedAnalysis.report.guardrail_metrics ?? []).map((guardrail, index) => {
+              const binary = guardrail.metric_type === "binary";
+              const detectableMde = binary ? guardrail.detectable_mde_pp : guardrail.detectable_mde_absolute;
+              const formattedMde = typeof detectableMde === "number" && Number.isFinite(detectableMde)
+                ? formatSensitivityNumber(detectableMde)
+                : null;
+
+              return (
+                <div key={`${guardrail.name}-${index}`} className={styles["guardrail-report-row"]}>
+                  <div>
+                    <strong>{guardrail.name}</strong>
+                    <div className="muted">
+                      {t("results.metricsPlan.baseline")}: {guardrail.baseline}
+                      {binary ? "%" : ""}
+                    </div>
                   </div>
+                  {formattedMde !== null && (
+                    <div className={styles["guardrail-detectable-change"]}>
+                      {`>= ${binary ? t("results.liveStats.percentagePoints", { value: formattedMde }) : formattedMde}`}
+                    </div>
+                  )}
+                  <div className="muted">{guardrail.note}</div>
                 </div>
-                <div className={styles["guardrail-detectable-change"]}>
-                  {guardrail.metric_type === "binary"
-                    ? `>= ${guardrail.detectable_mde_pp} pp`
-                    : `>= ${guardrail.detectable_mde_absolute}`}
-                </div>
-                <div className="muted">{guardrail.note}</div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       ) : null}

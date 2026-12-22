@@ -54,7 +54,7 @@ class ObservedResultsRanked(BaseModel):
 
     Unlike the binary / continuous observed-results models, which carry only summary statistics, these
     tests need the actual observations: they rank or resample the pooled sample. Each arm is capped at
-    ``MAX_OBSERVED_SAMPLE_SIZE`` because the Hodges–Lehmann CI materializes all pairwise differences.
+    ``MAX_OBSERVED_SAMPLE_SIZE`` to bound the number of pairs considered for the Hodges–Lehmann CI.
     ``quantile`` is consumed only by the quantile treatment-effect analyzer (which quantile to compare,
     median by default) and ``trim`` only by the Yuen–Welch trimmed-means analyzer (the fraction
     trimmed from each tail before the robust mean test); the other analyzers ignore them.
@@ -242,9 +242,9 @@ class _ResultsSummary(BaseModel):
     # correlation) and its i18n label. ``None`` for the mean-based binary / continuous / ratio paths.
     effect_size: float | None = None
     effect_size_label: str | None = None
-    # Fisher's exact only: the mid-p conditional exact confidence interval for the odds ratio (the
-    # ``effect_size``). ``effect_size_ci_upper`` is ``None`` when the interval is unbounded above (+∞);
-    # both are ``None`` for every other analyzer and when no estimable interval exists.
+    # The three exact binary tests report a conditional mid-p interval for the control/treatment
+    # odds ratio. A finite lower bound with a null upper bound denotes +∞. Both are null when the
+    # interval is unavailable.
     effect_size_ci_lower: float | None = None
     effect_size_ci_upper: float | None = None
 

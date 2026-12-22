@@ -8,6 +8,7 @@ type AccordionProps = {
   badge?: string;
   badgeColor?: "accent" | "warn" | "danger";
   defaultOpen?: boolean;
+  mountOnOpen?: boolean;
   children: ReactNode;
 };
 
@@ -16,9 +17,12 @@ export default function Accordion({
   badge,
   badgeColor = "accent",
   defaultOpen = false,
+  mountOnOpen = false,
   children
 }: AccordionProps) {
   const [open, setOpen] = useState(defaultOpen);
+  // Keep visited forms mounted so collapsing them preserves their inputs.
+  const [hasOpened, setHasOpened] = useState(defaultOpen);
   const id = useId().replace(/:/g, "");
   const headingId = `accordion-heading-${id}`;
   const panelId = `accordion-panel-${id}`;
@@ -31,7 +35,10 @@ export default function Accordion({
         aria-expanded={open}
         aria-controls={panelId}
         id={headingId}
-        onClick={() => setOpen((current) => !current)}
+        onClick={() => {
+          setHasOpened(true);
+          setOpen(current => !current);
+        }}
       >
         <span className={styles["accordion-title-group"]}>
           <Icon
@@ -50,7 +57,7 @@ export default function Accordion({
         aria-hidden={!open}
         className={`${styles["accordion-body"]} ${open ? styles.open : ""}`}
       >
-        <div className={styles["accordion-inner"]}>{children}</div>
+        <div className={styles["accordion-inner"]}>{!mountOnOpen || hasOpened ? children : null}</div>
       </div>
     </section>
   );

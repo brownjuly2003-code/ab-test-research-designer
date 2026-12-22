@@ -30,6 +30,7 @@ type ComparisonWithMonteCarlo = MultiProjectComparison & {
 
 type DistributionViewProps = {
   comparison: MultiProjectComparison;
+  analysisRunIds: Record<string, string>;
 };
 
 type HistogramRow = {
@@ -181,7 +182,7 @@ function CustomTooltip({
   );
 }
 
-export default function DistributionView({ comparison }: DistributionViewProps) {
+export default function DistributionView({ comparison, analysisRunIds }: DistributionViewProps) {
   const { t } = useTranslation();
   const panelId = useId();
   const sliderId = useId();
@@ -205,6 +206,7 @@ export default function DistributionView({ comparison }: DistributionViewProps) 
     setLoadError("");
     try {
       const response = await compareMultipleProjectsRequest(projectIds, {
+        analysisRunIds,
         includeMonteCarlo: true,
         monteCarloSimulations: DEFAULT_SIMULATIONS,
       });

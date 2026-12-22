@@ -7,6 +7,12 @@ from time import perf_counter
 import pytest
 
 from app.backend.app.repository import ProjectRepository
+from app.backend.app.repository.execution.population import (
+    aggregate_query_params,
+    event_timing_pairs_sql,
+    stratified_aggregate_sql,
+    stratified_query_params,
+)
 from app.backend.app.services.calculations_service import calculate_experiment_metrics
 from app.backend.app.stats.cox_ph import cox_ph_treatment_effect
 
@@ -148,3 +154,40 @@ def test_live_read_rollups_stay_well_under_a_second_at_scale(tmp_path: Path) -> 
 
     assert primary_s < 2.0, f"primary rollup took {primary_s * 1000:.0f}ms at 2000 users"
     assert cuped_s < 2.0, f"CUPED rollup took {cuped_s * 1000:.0f}ms at 2000 users"
+
+
+@pytest.mark.parametrize("rollup", ["strata", "timing"])
+def test_live_population_joins_avoid_per_user_rescans(tmp_path: Path, rollup: str) -> None:
+    """Count SQLite VM steps so a slow CI host cannot look like a quadratic join."""
+    repo, exp = _scale_repo(tmp_path)
+    if rollup == "strata":
+        repo.record_strata(
+            exp,
+            [{"user_id": f"u{i}", "stratum": f"s{i // 2 % 2}"} for i in range(2000)],
+        )
+        query = stratified_aggregate_sql()
+        params = stratified_query_params(exp, "purchase")
+    else:
+        # The timing join must retain separate events even at an identical timestamp.
+        event = {"user_id": "u1", "metric": "purchase", "occurred_at": "2026-01-02T12:00:00+00:00"}
+        repo.record_conversions(exp, [event, event])
+        query = event_timing_pairs_sql()
+        params = aggregate_query_params(exp, "purchase")
+
+    steps = 0
+
+    def count_steps() -> int:
+        nonlocal steps
+        steps += 10_000
+        return 0
+
+    with repo._transaction() as conn:
+        conn.set_progress_handler(count_steps, 10_000)
+        rows = conn.execute(query, params).fetchall()
+        conn.set_progress_handler(None, 0)
+    if rollup == "strata":
+        assert [(row["exposed_users"], row["converted_users"]) for row in rows] == [(500, 400)] * 4
+    else:
+        assert len(rows) == 1602
+    # Indexed joins take about 0.4–1.0M steps here. Repeated scans took 81–131M.
+    assert steps < 8_000_000, f"{rollup} used {steps:,} VM steps at 2000 users"

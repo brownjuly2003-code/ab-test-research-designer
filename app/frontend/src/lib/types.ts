@@ -219,11 +219,7 @@ export type ApiErrorResponse = {
 
 export type WarningItem = ApiCalculationResponse["warnings"][number];
 export type CalculationSummary = ApiCalculationResponse["calculation_summary"];
-export type CalculationResponse = ApiCalculationResponse & {
-  bayesian_sample_size_per_variant?: number | null;
-  bayesian_credibility?: number | null;
-  bayesian_note?: string | null;
-};
+export type CalculationResponse = ApiCalculationResponse;
 export type ReportResponse = ApiExperimentReport;
 export type AdvicePayload = NonNullable<ApiLlmAdviceResponse["advice"]>;
 export type AdviceResponse = ApiLlmAdviceResponse;
@@ -366,7 +362,7 @@ export type ReviewSection = {
 };
 export type DraftTransferFile = {
   schema_version: number;
-  payload: ExperimentInputPayload;
+  payload: Omit<ExperimentInputPayload, "setup"> & { setup: SetupPayloadSection | SetupDraftSection };
 };
 export type WizardStepKey = FullPayloadSectionKey | "review";
 export type WizardStep = {

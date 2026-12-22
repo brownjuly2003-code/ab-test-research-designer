@@ -1,12 +1,14 @@
 import { useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
+import styles from "./ChartErrorBoundary.module.css";
 import ErrorBoundary from "./ErrorBoundary";
 
 type ChartErrorBoundaryProps = {
   children: ReactNode;
   rawData?: unknown;
   data?: unknown;
+  recovery?: ReactNode;
   onError?: (error: Error) => void;
 };
 
@@ -22,6 +24,7 @@ export default function ChartErrorBoundary({
   children,
   rawData,
   data,
+  recovery,
   onError
 }: ChartErrorBoundaryProps) {
   const { t } = useTranslation();
@@ -32,13 +35,21 @@ export default function ChartErrorBoundary({
     <ErrorBoundary
       onError={(error) => {
         onError?.(error);
-        queueMicrotask(() => fallbackRef.current?.focus());
+        queueMicrotask(() => {
+          const fallback = fallbackRef.current;
+          if (fallback && document.activeElement === document.body && !fallback.closest('[aria-hidden="true"]')) {
+            fallback.focus();
+          }
+        });
       }}
       fallback={(
         <div ref={fallbackRef} className="card" role="alert" tabIndex={-1}>
           <strong>{t("chartErrorBoundary.title")}</strong>
           <div className="muted">{t("chartErrorBoundary.description")}</div>
-          {fallbackData !== undefined ? <pre>{formatChartData(fallbackData)}</pre> : null}
+          {recovery}
+          {fallbackData !== undefined ? (
+            <pre className={styles.rawData} dir="ltr">{formatChartData(fallbackData)}</pre>
+          ) : null}
         </div>
       )}
     >

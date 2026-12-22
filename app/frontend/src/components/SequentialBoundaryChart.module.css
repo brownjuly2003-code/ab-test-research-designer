@@ -1,0 +1,48 @@
+.chart {
+  container-type: inline-size;
+  inline-size: 100%;
+}
+
+.chart svg {
+  direction: ltr;
+}
+
+/* On compact charts the four values appear below the plot after focus or hover. */
+@container (width < 360px) {
+  .chart svg {
+    scroll-margin-block-end: 15rem;
+  }
+}
+
+.slot > [style*="visibility: hidden"] {
+  display: none;
+}
+
+.tooltip {
+  inline-size: min(18rem, 100cqi);
+  padding: 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  background: var(--color-bg-card);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.slot .tooltip {
+  padding-block: 6px;
+}
+
+.tooltip div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 8px;
+  margin-block-start: 4px;
+}
+
+.tooltip:dir(ltr) bdi {
+  margin-inline-start: auto;
+}

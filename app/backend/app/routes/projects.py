@@ -1,4 +1,4 @@
-import re
+import unicodedata
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -6,8 +6,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.backend.app.constants import MetricTypeFilter
+from app.backend.app.http_utils import attachment_disposition
 from app.backend.app.schemas.api import (
     AnalysisResponse,
+    AnalysisRunRecord,
     ExperimentInput,
     MultiProjectComparisonRequest,
     MultiProjectComparisonResponse,
@@ -23,12 +25,12 @@ from app.backend.app.schemas.api import (
 from app.backend.app.services.comparison_service import (
     build_multi_project_comparison,
     build_project_comparison,
+    comparison_design,
 )
 from app.backend.app.services.export_service import (
     export_project_report_to_csv,
     export_project_report_to_xlsx,
 )
-from app.backend.app.services.monitoring_plan_service import bind_monitoring_plan
 from app.backend.app.services.monte_carlo_service import simulate_comparison
 from app.backend.app.services.pdf_service import generate_report_pdf
 
@@ -43,9 +45,12 @@ def _project_snapshot_placeholder() -> None:
 
 
 def _slugify_filename(value: str) -> str:
-    sanitized = re.sub(r"[^a-z0-9]+", "-", value.strip().lower())
-    cleaned = sanitized.strip("-")
-    return cleaned or "ab-test-report"
+    normalized = unicodedata.normalize("NFC", value.lower())
+    words = "".join(
+        char if char.isalnum() or unicodedata.category(char).startswith("M") else " "
+        for char in normalized
+    )
+    return "-".join(words.split()) or "ab-test-report"
 
 
 def _resolve_audit_actor(request: Request) -> str:
@@ -169,20 +174,18 @@ def create_projects_router(
         monte_carlo_simulations: int = Query(default=10000, ge=1000, le=50000),
     ) -> JSONResponse:
         projects_with_runs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        project_records: list[dict[str, Any]] = []
         for project_id in payload.project_ids:
             project = repository.get_project(project_id)
             if project is None:
                 raise HTTPException(status_code=404, detail="Project not found")
-            analysis_run = repository.get_comparison_run(project_id)
+            analysis_run = repository.get_comparison_run(project_id, payload.analysis_run_ids.get(project_id))
             if analysis_run is None:
                 raise HTTPException(status_code=404, detail="Project analysis snapshot not found")
-            project_records.append(project)
             projects_with_runs.append((project, analysis_run))
         comparison = build_multi_project_comparison(projects_with_runs)
         if include_monte_carlo:
             comparison["monte_carlo_distribution"] = simulate_comparison(
-                project_records,
+                [{"id": project["id"], "payload": comparison_design(project, run)} for project, run in projects_with_runs],
                 num_simulations=monte_carlo_simulations,
                 seed=None,
             )
@@ -202,18 +205,35 @@ def create_projects_router(
             raise HTTPException(status_code=404, detail="Project not found")
         return ProjectRecord.model_validate(project)
 
+    def report_snapshot(
+        project_id: str, analysis_run_id: str | None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        project = repository.get_project(project_id, include_archived=True)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        analysis_run = (
+            repository.get_latest_analysis_run(project_id)
+            if analysis_run_id is None
+            else repository.get_analysis_run(project_id, analysis_run_id)
+        )
+        if analysis_run is None:
+            raise HTTPException(status_code=404, detail="Project report not found")
+
+        design: dict[str, Any] | None = repository.get_project_design_at(project_id, analysis_run["created_at"])
+        # Older workspaces can lack revision history. Use the current design if it predates the analysis.
+        if design is None:
+            design = project["payload"] if project["updated_at"] <= analysis_run["created_at"] else {}
+        project["payload"] = design
+        project["project_name"] = design.get("project", {}).get("project_name") or "Experiment"
+        return project, analysis_run
+
     @router.get(
         "/api/v1/projects/{project_id}/report/pdf",
         dependencies=[Depends(require_auth)],
     )
-    def get_project_report_pdf(project_id: str) -> Response:
-        project = repository.get_project(project_id, include_archived=True)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found")
-        analysis_run = repository.get_latest_analysis_run(project_id)
-        if analysis_run is None:
-            raise HTTPException(status_code=404, detail="Project report not found")
-        revisions = repository.get_project_revisions(project_id, limit=8, offset=0)
+    def get_project_report_pdf(project_id: str, analysis_run_id: str | None = None) -> Response:
+        project, analysis_run = report_snapshot(project_id, analysis_run_id)
+        revisions = repository.get_project_revisions(project_id, limit=8, as_of=analysis_run["created_at"])
         filename = f"{_slugify_filename(project['project_name'])}-report.pdf"
         pdf_bytes = generate_report_pdf(
             project,
@@ -223,43 +243,33 @@ def create_projects_router(
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={"Content-Disposition": attachment_disposition(filename)},
         )
 
     @router.get(
         "/api/v1/projects/{project_id}/report/csv",
         dependencies=[Depends(require_auth)],
     )
-    def get_project_report_csv(project_id: str) -> Response:
-        project = repository.get_project(project_id, include_archived=True)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found")
-        analysis_run = repository.get_latest_analysis_run(project_id)
-        if analysis_run is None:
-            raise HTTPException(status_code=404, detail="Project report not found")
+    def get_project_report_csv(project_id: str, analysis_run_id: str | None = None) -> Response:
+        project, analysis_run = report_snapshot(project_id, analysis_run_id)
         filename = f"{_slugify_filename(project['project_name'])}-report.csv"
         return Response(
             content=export_project_report_to_csv(project, analysis_run["analysis"]),
             media_type="text/csv",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={"Content-Disposition": attachment_disposition(filename)},
         )
 
     @router.get(
         "/api/v1/projects/{project_id}/report/xlsx",
         dependencies=[Depends(require_auth)],
     )
-    def get_project_report_xlsx(project_id: str) -> Response:
-        project = repository.get_project(project_id, include_archived=True)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found")
-        analysis_run = repository.get_latest_analysis_run(project_id)
-        if analysis_run is None:
-            raise HTTPException(status_code=404, detail="Project report not found")
+    def get_project_report_xlsx(project_id: str, analysis_run_id: str | None = None) -> Response:
+        project, analysis_run = report_snapshot(project_id, analysis_run_id)
         filename = f"{_slugify_filename(project['project_name'])}-report.xlsx"
         return Response(
             content=export_project_report_to_xlsx(project, analysis_run["analysis"]),
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={"Content-Disposition": attachment_disposition(filename)},
         )
 
     @router.put(
@@ -272,9 +282,6 @@ def create_projects_router(
         project = repository.update_project(project_id, payload.model_dump())
         if project is None:
             raise HTTPException(status_code=404, detail="Project not found")
-        # An experiment that is already running is planned again when its sizing inputs were
-        # edited (and keeps its plan when they were not).
-        bind_monitoring_plan(repository, project_id, only_if_bound=True)
         repository.log_audit_entry(
             action="project.update",
             project_id=project["id"],
@@ -327,6 +334,17 @@ def create_projects_router(
         if revisions is None:
             raise HTTPException(status_code=404, detail="Project not found")
         return ProjectRevisionHistoryResponse.model_validate(revisions)
+
+    @router.get(
+        "/api/v1/projects/{project_id}/analysis/{analysis_run_id}",
+        response_model=AnalysisRunRecord,
+        dependencies=[Depends(require_auth)],
+    )
+    def get_project_analysis_run(project_id: str, analysis_run_id: str) -> AnalysisRunRecord:
+        analysis_run = repository.get_analysis_run(project_id, analysis_run_id)
+        if analysis_run is None:
+            raise HTTPException(status_code=404, detail="Analysis run not found")
+        return AnalysisRunRecord.model_validate(analysis_run)
 
     @router.post(
         "/api/v1/projects/{project_id}/analysis",

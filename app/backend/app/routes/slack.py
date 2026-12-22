@@ -87,11 +87,6 @@ async def _read_signed_form(request: Request, settings: "Settings") -> dict[str,
     return {key: values[-1] if values else "" for key, values in parsed.items()}
 
 
-def _service(repository: "ProjectRepository", request: Request, bot_token: str | None = None) -> SlackService:
-    client = getattr(request.app.state, "slack_http_client", None)
-    return SlackService(repository, bot_token=bot_token, client=client)
-
-
 def create_slack_router(settings: "Settings", repository: "ProjectRepository") -> APIRouter:
     router = APIRouter(tags=["slack"])
 
@@ -150,7 +145,7 @@ def create_slack_router(settings: "Settings", repository: "ProjectRepository") -
         if not team_id or not bot_token:
             raise ApiError("Slack OAuth response is incomplete", error_code="slack_oauth_failed", status_code=502)
         user = data.get("authed_user") or {}
-        installation = _service(repository, request).save_installation(
+        installation = SlackService(repository).save_installation(
             team_id=team_id,
             team_name=team.get("name"),
             bot_token=bot_token,
@@ -163,10 +158,7 @@ def create_slack_router(settings: "Settings", repository: "ProjectRepository") -
         if not _slack_configured(settings):
             return _not_configured_response()
         form = await _read_signed_form(request, settings)
-        team_id = form.get("team_id", "")
-        installation = repository.get_slack_installation(team_id) or repository.get_latest_slack_installation()
-        bot_token = installation.get("bot_token") if installation else None
-        return _service(repository, request, bot_token=bot_token).handle_command(form.get("text", ""))
+        return SlackService(repository).handle_command(form.get("text", ""))
 
     @router.post("/slack/interactive", response_model=None)
     async def slack_interactive(request: Request) -> JSONResponse | dict[str, Any]:

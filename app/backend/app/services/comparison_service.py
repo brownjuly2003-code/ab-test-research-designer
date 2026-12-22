@@ -6,6 +6,10 @@ from app.backend.app.services.calculations_service import (
     calculate_experiment_metrics,
     planned_design_size,
 )
+from app.backend.app.services.design_service import (
+    report_sample_size_label,
+    saved_sensitivity_parameters,
+)
 
 RISK_CATEGORIES = ("statistical", "product", "technical", "operational")
 WARNING_SEVERITY_ORDER = {"high": 3, "medium": 2, "low": 1}
@@ -98,17 +102,15 @@ def _build_sensitivity_scale(default_values: list[float], current_value: float, 
     return sorted([current_value, *nearest[:limit - 1]])
 
 
-def _build_sensitivity(project: dict[str, Any], analysis_run: dict[str, Any]) -> dict[str, Any] | None:
-    calculations = analysis_run.get("analysis", {}).get("calculations", {})
+def _build_sensitivity(design: dict[str, Any], analysis_run: dict[str, Any]) -> dict[str, Any] | None:
+    analysis = analysis_run.get("analysis", {})
+    calculations = analysis.get("calculations", {})
     summary = calculations.get("calculation_summary", {})
     results = calculations.get("results", {})
-    report = analysis_run.get("analysis", {}).get("report", {})
-    experiment_design = report.get("experiment_design", {})
-    traffic_split = experiment_design.get("traffic_split", [])
-    variants = len(experiment_design.get("variants", [])) or len(traffic_split)
     metric_type = summary.get("metric_type")
 
-    if variants < 2 or len(traffic_split) != variants:
+    parameters = saved_sensitivity_parameters(design, analysis)
+    if parameters is None:
         return None
     if metric_type not in {"binary", "continuous", "ratio", "count"}:
         return None
@@ -122,13 +124,9 @@ def _build_sensitivity(project: dict[str, Any], analysis_run: dict[str, Any]) ->
     if not all(isinstance(value, (int, float)) for value in (current_mde, current_power, baseline_value, alpha, daily_traffic)):
         return None
 
-    metrics = analysis_run.get("design_metrics")
-    if metrics is None and project["updated_at"] <= analysis_run["created_at"]:
-        # Older workspaces can lack revision history.
-        metrics = project["payload"]["metrics"]
-    if (absolute_mde or metric_type == "count") and (not metrics or metrics.get("metric_type") != metric_type):
+    metrics = design.get("metrics", {})
+    if (absolute_mde or metric_type == "count") and metrics.get("metric_type") != metric_type:
         return None
-    metrics = metrics or {}
     std_dev = metrics.get("std_dev")
     if absolute_mde and (not isinstance(std_dev, (int, float)) or std_dev <= 0 or baseline_value <= 0):
         return None
@@ -136,22 +134,14 @@ def _build_sensitivity(project: dict[str, Any], analysis_run: dict[str, Any]) ->
     # clustering and traffic constraints. The saved effective traffic already
     # includes the audience share.
     sizing_inputs = {
+        **parameters,
         "metric_type": metric_type,
         "baseline_value": baseline_value,
         "std_dev": std_dev,
         "exposure_per_user": metrics.get("exposure_per_user"),
-        "planned_test": summary.get("planned_test"),
-        "equivalence_margin_pct": summary.get("equivalence_margin_pct"),
         "alpha": alpha,
-        "variants_count": variants,
-        "traffic_split": traffic_split,
-        "randomization_unit": experiment_design.get("randomization_unit"),
-        "avg_cluster_size": calculations.get("avg_cluster_size"),
-        "icc": calculations.get("icc"),
         "expected_daily_traffic": daily_traffic,
         "audience_share_in_test": 1,
-        "holdout_fraction": results.get("holdout_fraction"),
-        "mutually_exclusive_experiments": results.get("mutually_exclusive_experiments"),
     }
     defaults = DEFAULT_MDE_VALUES
     if metric_type == "binary":
@@ -159,6 +149,7 @@ def _build_sensitivity(project: dict[str, Any], analysis_run: dict[str, Any]) ->
     mde_values = _build_sensitivity_scale(defaults, float(current_mde), 5)
     power_values = _build_sensitivity_scale(DEFAULT_POWER_VALUES, float(current_power), 4)
     cells: list[dict[str, float | int]] = []
+    sample_size_basis = "unknown"
 
     for mde in mde_values:
         mde_pct = mde / baseline_value * 100 if absolute_mde else mde
@@ -166,28 +157,42 @@ def _build_sensitivity(project: dict[str, Any], analysis_run: dict[str, Any]) ->
             mde_pct = summary.get("mde_pct", mde_pct)
         for power in power_values:
             try:
-                calculation = calculate_experiment_metrics({**sizing_inputs, "mde_pct": mde_pct, "power": power})["results"]
+                calculation = calculate_experiment_metrics({**sizing_inputs, "mde_pct": mde_pct, "power": power})
             except ValueError:
                 # An incomplete saved analysis can still be compared without its optional grid.
                 return None
+            if mde == current_mde and power == current_power:
+                label = report_sample_size_label(calculation, parameters["traffic_split"])
+                sample_size_basis = {"required_n": "per_variant", "average_n_per_variant": "average"}.get(label, "unknown")
+            sizes = calculation["results"]
             cells.append(
                 {
                     "mde": float(mde),
                     "power": float(power),
-                    "sample_size_per_variant": int(calculation["sample_size_per_variant"]),
-                    "duration_days": float(calculation["estimated_duration_days"]),
+                    "sample_size_per_variant": int(sizes["sample_size_per_variant"]),
+                    "duration_days": float(sizes["estimated_duration_days"]),
                 }
             )
 
     return {
         "cells": cells,
+        "sample_size_basis": sample_size_basis,
         "current_mde": float(current_mde),
         "current_power": float(current_power),
     }
 
 
-def _saved_observed_results(project: dict[str, Any]) -> dict[str, Any] | None:
-    additional_context = project.get("payload", {}).get("additional_context")
+def comparison_design(project: dict[str, Any], analysis_run: dict[str, Any]) -> dict[str, Any]:
+    design: dict[str, Any] | None = analysis_run.get("design")
+    if design is not None:
+        return design
+    # A legacy workspace may lack revisions. A later draft cannot establish the run's inputs.
+    current: dict[str, Any] = project["payload"]
+    return current if project["updated_at"] <= analysis_run["created_at"] else {}
+
+
+def _saved_observed_results(design: dict[str, Any]) -> dict[str, Any] | None:
+    additional_context = design.get("additional_context")
     if not isinstance(additional_context, dict):
         return None
     observed_results = additional_context.get("observed_results")
@@ -247,6 +252,9 @@ def _overlap_lists(base_items: list[str], candidate_items: list[str]) -> tuple[l
 
 def _metric_alignment_note(base_entry: dict[str, Any], candidate_entry: dict[str, Any]) -> str:
     same_metric_type = base_entry["metric_type"] == candidate_entry["metric_type"]
+    if not base_entry["primary_metric"] or not candidate_entry["primary_metric"]:
+        families = "the same metric family" if same_metric_type else "different metric families"
+        return f"Snapshots use {families}. At least one primary metric label is unavailable."
     same_primary_metric = base_entry["primary_metric"] == candidate_entry["primary_metric"]
 
     if same_metric_type and same_primary_metric:
@@ -314,6 +322,7 @@ def _comparison_entry(project: dict[str, Any], analysis_run: dict[str, Any]) -> 
     planned = planned_design_size(calculations)
     warning_codes = _warning_codes(analysis_run)
     primary_metrics = report.get("metrics_plan", {}).get("primary", [])
+    design = comparison_design(project, analysis_run)
 
     return {
         "id": project["id"],
@@ -323,7 +332,7 @@ def _comparison_entry(project: dict[str, Any], analysis_run: dict[str, Any]) -> 
         "last_analysis_at": project["last_analysis_at"],
         "analysis_run_id": analysis_run["id"],
         "metric_type": calculations["calculation_summary"]["metric_type"],
-        "primary_metric": primary_metrics[0] if primary_metrics else project["payload"]["metrics"]["primary_metric_name"],
+        "primary_metric": primary_metrics[0] if primary_metrics else design.get("metrics", {}).get("primary_metric_name", ""),
         "sample_size_per_variant": planned["sample_size_per_variant"],
         "total_sample_size": planned["total_sample_size"],
         "estimated_duration_days": planned["estimated_duration_days"],
@@ -335,8 +344,8 @@ def _comparison_entry(project: dict[str, Any], analysis_run: dict[str, Any]) -> 
         "executive_summary": report.get("executive_summary", ""),
         "warning_severity": _warning_severity(analysis_run),
         "recommendation_highlights": _recommendation_highlights(analysis_run),
-        "sensitivity": _build_sensitivity(project, analysis_run),
-        "observed_results": _saved_observed_results(project),
+        "sensitivity": _build_sensitivity(design, analysis_run),
+        "observed_results": _saved_observed_results(design),
     }
 
 

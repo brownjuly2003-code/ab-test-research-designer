@@ -94,6 +94,51 @@ describe("PairedResultsSection", () => {
     }
   });
 
+  it("keeps nonzero paired effects and interval bounds compact", async () => {
+    const result = {
+      test_type: "paired_t", n_pairs: 4, effect: 2.5000000000000002e-200, effect_label: "mean difference",
+      ci_lower: 4.45739743239121e-201, ci_upper: 4.554260256760878e-200, ci_level: 0.95,
+      p_value: 0.030466291662170977, test_statistic: 3.872983346207417, is_significant: true,
+      effect_size: 1.9364916731037085, effect_size_label: "Cohen's dz",
+      verdict: "Statistically significant uplift", interpretation: "Positive mean difference"
+    };
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(result)));
+    const view = await renderIntoDocument(<PairedResultsSection />);
+    try {
+      await changeValue(view.container.querySelector<HTMLTextAreaElement>("#paired-control")!, "0 0 0 0");
+      await changeValue(view.container.querySelector<HTMLTextAreaElement>("#paired-treatment")!, "1e-200 2e-200 3e-200 4e-200");
+      await click(findButton(view.container, "Run paired test"));
+      const cards = Array.from(view.container.querySelectorAll(".card > strong"));
+      expect(cards.find(label => label.textContent === "mean difference")?.nextElementSibling?.textContent)
+        .toMatch(/^2\.5e-200 .*\[4\.4574e-201, 4\.55426e-200\]$/);
+      expect(cards.find(label => label.textContent === "Test statistic")?.nextElementSibling?.textContent).toBe("3.87298");
+      expect(cards.find(label => label.textContent === "Cohen's dz")?.nextElementSibling?.textContent).toBe("1.93649");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps a narrow paired interval distinct and the effect inside its bounds", async () => {
+    const result = {
+      ...wilcoxonResult, effect: 1000000000.25, ci_lower: 1000000000.1, ci_upper: 1000000000.4,
+      p_value: 0.10034824646229064, effect_size: 1, n_zero_differences: 0
+    };
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(result)));
+    const view = await renderIntoDocument(<PairedResultsSection />);
+    try {
+      await changeValue(view.container.querySelector("select")!, "wilcoxon");
+      await changeValue(view.container.querySelector<HTMLTextAreaElement>("#paired-control")!, "0 0 0 0");
+      await changeValue(view.container.querySelector<HTMLTextAreaElement>("#paired-treatment")!, "1000000000.1 1000000000.2 1000000000.3 1000000000.4");
+      await click(findButton(view.container, "Run paired test"));
+      const label = Array.from(view.container.querySelectorAll(".card > strong"))
+        .find(element => element.textContent === result.effect_label);
+      expect(label?.nextElementSibling?.textContent)
+        .toBe("1000000000.25 95% CI: [1000000000.1, 1000000000.4]");
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it.each([
     { issue: "a result from a different method", invalid: mcnemarResult, valid: wilcoxonResult },
     { issue: "missing statistics", invalid: { test_type: "mcnemar" }, valid: mcnemarResult },

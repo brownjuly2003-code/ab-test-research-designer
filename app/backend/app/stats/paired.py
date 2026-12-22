@@ -41,12 +41,15 @@ functions; the response shapes are assembled in the service layer.
 """
 
 import math
-from statistics import NormalDist, median
+from decimal import Context, Decimal, localcontext
+from statistics import NormalDist, mean
 from typing import Any
 
 from app.backend.app.stats.binary import standard_normal_sf
+from app.backend.app.stats.intervals import standardized_bound_near_zero
+from app.backend.app.stats.resampling import common_integer_units
 from app.backend.app.stats.srm import chi_square_sf
-from app.backend.app.stats.student_t import t_ppf, t_sf
+from app.backend.app.stats.student_t import t_pdf, t_ppf, t_sf
 
 _STANDARD_NORMAL = NormalDist()
 
@@ -61,9 +64,11 @@ def _bounded_probability(value: float) -> float:
     return min(1.0, max(0.0, value))
 
 
-def _paired_differences(control: list[float], treatment: list[float]) -> list[float]:
-    """Per-pair differences ``treatment_i − control_i`` (arrays are equal length by construction)."""
-    return [t - c for c, t in zip(control, treatment, strict=True)]
+def _paired_difference_units(control: list[float], treatment: list[float]) -> tuple[list[int], int]:
+    """Subtract the original measurements exactly, retaining a common unit for moments and ranks."""
+    values, denominator = common_integer_units(control + treatment)
+    n = len(control)
+    return [t - c for c, t in zip(values[:n], values[n:], strict=True)], denominator
 
 
 def paired_t_test(
@@ -89,39 +94,53 @@ def paired_t_test(
     if n_pairs < 2:
         return None
 
-    differences = _paired_differences(control, treatment)
-    mean_difference = sum(differences) / n_pairs
-    variance = sum((value - mean_difference) ** 2 for value in differences) / (n_pairs - 1)
-    std_difference = math.sqrt(variance)
-    if std_difference == 0:
+    differences, denominator = _paired_difference_units(control, treatment)
+    total = sum(differences)
+    centered_sum = n_pairs * sum(d * d for d in differences) - total**2
+    if centered_sum == 0:
         # Every pair moved by an identical amount: se = 0, the t statistic is ±inf / undefined.
         return None
 
-    standard_error = std_difference / math.sqrt(n_pairs)
     degrees_of_freedom = n_pairs - 1
-    test_statistic = mean_difference / standard_error
-    p_value = 2.0 * t_sf(abs(test_statistic), degrees_of_freedom)
-    t_critical = t_ppf(1 - alpha / 2, degrees_of_freedom)
-    margin = t_critical * standard_error
-    cohen_dz = mean_difference / std_difference
+    # Work on the sum of differences: its standard error can exceed float range
+    # in these integer units even when every reported quantity is finite.
+    with localcontext(Context(prec=40)):
+        total_standard_error = (Decimal(centered_sum) / degrees_of_freedom).sqrt()
+        test_statistic = float(Decimal(total) / total_standard_error)
+        if not math.isfinite(test_statistic):
+            raise ValueError("paired t statistic exceeds the finite numeric range")
+        p_value = 2.0 * t_sf(abs(test_statistic), degrees_of_freedom)
+        t_critical = -t_ppf(alpha / 2, degrees_of_freedom)
+        margin = Decimal(t_critical) * total_standard_error
+        lower, upper = Decimal(total) - margin, Decimal(total) + margin
+        bound = standardized_bound_near_zero(p_value, alpha, lambda: t_pdf(test_statistic, degrees_of_freedom))
+        if bound is not None:
+            if total < 0:
+                upper = -Decimal(bound) * total_standard_error
+            else:
+                lower = Decimal(bound) * total_standard_error
+        divisor = n_pairs * denominator
+        ci_lower, ci_upper = float(lower / divisor), float(upper / divisor)
+    if not (math.isfinite(ci_lower) and math.isfinite(ci_upper)):
+        raise ValueError("paired t confidence interval exceeds the finite numeric range")
 
     return {
         "n_pairs": n_pairs,
-        "mean_difference": mean_difference,
-        "control_mean": sum(control) / n_pairs,
-        "treatment_mean": sum(treatment) / n_pairs,
+        "mean_difference": total / (n_pairs * denominator),
+        "control_mean": mean(control),
+        "treatment_mean": mean(treatment),
         "test_statistic": test_statistic,
         "degrees_of_freedom": degrees_of_freedom,
         "p_value": _bounded_probability(p_value),
-        "ci_lower": mean_difference - margin,
-        "ci_upper": mean_difference + margin,
-        "effect_size": cohen_dz,
+        "ci_lower": ci_lower,
+        "ci_upper": ci_upper,
+        "effect_size": test_statistic / math.sqrt(n_pairs),
         "is_significant": p_value < alpha,
         "alpha": alpha,
     }
 
 
-def _ranks_with_ties(values: list[float]) -> tuple[list[float], list[int]]:
+def _ranks_with_ties(values: list[int]) -> tuple[list[float], list[int]]:
     """Midranks of ``values`` (ascending) plus the tie-group sizes.
 
     Returns a parallel list of average ranks (1-based, midranks within each block of equal values)
@@ -143,7 +162,7 @@ def _ranks_with_ties(values: list[float]) -> tuple[list[float], list[int]]:
     return ranks, tie_sizes
 
 
-def _hodges_lehmann_signed(differences: list[float], half_width_rank_offset: float) -> dict[str, float]:
+def _hodges_lehmann_signed(differences: list[int], denominator: int, half_width_rank_offset: float) -> dict[str, float]:
     """One-sample Hodges–Lehmann pseudomedian (median of Walsh averages) and its CI.
 
     The Walsh averages are ``(d_i + d_j)/2`` for all ``i ≤ j``; their median estimates the median
@@ -154,23 +173,28 @@ def _hodges_lehmann_signed(differences: list[float], half_width_rank_offset: flo
     mirroring the two-sample ``mann_whitney._hodges_lehmann_shift``.
     """
     count = len(differences)
-    walsh = sorted(
-        (differences[i] + differences[j]) / 2.0
+    walsh_sums = sorted(
+        differences[i] + differences[j]
         for i in range(count)
         for j in range(i, count)
     )
-    pair_count = len(walsh)
+    pair_count = len(walsh_sums)
     lower_rank = math.floor(pair_count / 2.0 - half_width_rank_offset)
     if lower_rank < 1:
         lower_rank = 1
     upper_rank = pair_count + 1 - lower_rank
     if upper_rank > pair_count:
         upper_rank = pair_count
-    return {
-        "pseudomedian": median(walsh),
-        "ci_lower": walsh[lower_rank - 1],
-        "ci_upper": walsh[upper_rank - 1],
-    }
+    left = walsh_sums[(pair_count - 1) // 2]
+    right = walsh_sums[pair_count // 2]
+    try:
+        return {
+            "pseudomedian": (left + right) / (4 * denominator),
+            "ci_lower": walsh_sums[lower_rank - 1] / (2 * denominator),
+            "ci_upper": walsh_sums[upper_rank - 1] / (2 * denominator),
+        }
+    except OverflowError as exc:
+        raise ValueError("Wilcoxon estimate or confidence interval exceeds the finite numeric range") from exc
 
 
 def wilcoxon_signed_rank_test(
@@ -197,7 +221,7 @@ def wilcoxon_signed_rank_test(
     if n_pairs < 2:
         return None
 
-    differences = _paired_differences(control, treatment)
+    differences, denominator = _paired_difference_units(control, treatment)
     nonzero = [value for value in differences if value != 0]
     n_zero_differences = n_pairs - len(nonzero)
     n_nonzero = len(nonzero)
@@ -220,7 +244,7 @@ def wilcoxon_signed_rank_test(
     statistic = min(w_plus, w_minus)
     # Continuity correction pulls the statistic half a step toward its mean; the standardized value
     # is negative for statistic < mean, and the two-sided p doubles that lower tail.
-    z_value = (statistic - mean_w + 0.5) / standard_deviation_w
+    z_value = min(0.0, statistic - mean_w + 0.5) / standard_deviation_w
     p_value = 2.0 * standard_normal_sf(abs(z_value))
 
     rank_total = n_nonzero * (n_nonzero + 1) / 2.0
@@ -234,7 +258,7 @@ def wilcoxon_signed_rank_test(
     half_width = _STANDARD_NORMAL.inv_cdf(1 - alpha / 2) * math.sqrt(
         n_pairs * (n_pairs + 1) * (2 * n_pairs + 1) / 24.0
     )
-    hodges_lehmann = _hodges_lehmann_signed(differences, half_width)
+    hodges_lehmann = _hodges_lehmann_signed(differences, denominator, half_width)
 
     return {
         "n_pairs": n_pairs,

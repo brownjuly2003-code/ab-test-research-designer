@@ -10,9 +10,10 @@ vi.mock("./PowerCurveChart", () => ({
 }));
 
 import ResultsPanel from "./ResultsPanel";
+import i18n from "../i18n";
 import { browserDraftStorageKey, cloneInitialState } from "../lib/experiment";
 import type { StandaloneExportRequest } from "../lib/generated/api-contract";
-import { changeValue, click, findButton, flushEffects, mockBlobDownloadGlobals, renderIntoDocument, waitForSelector } from "../test/dom";
+import { changeValue, click, findButton, flushEffects, mockBlobDownloadGlobals, openAccordion, renderIntoDocument, waitForSelector } from "../test/dom";
 import { useAnalysisStore } from "../stores/analysisStore";
 import { useDraftStore } from "../stores/draftStore";
 import { useProjectStore } from "../stores/projectStore";
@@ -65,6 +66,7 @@ async function runBinaryTest(container: HTMLElement) {
 }
 
 async function runRatioTest(container: HTMLElement) {
+  await openAccordion(container, "Ratio metric");
   expect(await waitForSelector("#ratio-control-numerators")).not.toBeNull();
   for (const [field, value] of [
     ["control-numerators", "2 3 4 3"], ["control-denominators", "10 10 10 10"],
@@ -103,7 +105,21 @@ describe("ResultsPanel", () => {
     localStorage.removeItem(browserDraftStorageKey);
   });
 
-  it.each(["current", "historical"])("exports metadata for the %s analysis after another tab saves a draft", async (source) => {
+  it("shows the saved credibility level in the posterior badge and sensitivity estimate", async () => {
+    const analysis = buildAnalysisResult({ metricType: "continuous" });
+    analysis.calculations.bayesian_credibility = 0.999975;
+    seedResultsStores({ analysis, selectedHistoryRunId: "run-1" });
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      const posterior = await openAccordion(view.container, "Bayesian posterior");
+      expect(posterior.textContent).toContain("99.9975% interval");
+      expect(view.container.textContent).toContain("Bayesian (99.9975% interval)");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["new draft", "edited project", "historical"])("exports metadata for the %s analysis after another tab saves a draft", async (source) => {
     const draft = cloneInitialState();
     draft.project.project_name = "Checkout in this tab";
     draft.hypothesis.hypothesis_statement = "A shorter checkout improves conversion";
@@ -116,8 +132,8 @@ describe("ResultsPanel", () => {
     const historical = source === "historical";
     const project = buildActiveProject();
     seedResultsStores({ activeProject: project, selectedHistoryRunId: historical ? "run-1" : null });
+    if (source === "new draft") useProjectStore.setState({ activeProjectId: null, activeProject: null });
     if (!historical) {
-      useProjectStore.setState({ activeProjectId: null, activeProject: null });
       useAnalysisStore.setState({ resultsProjectId: null, resultsAnalysisRunId: null });
     }
     const exported = mockReportApi();
@@ -131,6 +147,69 @@ describe("ResultsPanel", () => {
       if (historical) {
         expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith("/sensitivity"))).toBe(false);
       }
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("sends the selected run's report calculations when exporting a legacy analysis", async () => {
+    const saved = buildAnalysisResult({ metricType: "continuous" });
+    saved.report.calculations.planned_test = "tost";
+    seedResultsStores({ analysis: saved, selectedHistoryRunId: "run-1" });
+    useAnalysisStore.setState({ analysisResult: buildAnalysisResult() });
+    const exported = mockReportApi();
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      await exportReport(view.container);
+      expect(exported[0]).toMatchObject({ report_calculations: saved.report.calculations });
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("uses the Unicode download filename returned for a historical standalone report", async () => {
+    const project = { ...buildActiveProject(), project_name: "Тест оплаты 50%" };
+    seedResultsStores({ activeProject: project, selectedHistoryRunId: "run-1" });
+    mockBlobDownloadGlobals();
+    const filename = project.project_name + "-report.html";
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input) =>
+      String(input).endsWith("/export/html-standalone")
+        ? new Response("<html></html>", { headers: { "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}` } })
+        : Response.json({ exposures_total: 0 })
+    ));
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      await exportReport(view.container);
+      const clicked = vi.mocked(HTMLAnchorElement.prototype.click).mock.contexts;
+      expect(clicked.map((anchor) => (anchor as HTMLAnchorElement).download)).toEqual([filename]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("lets a new project export standalone HTML while the previous download is pending", async () => {
+    const previous = pendingResponse();
+    const current = pendingResponse();
+    const downloads = vi.fn<() => Promise<Response>>()
+      .mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise);
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith("/export/html-standalone")) return downloads();
+      return Response.json(String(input).endsWith("/live-stats") ? { exposures_total: 0 } : defaultSensitivityData);
+    }));
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      await exportReport(view.container);
+      await act(() => seedResultsStores({ activeProject: buildActiveProject("p-2") }));
+      await exportReport(view.container);
+      expect(downloads).toHaveBeenCalledTimes(2);
+
+      await act(() => previous.resolve(Response.json({ detail: "Previous report failed" }, { status: 503 })));
+      expect(view.container.textContent).not.toContain("Previous report failed");
+      await click(findButton(view.container, "Export"));
+      expect(view.container.querySelector<HTMLButtonElement>("#report-export-menu button.primary")?.disabled).toBe(true);
+
+      await act(() => current.resolve(Response.json({ detail: "Current report failed" }, { status: 503 })));
+      expect(view.container.textContent).toContain("Current report failed");
     } finally {
       await view.unmount();
     }
@@ -154,6 +233,217 @@ describe("ResultsPanel", () => {
         metric_type: metricType,
         std_dev: 12.5
       }]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("uses the saved Fisher and cluster inputs for historical sensitivity and the standalone report", async () => {
+    const draft = cloneInitialState();
+    draft.metrics.planned_test = "z_test";
+    draft.setup.avg_cluster_size = 100;
+    draft.setup.icc = 0.04;
+    draft.setup.traffic_split = "30,70";
+    draft.constraints.holdout_fraction = 0.2;
+    useDraftStore.getState().replaceDraft(draft);
+    const historical = buildAnalysisResult();
+    historical.calculations.calculation_summary.planned_test = null;
+    historical.report.calculations.planned_test = "fisher_exact";
+    historical.report.calculations.design_effect = 2.8;
+    historical.report.calculations.clusters_per_variant = 10;
+    historical.calculations.avg_cluster_size = 10;
+    historical.calculations.icc = 0.2;
+    historical.report.experiment_design.randomization_unit = "cluster";
+    historical.report.experiment_design.traffic_split = [80, 20];
+    Object.assign(historical.calculations.results, {
+      holdout_fraction: 0.1, mutually_exclusive_experiments: 3, allocated_daily_traffic: 1500
+    });
+    seedResultsStores({ analysis: historical, selectedHistoryRunId: "run-1" });
+    const exported = mockReportApi();
+
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      const requests = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/sensitivity"));
+      expect(requests.map(([, init]) => JSON.parse(String(init?.body)))).toMatchObject([{
+        metric_type: "binary", planned_test: "fisher_exact", randomization_unit: "cluster",
+        avg_cluster_size: 10, icc: 0.2, traffic_split: [80, 20],
+        daily_traffic: 5000, holdout_fraction: 0.1, mutually_exclusive_experiments: 3
+      }]);
+      await act(() => useDraftStore.getState().replaceDraft({
+        ...draft, setup: { ...draft.setup, traffic_split: "60,40", icc: 0.9 }
+      }));
+      expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/sensitivity"))).toHaveLength(1);
+      await exportReport(view.container);
+      expect(exported.map(report => report.sensitivity)).toEqual([defaultSensitivityData]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["cluster Fisher", "TOST"] as const)("does not supply missing inputs for a historical %s run from the draft", async (plan) => {
+    const binary = plan === "cluster Fisher";
+    const draft = cloneInitialState();
+    draft.metrics.metric_type = binary ? "binary" : "continuous";
+    draft.metrics.std_dev = 12;
+    draft.setup.avg_cluster_size = 10;
+    draft.setup.icc = 0.2;
+    useDraftStore.getState().replaceDraft(draft);
+    const historical = buildAnalysisResult({ metricType: draft.metrics.metric_type });
+    historical.report.calculations.planned_test = binary ? "fisher_exact" : "tost";
+    if (binary) {
+      historical.report.experiment_design.randomization_unit = "cluster";
+      historical.report.calculations.design_effect = 2.8;
+    } else {
+      historical.calculations.calculation_summary.equivalence_margin_pct = 4;
+    }
+    seedResultsStores({ analysis: historical, selectedHistoryRunId: "run-1" });
+
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith("/sensitivity"))).toBe(false);
+      expect(view.container.textContent).toContain("This run does not have enough saved data for sensitivity analysis.");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([429, 503])("retries only historical sensitivity on demand after HTTP %i", async status => {
+    const historical = buildAnalysisResult();
+    historical.calculations.calculation_summary.planned_test = "z_test";
+    seedResultsStores({ analysis: historical, selectedHistoryRunId: "run-1" });
+    const exported = mockReportApi();
+    const reportApi = vi.mocked(fetch).getMockImplementation()!;
+    const requests: string[] = [];
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/sensitivity")) {
+        requests.push(String(init?.body));
+        if (requests.length === 1) return Response.json({ detail: "Private sensitivity detail" }, {
+          status, headers: { "Retry-After": "30" }
+        });
+      }
+      return reportApi(url, init);
+    });
+    vi.useFakeTimers();
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      expect(requests).toHaveLength(1);
+      expect(view.container.textContent).not.toContain("Private sensitivity detail");
+      expect(view.container.textContent).toContain(status === 429 ? "Too many requests" : "Service temporarily unavailable");
+      const retry = findButton(view.container, "Retry");
+      expect(retry.disabled).toBe(true);
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      await act(async () => { await i18n.changeLanguage("en"); });
+      await act(async () => { vi.advanceTimersByTime(29_999); });
+      expect(retry.disabled).toBe(true);
+      await act(async () => { vi.advanceTimersByTime(1); });
+      expect(retry.disabled).toBe(false);
+      expect(requests).toHaveLength(1);
+      await click(retry);
+      expect(requests).toEqual([requests[0], requests[0]]);
+      expect(retry.isConnected).toBe(false);
+      expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/live-stats"))).toHaveLength(1);
+      expect(useProjectStore.getState().selectedHistoryRunId).toBe("run-1");
+      await exportReport(view.container);
+      expect(exported.map(report => report.sensitivity)).toEqual([defaultSensitivityData]);
+    } finally {
+      vi.useRealTimers();
+      await view.unmount();
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it.each([
+    {}, { cells: [] }, { cells: [null] }, { cells: [{ mde: 1, power: 0.8, duration_days: 9 }] },
+    { cells: [{ ...defaultSensitivityData.cells[0], duration_days: null }] },
+    { cells: [{ ...defaultSensitivityData.cells[0], sample_size_per_variant: 0 }] },
+    { cells: [{ ...defaultSensitivityData.cells[0], power: 1 }] },
+    { cells: [{ ...defaultSensitivityData.cells[0], mde: "1" }] },
+    { ...defaultSensitivityData, current_mde: "invalid" }
+  ])(
+    "keeps invalid sensitivity data out of the report and recovers after a manual retry (%j)",
+    async body => {
+      seedResultsStores({ analysis: buildAnalysisResult() });
+      const exported = mockReportApi();
+      const reportApi = vi.mocked(fetch).getMockImplementation()!;
+      let attempts = 0;
+      vi.mocked(fetch).mockImplementation(async (url, init) => {
+        if (String(url).endsWith("/sensitivity") && ++attempts === 1) return Response.json(body);
+        return reportApi(url, init);
+      });
+      const view = await renderIntoDocument(<ResultsPanel />);
+      try {
+        const retry = findButton(view.container, "Retry");
+        expect(retry.disabled).toBe(false);
+        await exportReport(view.container);
+        expect(exported[0].sensitivity).toBeNull();
+        await click(retry);
+        expect(attempts).toBe(2);
+        expect(retry.isConnected).toBe(false);
+        await exportReport(view.container);
+        expect(exported[1].sensitivity).toEqual(defaultSensitivityData);
+      } finally {
+        await view.unmount();
+      }
+    }
+  );
+
+  it("retries with the original metric inputs and cancels that request on a change of run", async () => {
+    const draft = cloneInitialState();
+    draft.metrics.metric_type = "continuous";
+    draft.metrics.std_dev = 12.5;
+    useDraftStore.getState().replaceDraft(draft);
+    seedResultsStores({ analysis: buildAnalysisResult({ metricType: "continuous" }) });
+    const pending = pendingResponse();
+    const exported = mockReportApi();
+    const reportApi = vi.mocked(fetch).getMockImplementation()!;
+    const requests: RequestInit[] = [];
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (!String(url).endsWith("/sensitivity")) return reportApi(url, init);
+      requests.push(init!);
+      if (requests.length === 1) throw new TypeError("Internal network failure");
+      return pending.promise;
+    });
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      expect(view.container.textContent).not.toContain("Internal network failure");
+      await act(() => useDraftStore.getState().replaceDraft({
+        ...draft, metrics: { ...draft.metrics, std_dev: 99 }
+      }));
+      await click(findButton(view.container, "Retry"));
+      expect(requests).toHaveLength(2);
+      expect(requests[1].body).toBe(requests[0].body);
+      expect(JSON.parse(String(requests[1].body)).std_dev).toBe(12.5);
+      await act(() => seedResultsStores({ selectedHistoryRunId: "run-1" }));
+      expect(requests[1].signal?.aborted).toBe(true);
+      await act(async () => {
+        pending.resolve(Response.json(defaultSensitivityData));
+        await flushEffects();
+      });
+      await exportReport(view.container);
+      expect(exported.map(report => report.sensitivity)).toEqual([null]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps a late sensitivity response out of a different run's HTML export", async () => {
+    seedResultsStores({ analysis: buildAnalysisResult() });
+    const pending = pendingResponse();
+    const exported = mockReportApi();
+    const reportApi = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation((url, init) =>
+      String(url).endsWith("/sensitivity") ? pending.promise : reportApi(url, init)
+    );
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith("/sensitivity"))).toBe(true);
+      await act(() => seedResultsStores({ selectedHistoryRunId: "run-1" }));
+      await act(async () => {
+        pending.resolve(Response.json(defaultSensitivityData));
+        await flushEffects();
+      });
+      await exportReport(view.container);
+      expect(exported.map((report) => report.sensitivity)).toEqual([null]);
     } finally {
       await view.unmount();
     }
@@ -311,6 +601,9 @@ describe("ResultsPanel", () => {
       "survival-control": "2 1\n5 0", "srm-count-0": "1200", "mt-label-0": "Checkout conversion"
     };
     try {
+      for (const title of ["Categorical outcome", "Paired samples", "Multiple groups", "Survival"]) {
+        await openAccordion(view.container, title);
+      }
       for (const [id, sample] of Object.entries(samples)) {
         const field = await waitForSelector(`#${id}`) as HTMLInputElement | HTMLTextAreaElement;
         await changeValue(field, sample);
@@ -374,10 +667,9 @@ describe("ResultsPanel", () => {
       await changeValue(view.container.querySelector<HTMLInputElement>("#srm-count-1")!, "50");
       await click(findButton(view.container, "Check for SRM"));
       expect(view.container.textContent).toContain("Balanced traffic in the first project");
+      const toggle = await openAccordion(view.container, "Categorical outcome");
       const table = await waitForSelector("#categorical-table") as HTMLTextAreaElement;
-      const region = table.closest<HTMLElement>('[role="region"]')!;
-      const toggle = document.getElementById(region.getAttribute("aria-labelledby")!)!;
-      await click(toggle);
+      expect(table.closest('[role="region"]')?.getAttribute("aria-labelledby")).toBe(toggle.id);
       await changeValue(table, "30 70\n50 50");
       await click(findButton(view.container, "Run chi-square test"));
       const signal = api.mock.calls.find(([url]) => String(url).endsWith("/results/categorical"))?.[1]?.signal;
@@ -402,6 +694,7 @@ describe("ResultsPanel", () => {
     const view = await renderIntoDocument(<ResultsPanel />);
     try {
       await runRatioTest(view.container);
+      await openAccordion(view.container, "Paired samples");
       await changeValue(await waitForSelector("#paired-control") as HTMLTextAreaElement, "3 8 2");
       await act(() => useProjectStore.setState({ isSavingProject: true, activeProject: buildActiveProject(), activeProjectId: "p-1" }));
       await act(() => useProjectStore.setState({ isSavingProject: false }));
@@ -410,6 +703,27 @@ describe("ResultsPanel", () => {
       expect(view.container.querySelector<HTMLTextAreaElement>("#paired-control")?.value).toBe("3 8 2");
       await exportReport(view.container);
       expect(exported.map((report) => report.results)).toEqual([ratioResult]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("mounts the power chart on demand and keeps a manual input when its section is collapsed", async () => {
+    seedResultsStores({ analysis: buildAnalysisResult({ metricType: "binary" }) });
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(view.container.textContent).not.toContain("Power curve chart");
+      expect(view.container.querySelector("#paired-control")).toBeNull();
+      await openAccordion(view.container, "Power curve");
+      expect(view.container.textContent).toContain("Power curve chart");
+      const toggle = await openAccordion(view.container, "Paired samples");
+      const field = view.container.querySelector<HTMLTextAreaElement>("#paired-control")!;
+      await changeValue(field, "2 5 9");
+      await click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      await click(toggle);
+      expect(view.container.querySelector<HTMLTextAreaElement>("#paired-control")?.value).toBe("2 5 9");
     } finally {
       await view.unmount();
     }
@@ -455,6 +769,167 @@ describe("ResultsPanel", () => {
     }
   });
 
+  it.each([429, 503])("respects the live stats probe's HTTP %i delay across snapshots without an automatic retry", async status => {
+    seedResultsStores({ selectedHistoryRunId: "run-1", canMutateBackend: false, isReadOnlySession: true });
+    const requests: string[] = [];
+    vi.mocked(fetch).mockImplementation(async input => {
+      const path = String(input);
+      if (!path.endsWith("/live-stats")) return Response.json(defaultSensitivityData);
+      requests.push(path);
+      if (requests.length === 1) return Response.json({ detail: "Private probe detail" }, {
+        status, headers: { "Retry-After": "30" }
+      });
+      return Response.json({
+        experiment_id: "p-1", metric_type: "binary", primary_metric_name: "purchase_conversion",
+        exposures_total: 0, conversions_total: 0, comparisons: [], srm: { status: "insufficient_data" }
+      });
+    });
+    vi.useFakeTimers();
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      const toggle = await openAccordion(view.container, "Live experiment");
+      const live = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+      const refresh = findButton(live, "Refresh live stats");
+      const synthesize = findButton(view.container, "Synthesize decision");
+      expect(refresh.disabled).toBe(true);
+      expect(synthesize.disabled).toBe(status === 429);
+      expect(live.querySelector('[role="status"]')?.textContent)
+        .toContain(status === 429 ? "Too many requests" : "Service temporarily unavailable");
+      expect(view.container.textContent).not.toContain("Private probe detail");
+      await act(async () => { seedResultsStores({ analysis: buildAnalysisResult(), canMutateBackend: false, isReadOnlySession: true }); });
+      await act(async () => { vi.advanceTimersByTime(29_999); });
+      expect(refresh.disabled).toBe(true);
+      await act(async () => { vi.advanceTimersByTime(1); });
+      expect(refresh.disabled).toBe(false);
+      expect(synthesize.disabled).toBe(false);
+      expect(requests).toHaveLength(1);
+      await click(refresh);
+      expect(requests.map(path => new URL(path, document.baseURI).pathname))
+        .toEqual(["/api/v1/experiments/p-1/live-stats", "/api/v1/experiments/p-1/live-stats"]);
+      expect(live.textContent).toContain("No exposures recorded yet");
+      expect(live.querySelector('[role="status"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      await view.unmount();
+    }
+  });
+
+  it.each([429, 503])("applies a decision HTTP %i delay to the right requests across projects", async status => {
+    const requests: string[] = [];
+    vi.mocked(fetch).mockImplementation(async input => {
+      const path = new URL(String(input), document.baseURI).pathname;
+      if (!/\/(live-stats|decision)$/.test(path)) return Response.json(defaultSensitivityData);
+      requests.push(path);
+      if (path.endsWith("/live-stats")) return Response.json({ exposures_total: 0 });
+      if (path.endsWith("/p-1/decision")) return Response.json({ detail: "Private decision detail" }, {
+        status, headers: { "Retry-After": "30" }
+      });
+      return Response.json({ experiment_id: "p-2", verdict: "keep_running", confidence: "low", reasons: [], blockers: [] });
+    });
+    vi.useFakeTimers();
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      await openAccordion(view.container, "Decision readout");
+      await click(findButton(view.container, "Synthesize decision"));
+      expect(view.container.textContent).not.toContain("Private decision detail");
+      expect(findButton(view.container, "Refresh live stats").disabled).toBe(status === 429);
+      await act(async () => { seedResultsStores({ activeProject: buildActiveProject("p-2") }); });
+      const synthesize = findButton(view.container, "Synthesize decision");
+      expect(synthesize.disabled).toBe(true);
+      const delay = synthesize.closest(".actions")!.querySelector('[role="status"]');
+      expect(delay?.textContent).toContain(status === 429 ? "Too many requests" : "Service temporarily unavailable");
+      const expected = ["/api/v1/experiments/p-1/live-stats", "/api/v1/experiments/p-1/decision"];
+      if (status === 503) expected.push("/api/v1/experiments/p-2/live-stats");
+      await act(async () => { vi.advanceTimersByTime(29_999); });
+      expect(synthesize.disabled).toBe(true);
+      await act(async () => { vi.advanceTimersByTime(1); });
+      expect(synthesize.disabled).toBe(false);
+      expect(delay?.isConnected).toBe(false);
+      expect(requests).toEqual(expected);
+      await click(synthesize);
+      expect(requests).toEqual([...expected, "/api/v1/experiments/p-2/decision"]);
+      expect(view.container.textContent).toContain("Keep running");
+      expect(view.container.textContent).not.toContain(delay!.textContent);
+    } finally {
+      vi.useRealTimers();
+      await view.unmount();
+    }
+  });
+
+  it("keeps the live stats delay when a manual refresh is followed by a project switch", async () => {
+    const requests: string[] = [];
+    vi.mocked(fetch).mockImplementation(async input => {
+      const path = String(input);
+      if (!path.endsWith("/live-stats")) return Response.json(defaultSensitivityData);
+      requests.push(new URL(path, document.baseURI).pathname);
+      if (requests.length === 2) return new Response(null, { status: 429, headers: { "Retry-After": "30" } });
+      return Response.json({
+        experiment_id: requests.length === 1 ? "p-1" : "p-2", metric_type: "binary", primary_metric_name: "signup",
+        exposures_total: 0, conversions_total: 0, comparisons: [], srm: { status: "insufficient_data" }
+      });
+    });
+    vi.useFakeTimers();
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      await openAccordion(view.container, "Live experiment");
+      await click(findButton(view.container, "Refresh live stats"));
+      await act(() => seedResultsStores({ activeProject: buildActiveProject("p-2") }));
+      const refresh = findButton(view.container, "Refresh live stats");
+      expect(refresh.disabled).toBe(true);
+      expect(view.container.textContent).toContain("Too many requests");
+      await act(async () => { vi.advanceTimersByTime(30_000); });
+      expect(refresh.disabled).toBe(false);
+      expect(requests).toHaveLength(2);
+      await click(refresh);
+      expect(requests).toEqual(["/api/v1/experiments/p-1/live-stats", "/api/v1/experiments/p-1/live-stats",
+        "/api/v1/experiments/p-2/live-stats"]);
+      expect(view.container.textContent).toContain("No exposures recorded yet");
+    } finally {
+      vi.useRealTimers();
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    ["success", () => Response.json({ experiment_id: "p-1", exposures_total: 50 })],
+    ["throttle", () => new Response(null, { status: 429, headers: { "Retry-After": "30" } })]
+  ] as const)("ignores a late live probe %s from another experiment while the new probe is pending", async (_, response) => {
+    const old = pendingResponse();
+    const current = pendingResponse();
+    vi.mocked(fetch).mockImplementation(async input => {
+      const path = String(input);
+      if (!path.endsWith("/live-stats")) return Response.json(defaultSensitivityData);
+      return path.endsWith("/p-1/live-stats") ? old.promise : current.promise;
+    });
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      await openAccordion(view.container, "Live experiment");
+      await act(async () => { seedResultsStores({ activeProject: buildActiveProject("p-2") }); });
+      await act(() => old.resolve(response()));
+      expect(view.container.querySelector("[data-stage]")?.id).toBe("stage-planning");
+      expect(view.container.textContent).not.toContain("Too many requests");
+      expect(findButton(view.container, "Refresh live stats").disabled).toBe(true);
+      expect(findButton(view.container, "Synthesize decision").disabled).toBe(true);
+      await act(() => current.resolve(Response.json({ experiment_id: "p-2", exposures_total: 0 })));
+      expect(findButton(view.container, "Refresh live stats").disabled).toBe(false);
+      expect(findButton(view.container, "Synthesize decision").disabled).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("ignores a live count labelled with another experiment's ID", async () => {
+    vi.mocked(fetch).mockImplementation(async input => Response.json(String(input).endsWith("/live-stats")
+      ? { experiment_id: "p-2", exposures_total: 42 } : defaultSensitivityData));
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      expect(view.container.querySelector("[data-stage]")?.id).toBe("stage-planning");
+      expect(findButton(view.container, "Refresh live stats").disabled).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it("surfaces the Decision stage first once the experiment has live data", async () => {
     vi.stubGlobal(
       "fetch",
@@ -481,6 +956,47 @@ describe("ResultsPanel", () => {
         }
       }
       expect(stages).toEqual(["decision", "execution", "planning", "posthoc"]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["unsaved draft", "snapshot save failed"])("exports only the displayed analysis after %s", async (origin) => {
+    const project = buildActiveProject();
+    seedResultsStores({ activeProject: project });
+    const projectId = origin === "unsaved draft" ? null : project.id;
+    useAnalysisStore.getState().linkResultToProject(projectId, null);
+    const exportText = vi.fn().mockResolvedValue("Exported.");
+    useProjectStore.setState({ exportReport: exportText });
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      await click(findButton(view.container, "Export"));
+      for (const label of ["Export PDF", "CSV Data", "Excel Workbook"]) {
+        expect.soft(findButton(view.container, label).disabled, label).toBe(true);
+      }
+      await click(findButton(view.container, "Export Markdown"));
+      expect(exportText).toHaveBeenCalledWith(useAnalysisStore.getState().analysisResult!.report, "markdown", projectId, null);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    ["pdf", "Export PDF"],
+    ["csv", "CSV Data"],
+    ["xlsx", "Excel Workbook"]
+  ])("downloads the selected historical run as %s", async (format, label) => {
+    const project = { ...buildActiveProject(), last_analysis_run_id: "newer-run" };
+    seedResultsStores({ activeProject: project, selectedHistoryRunId: "run-1", isReadOnlySession: true });
+    mockReportApi();
+    const view = await renderIntoDocument(<ResultsPanel />);
+    try {
+      await click(findButton(view.container, "Export"));
+      await click(findButton(view.container, label));
+      const downloads = vi.mocked(fetch).mock.calls
+        .map(([url]) => new URL(String(url), window.location.href))
+        .filter((url) => url.pathname === `/api/v1/projects/${project.id}/report/${format}`);
+      expect(downloads.map((url) => url.searchParams.get("analysis_run_id"))).toEqual(["run-1"]);
     } finally {
       await view.unmount();
     }

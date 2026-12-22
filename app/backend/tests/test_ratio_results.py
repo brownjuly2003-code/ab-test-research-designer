@@ -7,6 +7,9 @@ computation (``scratchpad/verify_ratio_posthoc.py``, run before implementation),
 guards and the HTTP contract.
 """
 
+from math import erfc, sqrt, ulp
+from statistics import NormalDist
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -82,8 +85,7 @@ def test_posthoc_ratio_large_mean_preserves_delta_variance() -> None:
 
 
 def test_service_agrees_with_live_ratio_path_by_construction() -> None:
-    """Post-hoc and live ratio readouts share compare_ratios + build_ratio_results_response, so the
-    same pairs fed through the post-hoc entry reproduce the live comparison's numbers exactly."""
+    """Compare a post-hoc readout using residuals to a legacy live aggregate of raw sums."""
     from app.backend.app.services.results_service import build_ratio_results_response
     from app.backend.app.stats.ratio import compare_ratios
 
@@ -107,7 +109,16 @@ def test_service_agrees_with_live_ratio_path_by_construction() -> None:
         0.05,
     )
     assert live is not None
-    assert analyze_ratio_results(_request(TREATMENT_NUM)) == build_ratio_results_response(live, 0.05)
+    posthoc_response = analyze_ratio_results(_request(TREATMENT_NUM))
+    live_response = build_ratio_results_response(live, 0.05)
+    # The aggregate already rounded its sums. Compare the full-precision numeric fields
+    # within that error and retain exact agreement for the displayed interpretation and verdict.
+    numeric = {"p_value", "observed_effect", "observed_effect_relative", "ci_lower", "ci_upper",
+               "test_statistic", "power_achieved"}
+    assert posthoc_response.model_dump(include=numeric) == pytest.approx(
+        live_response.model_dump(include=numeric), rel=1e-12, abs=0,
+    )
+    assert posthoc_response.model_dump(exclude=numeric) == live_response.model_dump(exclude=numeric)
 
 
 def test_service_degenerate_zero_denominator_raises() -> None:
@@ -144,6 +155,96 @@ def test_endpoint_ratio_round_trip() -> None:
     assert body["observed_effect"] == pytest.approx(0.101830, abs=1e-6)
     assert body["test_statistic"] == pytest.approx(8.7443, abs=1e-4)
     assert body["is_significant"] is True
+
+
+@pytest.mark.parametrize(("x_unit", "y_unit"), [
+    (1, 1e-9), (1, 1e-200), (1, 1e200), (1e-200, 1e-200), (1e200, 1e200),
+    (1, ulp(0.0)),
+])
+def test_ratio_endpoint_inference_across_units(x_unit: float, y_unit: float) -> None:
+    response = TestClient(create_app(), raise_server_exceptions=False).post("/api/v1/results/ratio", json={
+        "control_arm": {"numerators": [i * y_unit for i in (1, 2, 3, 4)], "denominators": [x_unit] * 4},
+        "treatment_arm": {"numerators": [i * y_unit for i in (4, 5, 6, 7)], "denominators": [x_unit] * 4},
+    })
+    assert response.status_code == 200
+    result = response.json()
+    # Both arms have sample variance 5/3 and four users, in unscaled units.
+    unit = y_unit / x_unit
+    se = sqrt(5 / 6)
+    z = 3 / se
+    critical = NormalDist().inv_cdf(0.975)
+    power = NormalDist().cdf(z - critical) + NormalDist().cdf(-z - critical)
+    for field, expected in {
+        "observed_effect": 3 * unit, "observed_effect_relative": 120, "test_statistic": z,
+        "p_value": erfc(z / sqrt(2)), "ci_lower": (3 - critical * se) * unit,
+        "ci_upper": (3 + critical * se) * unit, "power_achieved": power,
+    }.items():
+        assert result[field] == pytest.approx(expected, rel=1e-13, abs=0), field
+    assert result["is_significant"] is True
+    assert "Absolute effect +0.000000 " not in result["interpretation"]
+
+
+def test_ratio_nearly_proportional_pairs_keep_residual_variance() -> None:
+    base = 2**40
+    xs = [i * base for i in (1, 2, 3, 4)]
+    response = TestClient(create_app()).post("/api/v1/results/ratio", json={
+        "control_arm": {"denominators": xs, "numerators": [*xs[:-1], xs[-1] + 1]},
+        "treatment_arm": {"denominators": xs, "numerators": [*xs[:-1], xs[-1] + 3]},
+    })
+    assert response.status_code == 200
+    result = response.json()
+    # Residuals in control are (-.1, -.2, -.3, .6); treatment residuals are three times larger.
+    assert result["observed_effect"] == pytest.approx(2 / (10 * base), rel=1e-14, abs=0)
+    assert result["test_statistic"] == pytest.approx(2 / sqrt(20 / 3), rel=1e-14)
+    assert result["observed_effect_relative"] == pytest.approx(200 / (10 * base + 1), rel=1e-14, abs=0)
+
+
+def test_ratio_contrast_survives_equal_rounded_arm_ratios() -> None:
+    base = 2**53
+    response = TestClient(create_app()).post("/api/v1/results/ratio", json={
+        "control_arm": {"denominators": [1] * 4, "numerators": [base] * 4},
+        "treatment_arm": {"denominators": [1] * 4, "numerators": [base, base, base, base + 2]},
+    })
+    assert response.status_code == 200
+    assert response.json()["observed_effect"] == 0.5
+    assert response.json()["test_statistic"] == 1
+
+
+def test_ratio_unrepresentable_confidence_interval_returns_400() -> None:
+    arm = {"denominators": [1, 1], "numerators": [-1e308, 1e308]}
+    response = TestClient(create_app(), raise_server_exceptions=False).post(
+        "/api/v1/results/ratio", json={"control_arm": arm, "treatment_arm": arm},
+    )
+    assert response.status_code == 400
+    assert "finite" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(("shift", "alpha", "ci_percent"), [
+    (3, 0.03389487, "96.610513"),
+    (3, 0.03389484, "96.610516"),
+    (12, 0.05, "95"),
+])
+def test_ratio_endpoint_reports_the_tested_threshold(shift: int, alpha: float, ci_percent: str) -> None:
+    response = TestClient(create_app()).post("/api/v1/results/ratio", json={
+        "control_arm": {"numerators": [1, 3], "denominators": [1, 1]},
+        "treatment_arm": {"numerators": [1 + shift, 3 + shift], "denominators": [1, 1]},
+        "alpha": alpha,
+    })
+    assert response.status_code == 200
+    result = response.json()
+    # Each arm has variance 1 for its estimated ratio, hence p = erfc(shift / 2).
+    p_value = erfc(shift / 2)
+    assert result["p_value"] == pytest.approx(p_value, rel=1e-12, abs=0)
+    assert result["is_significant"] is (p_value < alpha)
+    assert result["ci_level"] == 1 - alpha
+    assert f"alpha={alpha}" in result["verdict"]
+    assert f"{ci_percent}% CI" in result["interpretation"]
+    text_p = float(result["interpretation"].split("p-value ")[1].split()[0])
+    assert text_p > 0
+    assert (text_p < alpha) == result["is_significant"]
+    assert (result["ci_lower"] > 0) == result["is_significant"]
+    text_lower = float(result["interpretation"].split("CI [")[1].split(",")[0])
+    assert text_lower != 0 and (text_lower > 0) == result["is_significant"]
 
 
 @pytest.mark.parametrize("control,treatment,relative", [(0, 3, None), (0, 0, None), (4, 4, 0.0), (-4, -1, -75.0)])

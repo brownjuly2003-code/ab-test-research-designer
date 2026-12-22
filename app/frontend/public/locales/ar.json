@@ -1,5 +1,11 @@
 {
   "app": {
+    "panelLoadFailed": "تعذّر تحميل هذا القسم. تحقّق من اتصالك وأعد تحميل الصفحة.",
+    "exportBeforeReload": "قد يتعذّر استرداد المسودة في علامة التبويب هذه. صدّر المسودة قبل إعادة تحميل الصفحة في المتصفح.",
+    "copyResultsBeforeReload": "انسخ أي نتائج غير محفوظة قبل إعادة تحميل الصفحة. لا يشمل تصدير المسودة هذه التعديلات.",
+    "reloadPage": "إعادة تحميل الصفحة",
+    "loadingProjects": "جارٍ تحميل أدوات المشروع…",
+    "loadingResults": "جارٍ تحميل النتائج…",
     "skipToMainContent": "انتقل إلى المحتوى الرئيسي",
     "eyebrow": "مخطط التجارب المحلية",
     "title": "مصمم أبحاث اختبارات A/B",
@@ -7,7 +13,8 @@
     "helpLink": "النظرية",
     "language": {
       "label": "اللغة",
-      "ariaLabel": "Language preference",
+      "ariaLabel": "اختيار اللغة",
+      "loadFailed": "تعذّر تحميل اللغة المحددة. حاول مرة أخرى.",
       "options": {
         "en": "الإنجليزية",
         "ru": "الروسية",
@@ -19,17 +26,17 @@
       }
     },
     "theme": {
-      "label": "سمة",
-      "ariaLabel": "تفضيل الموضوع",
+      "label": "المظهر",
+      "ariaLabel": "اختيار المظهر",
       "buttonAria": {
-        "light": "موضوع خفيف",
-        "dark": "موضوع مظلم",
-        "system": "موضوع النظام"
+        "light": "مظهر فاتح",
+        "dark": "مظهر داكن",
+        "system": "تلقائي حسب إعدادات النظام"
       },
       "options": {
-        "light": "ضوء",
-        "dark": "مظلم",
-        "system": "آلي"
+        "light": "فاتح",
+        "dark": "داكن",
+        "system": "تلقائي"
       }
     },
     "preferences": {
@@ -45,6 +52,7 @@
         "tokenLabel": "مفتاح API (الجلسة فقط، لم يتم حفظها مطلقًا)",
         "info": "يبقى مفتاحك في مساحة تخزين جلسة المتصفح ويتم مسحه عند إغلاق علامة التبويب هذه.",
         "useLocal": "استخدم المحلية بدلا من ذلك",
+        "storageFailed": "تعذّر تحديث إعدادات المزوّد في علامة التبويب هذه. تم إيقاف الاقتراحات الخارجية مؤقتًا. تحقّق من إعدادات تخزين المتصفح وحاول مجددًا.",
         "tokenRequiredFallback": "الرمز المميز مطلوب - الرجوع إلى الاقتراحات المحلية"
       }
     }
@@ -67,6 +75,10 @@
     }
   },
   "wizardReview": {
+    "harmIncrease": "الارتفاع ضار",
+    "harmDecrease": "الانخفاض ضار",
+    "binaryGuardrail": "{{name}} (ثنائي، القيمة الأساسية {{rate}}٪، {{harm}}، هامش السماح {{margin}}٪)",
+    "continuousGuardrail": "{{name}} (مستمر، المتوسط {{mean}}، الانحراف المعياري {{std}}، {{harm}}، هامش السماح {{margin}}٪)",
     "title": "مراجعة المدخلات",
     "savedProjectTitle": "مراجعة مشروع محفوظ",
     "newDraftTitle": "مراجعة مسودة جديدة",
@@ -173,6 +185,7 @@
         "long_test_possible": "اختبار طويل ممكن",
         "holdout_fraction": "نسبة المجموعة المحجوزة",
         "mutually_exclusive_experiments": "تجارب متنافية",
+        "n_looks": "عدد التحليلات المخطط لها بما فيها التحليل النهائي",
         "analysis_mode": "إطار التحليل",
         "desired_precision": "الدقة المطلوبة",
         "credibility": "مستوى المصداقية"
@@ -242,7 +255,8 @@
     },
     "interimAnalyses": {
       "title": "التحليلات المؤقتة",
-      "tooltip": "عدد المرات التي تخطط فيها للتحقق من النتائج أثناء التجربة. 1 يحافظ على اختبار الأفق الثابت القياسي. 2-5 يتيح المراقبة التسلسلية لمجموعة O'Brien-Fleming مع حدود التوقف المبكر.",
+      "tooltip": "يشمل العدد التحليل النهائي. اختر 1 لأفق زمني ثابت أو عددًا من 2 إلى 20 للمراقبة المتسلسلة باستخدام حدود التوقف لأوبراين وفليمنغ.",
+      "total": "{{total}} بما فيها التحليل النهائي",
       "options": {
         "1": "1 - أفق ثابت (لا توجد تحليلات مرحلية)",
         "2": "2 - مرحلية + نهائية",
@@ -298,29 +312,52 @@
       "updateProject": "تحديث المشروع"
     },
     "validation": {
+      "invalidDraftFormat": "لا تتوافق بنية JSON أو أنواع البيانات مع تنسيق التجربة.",
+      "invalidDraftJson": "يوجد خطأ في صياغة JSON في ملف المسودة.",
       "projectNameRequired": "اسم المشروع مطلوب.",
       "changeDescriptionRequired": "وصف التغيير مطلوب.",
-      "trafficSplitPositive": "يجب أن يحتوي تقسيم حركة المرور على وزنين موجبين على الأقل.",
+      "trafficSplitPositive": "يجب أن يتضمن تقسيم حركة المرور وزنين على الأقل، على أن يكون كل وزن عددًا صحيحًا موجبًا.",
       "trafficSplitLength": "يجب أن يتطابق طول تقسيم حركة المرور مع عدد المتغيرات.",
-      "expectedDailyTrafficPositive": "يجب أن تكون حركة المرور اليومية المتوقعة أكبر من 0.",
+      "expectedDailyTrafficPositive": "يجب أن يكون حجم حركة المرور اليومية المتوقعة عددًا صحيحًا موجبًا.",
       "audienceShareRange": "يجب أن تكون حصة الجمهور في الاختبار بين 0 و1.",
       "variantsCountRange": "يجب أن يكون عدد المتغيرات عددًا صحيحًا بين 2 و10.",
       "primaryMetricRequired": "اسم المقياس الأساسي مطلوب.",
       "binaryBaselineRange": "يجب أن تكون قيمة خط الأساس الثنائي بين 0 و1.",
       "continuousBaselinePositive": "يجب أن تكون قيمة خط الأساس المستمر أكبر من 0.",
+      "ratioBaselinePositive": "يجب أن تكون قيمة خط الأساس لمقياس النسبة أكبر من 0.",
+      "countBaselinePositive": "يجب أن تكون قيمة خط الأساس لمقياس العد أكبر من 0.",
+      "exposurePerUserPositive": "يجب أن يكون التعرّض لكل مستخدم أكبر من 0.",
       "mdePositive": "MDE % يجب أن تكون أكبر من 0.",
       "alphaRange": "يجب أن يكون ألفا بين 0 و 1.",
       "powerRange": "يجب أن تكون الطاقة بين 0 و 1.",
       "continuousStdPositive": "تتطلب المقاييس المستمرة تطويرًا إيجابيًا.",
+      "ratioStdPositive": "تتطلب مقاييس النسبة انحرافًا معياريًا موجبًا.",
+      "numeratorName": "أدخل اسم مقياس البسط بما لا يتجاوز 100 حرف.",
+      "denominatorName": "أدخل اسم مقياس المقام بما لا يتجاوز 100 حرف.",
+      "distinctRatioMetrics": "استخدم مقياسين مختلفين للبسط والمقام.",
+      "tostMarginPositive": "أدخل هامش تكافؤ موجبًا لاختبار TOST.",
+      "plannedTestMismatch": "اختر طريقة تحليل متوافقة مع هذا المقياس.",
+      "clusterSizeMin": "يجب ألّا يقل متوسط حجم المجموعة عن 1.",
+      "iccRange": "يجب أن تتراوح قيمة معامل الارتباط داخل المجموعة (ICC) بين 0 و1 شاملًا الحدّين.",
+      "mutuallyExclusiveMax": "لا يجوز أن يتجاوز عدد التجارب المتنافية 100 تجربة.",
       "cupedStdPositive": "يجب أن يكون التطوير القياسي للتجربة المسبقة CUPED إيجابيًا.",
       "cupedCorrelationRange": "يجب أن يكون الارتباط CUPED بين -1 و1.",
-      "desiredPrecisionPositive": "يجب أن تكون الدقة المطلوبة أكبر من 0 في الوضع الافتراضي.",
+      "desiredPrecisionPositive": "يجب أن تكون الدقة المطلوبة أكبر من 0.",
+      "analysisMode": "اختر التحليل التكراري أو التحليل البايزي.",
+      "lookCount": "اختر من 1 إلى 20 تحليلًا بما فيها التحليل النهائي.",
+      "sequentialAlpha": "يتطلب التحليل المتسلسل قيمة ألفا لا تقل عن 0.0001 لكل مقارنة.",
+      "sequentialPowerMax": "يجب ألا تتجاوز القوة الإحصائية في التحليل المتسلسل 0.999999.",
+      "sequentialPowerMin": "يجب أن تتجاوز القوة الإحصائية في التحليل المتسلسل نصف قيمة ألفا لكل مقارنة.",
       "credibilityRange": "يجب أن تتراوح المصداقية بين 0.5 و 1.",
       "guardrailsMax": "لا يمكن أن تتجاوز مقاييس الدرابزين 3 عناصر.",
       "guardrailNameRequired": "أسماء قياسات الدرابزين مطلوبة.",
+      "guardrailNameLength": "يجب ألّا يتجاوز اسم مقياس الحماية 100 حرف.",
+      "guardrailMargin": "يجب ألّا يقل هامش التدهور المقبول لمقياس الحماية عن 0.",
+      "guardrailDirection": "حدّد اتجاه التغيّر الذي يشير إلى تدهور مقياس الحماية.",
       "guardrailBinaryBaselineRange": "تتطلب حواجز الحماية الثنائية نسبة أساسية تتراوح بين 0 و100.",
       "guardrailContinuousFields": "تتطلب حواجز الحماية المستمرة متوسطًا أساسيًا وتطويرًا إيجابيًا قياسيًا.",
       "guardrailMetricType": "يجب أن يكون نوع مقياس الدرابزين ثنائيًا أو مستمرًا.",
+      "primaryMetricType": "يجب أن يكون نوع المقياس الأساسي ثنائيًا أو مستمرًا أو نسبةً أو عدًّا.",
       "metricType": "يجب أن يكون نوع المقياس ثنائيًا أو مستمرًا.",
       "holdoutFractionRange": "يجب أن تكون نسبة المجموعة المحجوزة بين 0 و1.",
       "mutuallyExclusiveMin": "يجب أن يكون عدد التجارب المتنافية عددًا صحيحًا لا يقل عن 1."
@@ -340,12 +377,15 @@
       "import_project": "الاستعادة من نسخة احتياطية لمساحة العمل"
     },
     "demos": {
+      "openFailed": "تعذّر فتح هذا المشروع التجريبي.",
+      "showMore": "عرض المزيد من المشاريع التجريبية",
+      "unavailable": "تعذّر تحميل المشاريع التجريبية.",
       "heading": "استكشف مشاريع العرض التوضيحي",
       "subtitle": "تجارب جاهزة مع تحليلات محفوظة — افتح أي مشروع لرؤية التقرير الكامل.",
       "analyzed": "تحليل محفوظ",
       "open": "فتح العرض",
       "opening": "جارٍ الفتح…",
-      "durationDays": "{{count}} يومًا"
+      "durationDays": "{{count}} (بالأيام)"
     },
     "facts": "10 أدوات تحليل إحصائي · 4 أنواع مقاييس · تحليل تتابعي وبايزي · 7 لغات"
   },
@@ -422,7 +462,7 @@
         "duration": "المدة: أيام {{value}}",
         "warnings": "التحذيرات: {{value}}",
         "powerCurvesTitle": "منحنيات القوة",
-        "powerCurvesSubtitle": "يعرض كل سطر حجم العينة لكل متغير عبر نقاط MDE عند الطاقة التي تم تكوينها للمشروع.",
+        "powerCurvesSubtitle": "يوضح كل منحنى حجم العينة المطلوب بحسب الحد الأدنى للأثر القابل للكشف (MDE)، عند القوة الإحصائية المحددة للمشروع.",
         "sensitivityTitle": "شبكة الحساسية",
         "sensitivitySubtitle": "مصفوفات المدة لكل مشروع عبر MDE ومجموعات الطاقة، محسوبة دون تحليلات مرحلية (أفق ثابت).",
         "sensitivityUnavailable": "بيانات الحساسية غير متوفرة.",
@@ -519,21 +559,24 @@
       "intervalHalfWidth": "الفاصل الزمني نصف العرض."
     },
     "sequentialDesign": {
+      "incomplete": "بيانات حدود الإيقاف المبكر لهذا التحليل غير مكتملة.",
       "unavailable": "لم يتم تكوين الحدود التسلسلية للتحليل الحالي.",
       "title": "التصميم التسلسلي للمجموعة (O'Brien-Fleming)",
       "adjustedSampleSize": "حجم العينة المعدل:",
       "perVariant": "لكل متغير",
       "maximumLabel": "الحد الأقصى التتابعي",
       "fixedHorizonCompanion": "محسوب دون تحليلات مرحلية (أفق ثابت)؛ الخطة أعلاه هي الحد الأقصى للتصميم التتابعي.",
-      "moreThanFixedHorizon": "أكثر من الأفق الثابت",
+      "moreThanFixedHorizon": "بزيادة {{percent}} عن التصميم ذي الأفق الثابت",
       "columns": {
-        "look": "ينظر",
-        "infoFraction": "جزء المعلومات",
-        "cumulativeAlphaSpent": "النُطَف المَنَويّة. α قضى",
-        "zBoundary": "حدود Z",
-        "stopIf": "توقف إذا |Z| ≥"
+        "look": "رقم التحليل",
+        "infoFraction": "نسبة المعلومات",
+        "cumulativeAlphaSpent": "الإنفاق التراكمي لـ α",
+        "lowerBoundary": "الحد الأدنى لـ Z",
+        "upperBoundary": "الحد الأعلى لـ Z"
       },
-      "footer": "توقف مبكرًا عند أي نظرة مخططة إذا كانت إحصائية Z المطلقة المرصودة تعبر الحدود. وإلا تابع إلى التحليل التالي."
+      "cumulativeSample": "حجم العينة التراكمي",
+      "chartLabel": "حدود أوبراين وفليمينغ، {{looks}}",
+      "footer": "عند إجراء تحليل مرحلي مخطط له، أوقف التجربة مبكرًا إذا كانت قيمة Z المرصودة أقل من الحد الأدنى أو أكبر من الحد الأعلى."
     },
     "srmCheck": {
       "title": "هل تم تقسيم حركة المرور كما هو مخطط لها؟",
@@ -742,7 +785,7 @@
       "cards": {
         "perVariant": "لكل متغير",
         "sampleSizePerVariant": "حجم العينة / البديل",
-        "powerMeta": "قوة {{power}}",
+        "powerMeta": "قوة إحصائية {{power}}",
         "bonferroni": "بونفيروني",
         "totalSample": "العينة الإجمالية",
         "totalSampleSubtitle": "إجمالي حجم العينة",
@@ -785,7 +828,11 @@
       },
       "sampleSizeBreakdown": {
         "title": "تفصيل حجم العينة",
-        "description": "يتم عرض متطلبات العينة لكل متغير بجانب تخصيص حركة المرور التي تم تكوينها."
+        "description": "تظهر حصة كل مجموعة من الزيارات. توزّع الأعداد التقريبية حجم العينة الإجمالي المخطط له وفقًا لهذه الحصص.",
+        "average": "المتوسط لكل مجموعة",
+        "variant": "المجموعة {{index}}",
+        "share": "{{share}} من الزيارات",
+        "users": "{{value}} مستخدم"
       },
       "calculationSummary": {
         "title": "ملخص الحساب",
@@ -794,6 +841,7 @@
         "mdePct": "MDE %",
         "mdeAbsolute": "MDE المطلق",
         "alpha": "ألفا",
+        "adjustedAlpha": "ألفا المعدلة",
         "power": "قوة"
       },
       "assumptions": {
@@ -818,15 +866,14 @@
       }
     },
     "panel": {
-      "sensitivityUnavailableHistorical": "تحليل الحساسية غير متاح للقطات التاريخية.",
+      "sensitivityUnavailableHistorical": "لا تتوفر بيانات محفوظة كافية لهذا التشغيل لإجراء تحليل الحساسية.",
       "sensitivityUnavailableCurrentDraft": "تحليل الحساسية غير متاح للمسودة الحالية.",
       "sensitivityUnavailable": "تحليل الحساسية غير متوفر.",
       "sensitivityUnavailableForConfiguration": "تحليل الحساسية غير متاح لهذا التكوين.",
       "backendReadOnly": "يتم تشغيل الواجهة الخلفية في وضع القراءة فقط.",
       "runAnalysisBeforeExportingReport": "قم بتشغيل التحليل قبل تصدير التقرير.",
-      "saveProjectBeforePdf": "احفظ المشروع واستمر في الحصول على لقطة تحليلية قبل تصدير PDF.",
+      "saveSnapshotBeforeExport": "احفظ لقطة من هذا التحليل لتصديره بصيغة PDF أو CSV أو Excel.",
       "runAnalysisBeforeExportingProjectData": "قم بإجراء التحليل قبل تصدير بيانات المشروع.",
-      "saveProjectBeforeProjectData": "احفظ المشروع قبل تصدير بيانات CSV أو Excel.",
       "runAnalysisBeforeStandaloneExport": "قم بتشغيل التحليل قبل تصدير التقرير الكامل.",
       "standaloneExportFailed": "فشل تصدير التقرير الكامل.",
       "savedSnapshot": "لقطة محفوظة",
@@ -877,19 +924,13 @@
         "manual": "يدوي",
         "execution": "التنفيذ"
       },
-      "variantsCount_one": "البديل {{count}}",
-      "variantsCount_other": "المتغيرات {{count}}",
-      "cellsCount_one": "خلية {{count}}",
-      "cellsCount_other": "خلايا {{count}}",
-      "looksCount_one": "نظرة {{count}}",
-      "looksCount_other": "يبدو {{count}}",
-      "warningsCount_one": "تحذير {{count}}",
-      "warningsCount_other": "تحذيرات {{count}}",
-      "metricsCount_one": "متري {{count}}",
-      "metricsCount_other": "مقاييس {{count}}",
-      "itemsCount_one": "البند {{count}}",
-      "itemsCount_other": "عناصر {{count}}",
-      "credibilityInterval": "الفاصل الزمني {{percent}}٪",
+      "variantsCount": "البدائل ({{count}})",
+      "cellsCount": "الخلايا ({{count}})",
+      "looksCount": "التحليلات المخططة ({{count}})",
+      "warningsCount": "التحذيرات ({{count}})",
+      "metricsCount": "المقاييس ({{count}})",
+      "itemsCount": "العناصر ({{count}})",
+      "credibilityInterval": "الفاصل الزمني {{percent}}",
       "noAnalysisYet": "لا يوجد تحليل بعد. أكمل المعالج وقم بتشغيل تدفق الواجهة الخلفية الحتمية أولاً.",
       "stages": {
         "tocLabel": "أقسام النتائج",
@@ -965,6 +1006,11 @@
       "srmOk": "متوازن",
       "srmDetected": "عدم تطابق",
       "srmInsufficient": "بيانات غير كافية",
+      "srmExplanation": {
+        "ok": "يتوافق توزيع الزيارات مع الخطة.",
+        "srm_detected": "يختلف توزيع الزيارات عن الخطة (‎p < 0.001‎). تحقّق من توزيع المشاركين وتسجيل الأحداث قبل الاعتماد على النتائج.",
+        "insufficient_data": "عدد مرات العرض غير كافٍ بعد للتحقق من توزيع الزيارات."
+      },
       "comparisonTitle": "{{treatment}} مقابل {{control}}",
       "comparisonPending": "لا توجد بيانات كافية لإجراء اختبار بعد.",
       "armExposures": "{{exposed}} تعرض · {{converted}} تحويل",
@@ -1330,9 +1376,15 @@
     "title": "الرسم البياني غير متاح",
     "description": "فشل العرض. يتم عرض البيانات الأولية أدناه للفحص."
   },
+  "backendAccess": {
+    "checking": "جارٍ التحقق من صلاحية الكتابة. يمكنك مواصلة تعديل المسودة.",
+    "unavailable": "الخادم غير متاح. تظل عمليات الكتابة معطّلة حتى تعود فحوص الحالة والتشخيص إلى العمل.",
+    "unconfirmed": "لم تُؤكَّد صلاحيات الوصول إلى الخادم بعد. حدّث بيانات التشخيص أو أدخل رمز API لجلسة المتصفح الحالية.",
+    "readOnly": "هذه الجلسة للقراءة فقط. لا تزال أدوات الحساب والتحليل وتصدير التقارير متاحة. يتطلب الحفظ واستيراد مساحة العمل وتعديل المشاريع رمزًا يمنح صلاحية الكتابة."
+  },
   "toastSystem": {
-    "dismissAriaLabel": "رفض الخبز المحمص",
-    "close": "يغلق"
+    "dismissAriaLabel": "إغلاق الإشعار",
+    "close": "إغلاق"
   },
   "chartExport": {
     "groupAriaLabel": "خيارات تصدير الرسم البياني",
@@ -1342,7 +1394,9 @@
     "png": "PNG",
     "errors": {
       "imageRenderFailed": "فشل عرض صورة المخطط.",
-      "canvasUnavailable": "سياق Canvas 2D غير متاح."
+      "canvasUnavailable": "سياق Canvas 2D غير متاح.",
+      "chartUnavailable": "المخطط غير متاح للتنزيل حاليًا.",
+      "downloadFailed": "تعذّر تنزيل المخطط. حاول مرة أخرى."
     }
   },
   "inlineConfirmButton": {
@@ -1361,6 +1415,11 @@
       "importedDraftFrom": "مسودة مستوردة من {{fileName}}. احفظه لإنشاء سجل مشروع محلي جديد.",
       "restoredBrowserDraft": "تمت استعادة مسودة المتصفح غير المحفوظة.",
       "templateLoaded": "تم تحميل القالب {{templateName}} في المعالج.",
+      "draftStorageUnavailable": "الحفظ التلقائي متوقف لأن المتصفح تعذّرت عليه قراءة المسودة. صدّر تغييراتك قبل مغادرة هذه الصفحة.",
+      "draftWriteFailed": "تعذّر حفظ المسودة في هذا المتصفح. صدّر تغييراتك قبل مغادرة هذه الصفحة.",
+      "draftCorrupt": "تعذّرت استعادة المسودة المحفوظة لأن تنسيق JSON غير صالح. يمكنك استيراد نسخة احتياطية أو البدء من جديد.",
+      "retryAt": "طلبات كثيرة جدًا. أعد المحاولة في {{time}}.",
+      "serviceRetryAt": "الخدمة غير متاحة مؤقتًا. أعد المحاولة في {{time}}.",
       "draftNotSavedStorageFull": "لم يتم حفظ المسودة - مساحة تخزين المتصفح ممتلئة.",
       "analysisCompletedGeneric": "اكتمل التحليل. تُعرض أدناه النتيجة الحتمية ونصيحة الذكاء الاصطناعي الاختيارية.",
       "analysisCompletedUnsavedDraft": "اكتمل التحليل لتغييرات المسودة. احفظ المشروع للحفاظ على لقطة التحليل هذه.",
@@ -1421,8 +1480,7 @@
     "description": "ابدأ من الإعداد المضمن واضبط حقول المعالج قبل حفظ التحليل أو تشغيله.",
     "close": "يغلق",
     "loading": "جارٍ تحميل النماذج...",
-    "usageCount_one": "استخدام {{count}}",
-    "usageCount_other": "يستخدم {{count}}",
+    "usageCount": "مرات الاستخدام ({{count}})",
     "builtInTemplate": "قالب مدمج",
     "savedTemplate": "القالب المحفوظ",
     "useTemplateAriaLabel": "استخدم القالب {{name}}",
@@ -1520,7 +1578,8 @@
     "common": {
       "notRecordedYet": "لم يتم تسجيلها بعد",
       "unknownMetric": "متري غير معروف",
-      "daysShort": "{{value}}d"
+      "refreshFailed": "تعذّر التحديث. تُعرض آخر البيانات المحمّلة.",
+      "daysShort": "{{value}} ي"
     },
     "tabs": {
       "projects": "المشاريع",
@@ -1554,7 +1613,13 @@
       "save": "حفظ الرمز المميز",
       "clear": "رمز واضح",
       "configured": "تم تكوين الرمز المميز",
-      "notStored": "لا يوجد رمز مخزن"
+      "notStored": "لا يوجد رمز مخزن",
+      "checking": "جارٍ التحقق من الرمز لدى الخادم…",
+      "unconfirmed": "حُفظ الرمز في جلسة المتصفح الحالية. لم يؤكد الخادم صلاحية الوصول بعد.",
+      "open": "الخادم متاح للجميع. لا حاجة إلى رمز جلسة.",
+      "writer": "قُبل الرمز. يمكنك الكتابة في هذه الجلسة.",
+      "readOnly": "قُبل الرمز. تقتصر صلاحياتك في هذه الجلسة على القراءة.",
+      "cleared": "حُذف الرمز من جلسة المتصفح الحالية."
     },
     "adminToken": {
       "title": "API رمز المشرف الرئيسي",
@@ -1568,6 +1633,12 @@
       "disabled": "تم تعطيل وصول المشرف"
     },
     "workspaceBackup": {
+      "paused": "توقّف الاستيراد مؤقتًا.",
+      "resume": "متابعة الاستيراد",
+      "cancel": "إلغاء الاستيراد",
+      "validationUnconfirmed": "تعذّر تأكيد التحقق من النسخة الاحتياطية. لم تُستورد أي بيانات.",
+      "importUnconfirmed": "تعذّر تأكيد الاستيراد. راجع مشاريعك قبل إعادة المحاولة لتجنّب التكرار.",
+      "accessChanged": "توقّف استيراد مساحة العمل. تحقّق من صلاحية الكتابة واختر الملف مرة أخرى.",
       "title": "النسخ الاحتياطي لمساحة العمل",
       "systemDescription": "قم بتصدير أو استيراد مساحة عمل SQLite الكاملة، بما في ذلك المشاريع المحفوظة والتاريخ والصادرات والمراجعات.",
       "projectsDescription": "احفظ مساحة عملك بالكامل في ملف، أو استعدها من نسخة احتياطية.",
@@ -1647,18 +1718,14 @@
     "workspaceStatus": {
       "title": "لوحة حالة مساحة العمل",
       "description": "ملخص سريع لتغطية المشروع المحفوظ وعمق اللقطة وما إذا كانت المسودة الحالية متزامنة.",
-      "savedCount_one": "تم حفظ {{count}}",
-      "savedCount_other": "تم حفظ {{count}}",
-      "withSnapshotsCount_one": "{{count}} مع لقطات",
-      "withSnapshotsCount_other": "{{count}} مع لقطات",
+      "savedCount": "محفوظة ({{count}})",
+      "withSnapshotsCount": "مع لقطات ({{count}})",
       "draftChanged": "تم تغيير المسودة",
       "sqliteWritable": "SQLite قابل للكتابة",
       "readOnlyApi": "للقراءة فقط API",
       "snapshotCoverage": "{{ready}} جاهز | {{withoutSavedAnalysis}} بدون تحليل محفوظ",
-      "exportCoverage_one": "تم تصدير {{count}} مرة واحدة على الأقل",
-      "exportCoverage_other": "تم تصدير {{count}} مرة واحدة على الأقل",
-      "revisionDepth_one": "مشروع {{count}} مع أكثر من مراجعة محفوظة",
-      "revisionDepth_other": "مشاريع {{count}} مع أكثر من مراجعة محفوظة",
+      "exportCoverage": "مشاريع سبق تصديرها ({{count}})",
+      "revisionDepth": "مشاريع لها أكثر من مراجعة محفوظة ({{count}})",
       "labels": {
         "savedProjects": "المشاريع المحفوظة",
         "archivedProjects": "المشاريع المؤرشفة",
@@ -1684,8 +1751,7 @@
       "allProjects": "جميع المشاريع",
       "unavailable": "سجل التدقيق غير متاح.",
       "loading": "جارٍ تحميل سجل التدقيق...",
-      "showingEntries_one": "عرض {{visible}} لإدخال {{total}}.",
-      "showingEntries_other": "عرض {{visible}} لإدخالات {{total}}.",
+      "showingEntries": "السجلات المعروضة ({{visible}} من {{total}})",
       "workspace": "مساحة العمل",
       "unknownActor": "مجهول",
       "noEntries": "لم يتم تسجيل إدخالات التدقيق حتى الآن.",
@@ -1727,8 +1793,7 @@
       "summary": "عرض {{analysisVisible}} لعمليات تشغيل التحليل {{analysisTotal}} و{{exportVisible}} لحدث (أحداث) التصدير {{exportTotal}}.",
       "closeOpenedSnapshot": "إغلاق اللقطة المفتوحة",
       "analysisRunsTitle": "يعمل التحليل",
-      "warningsCount_one": "تحذير {{count}}",
-      "warningsCount_other": "تحذيرات {{count}}",
+      "warningsCount": "التحذيرات ({{count}})",
       "aiAdvice": "نصيحة الذكاء الاصطناعي",
       "opened": "مفتوح",
       "openSnapshot": "فتح لقطة",
@@ -1766,15 +1831,11 @@
       "description": "حمّل تجاربك المحفوظة وقارنها وأرشِفها.",
       "loading": "تحميل...",
       "load": "تحميل المشاريع المحفوظة",
-      "savedCount_one": "تم حفظ {{count}}",
-      "savedCount_other": "تم حفظ {{count}}",
-      "withoutSavedAnalysisCount_one": "{{count}} بدون تحليل محفوظ",
-      "withoutSavedAnalysisCount_other": "{{count}} بدون تحليل محفوظ",
-      "shownExperiments_one": "تم عرض تجربة {{count}}.",
-      "shownExperiments_other": "أظهرت تجارب {{count}}.",
+      "savedCount": "محفوظة ({{count}})",
+      "withoutSavedAnalysisCount": "بلا تحليل محفوظ ({{count}})",
+      "shownExperiments": "التجارب المعروضة ({{count}})",
       "compareDescription": "حدد من 2 إلى 5 مشاريع محفوظة تحتوي على لقطات لفتح لوحة معلومات المقارنة.",
-      "selectedForComparison_one": "تم تحديد {{count}}",
-      "selectedForComparison_other": "تم تحديد {{count}}",
+      "selectedForComparison": "محددة للمقارنة ({{count}})",
       "currentComparison": "المقارنة الحالية: {{baseProject}} مقابل {{candidateProject}}.",
       "currentDashboard": "لوحة المعلومات الحالية: مشاريع {{count}}.",
       "comparisonUnavailable": "مقارنة المشروع غير متاحة.",
@@ -1782,8 +1843,7 @@
       "updatedAt": "تم تحديث {{timestamp}}",
       "savedAt": "تم الحفظ {{timestamp}}",
       "analyzedAt": "تم تحليل {{timestamp}}",
-      "revisionsCount_one": "مراجعة {{count}}",
-      "revisionsCount_other": "المراجعات {{count}}",
+      "revisionsCount": "المراجعات ({{count}})",
       "exportedAt": "تصدير {{timestamp}}",
       "noExportsYet": "لا توجد صادرات حتى الآن",
       "loadedInWizard": "تم تحميلها في المعالج",
@@ -1833,6 +1893,8 @@
       "verifyingAdminToken": "التحقق من رمز المشرف لإدارة المفاتيح API...",
       "adminTokenAccepted": "تم قبول رمز المشرف لإدارة المفاتيح API في جلسة المتصفح هذه.",
       "adminTokenVerificationFailed": "فشل التحقق من الرمز المميز للمشرف.",
+      "apiTokenStorageFailed": "تعذّر تحديث رمز واجهة برمجة التطبيقات في جلسة المتصفح الحالية.",
+      "adminTokenStorageFailed": "تعذّر تحديث رمز المشرف في جلسة المتصفح الحالية.",
       "adminTokenCleared": "تم مسح رمز المشرف المميز من جلسة المتصفح هذه."
     },
     "slackApp": {
@@ -1856,6 +1918,9 @@
     "error": "المعاينة غير متاحة",
     "sampleSizeTitle": "حجم العينة لكل متغير",
     "usersPerVariant": "مستخدم / متغير",
+    "averageUsersPerVariant": "مستخدم لكل متغير في المتوسط",
+    "sampleSize": "حجم العينة",
+    "users": "مستخدم",
     "durationTitle": "المدة المقدرة",
     "durationMeta": "استنادًا إلى حركة المرور الحالية",
     "cupedTitle": "حجم العينة مع CUPED",
@@ -1863,8 +1928,7 @@
     "bonferroniBadge": "تم تطبيق تصحيح بونفيروني",
     "emptyHint": "عدّل مدخلات حركة المرور أو المقاييس لرؤية تقدير مباشر.",
     "underOneDay": "أقل من يوم",
-    "days_one": "{{count}} يوم",
-    "days_other": "{{count}} أيام",
+    "days": "{{count}} (بالأيام)",
     "allocatedTrafficTitle": "الزيارات اليومية المخصّصة",
     "allocatedTrafficUnit": "مستخدم / يوم بعد الحجز",
     "clusterDesignBadge": "تأثير التصميم {{deff}} · {{clusters}} مجموعة من ~{{size}} لكل ذراع"

@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 export type ToastType = "success" | "error" | "warning" | "info";
+export type ToastMessage = string | (() => string);
+
+export function messageText(message: ToastMessage): string {
+  return typeof message === "function" ? message() : message;
+}
 
 export type Toast = {
   id: string;
   type: ToastType;
-  message: string;
+  message: ToastMessage;
   autoDismiss?: number;
 };
 
@@ -31,7 +36,7 @@ export function useToast() {
     setToasts((current) => current.filter((toast) => toast.id !== id));
   }, []);
 
-  const addToast = useCallback((type: ToastType, message: string, autoDismiss?: number) => {
+  const addToast = useCallback((type: ToastType, message: ToastMessage, autoDismiss?: number) => {
     const id = createToastId();
     const resolvedAutoDismiss =
       typeof autoDismiss === "number"

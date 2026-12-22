@@ -1,62 +1,41 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-type LlmProvider = "local" | "openai" | "anthropic";
-
-function readProvider(): LlmProvider {
-  const provider = String(window.sessionStorage.getItem("ab_llm_provider") ?? "").trim().toLowerCase();
-  return provider === "openai" || provider === "anthropic" ? provider : "local";
-}
-
-function readToken(): string {
-  return String(window.sessionStorage.getItem("ab_llm_token") ?? "").trim();
-}
-
-function clearStoredConfig() {
-  window.sessionStorage.removeItem("ab_llm_provider");
-  window.sessionStorage.removeItem("ab_llm_token");
-}
+import {
+  clearLlmSessionConfig,
+  getLlmSessionConfig,
+  hasLlmStorageError,
+  setLlmSessionProvider,
+  setLlmSessionToken,
+  type LlmProvider
+} from "../../lib/api/client";
 
 export default function LlmProviderSettings() {
   const { t } = useTranslation();
-  const [provider, setProvider] = useState<LlmProvider>(readProvider);
-  const [token, setToken] = useState(readToken);
+  const [{ provider, token }, setConfig] = useState(getLlmSessionConfig);
+  const [storageError, setStorageError] = useState(hasLlmStorageError);
 
   useEffect(() => {
     function handleBeforeUnload() {
-      clearStoredConfig();
+      try {
+        clearLlmSessionConfig();
+      } catch {
+        // The browser can disable session storage while this tab is open.
+      }
     }
 
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   }, []);
 
-  function handleProviderChange(nextProvider: LlmProvider) {
-    if (nextProvider === "local") {
-      clearStoredConfig();
-      setProvider("local");
-      setToken("");
-      return;
+  function updateSettings(write: () => void) {
+    try {
+      write();
+      setStorageError(false);
+    } catch {
+      setStorageError(true);
     }
-
-    window.sessionStorage.setItem("ab_llm_provider", nextProvider);
-    setProvider(nextProvider);
-  }
-
-  function handleTokenChange(nextToken: string) {
-    setToken(nextToken);
-    const normalized = nextToken.trim();
-    if (!normalized) {
-      window.sessionStorage.removeItem("ab_llm_token");
-      return;
-    }
-    window.sessionStorage.setItem("ab_llm_token", normalized);
-  }
-
-  function handleUseLocalInstead() {
-    clearStoredConfig();
-    setProvider("local");
-    setToken("");
+    setConfig(getLlmSessionConfig());
   }
 
   const showWarning = provider !== "local" && token.trim().length === 0;
@@ -74,7 +53,7 @@ export default function LlmProviderSettings() {
         <select
           id="llm-provider-select"
           value={provider}
-          onChange={(event) => handleProviderChange(event.target.value as LlmProvider)}
+          onChange={(event) => updateSettings(() => setLlmSessionProvider(event.target.value as LlmProvider))}
         >
           <option value="local">{t("app.preferences.llm.providers.local")}</option>
           <option value="openai">{t("app.preferences.llm.providers.openai")}</option>
@@ -88,7 +67,7 @@ export default function LlmProviderSettings() {
           type="password"
           value={token}
           disabled={provider === "local"}
-          onChange={(event) => handleTokenChange(event.target.value)}
+          onChange={(event) => updateSettings(() => setLlmSessionToken(event.target.value))}
         />
       </div>
       <p className="muted">{t("app.preferences.llm.info")}</p>
@@ -96,12 +75,13 @@ export default function LlmProviderSettings() {
         <button
           className="btn ghost"
           type="button"
-          disabled={provider === "local" && token.trim().length === 0}
-          onClick={handleUseLocalInstead}
+          disabled={!storageError && provider === "local" && token.trim().length === 0}
+          onClick={() => updateSettings(clearLlmSessionConfig)}
         >
           {t("app.preferences.llm.useLocal")}
         </button>
       </div>
+      {storageError && <div className="status" role="alert">{t("app.preferences.llm.storageFailed")}</div>}
       {showWarning ? <div className="status">{t("app.preferences.llm.tokenRequiredFallback")}</div> : null}
     </div>
   );

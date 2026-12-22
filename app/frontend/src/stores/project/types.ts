@@ -1,8 +1,10 @@
+import type { ToastMessage } from "../../hooks/useToast";
 import type {
   ProjectHistoryRequestOptions,
   ProjectRecordResponse,
   ProjectRevisionRequestOptions
 } from "../../lib/api";
+import type { RetryDeadline } from "../../lib/api/client";
 import type {
   AnalysisResponsePayload,
   ApiDiagnosticsResponse,
@@ -41,17 +43,27 @@ export type ProjectStoreValues = {
   restoringProjectId: string | null;
   isSavingProject: boolean;
   importingWorkspace: boolean;
+  workspaceImportSubmitted: boolean;
+  workspaceRetry: {
+    deadline: RetryDeadline | null;
+    fileName: string;
+    resume: () => Promise<string | null>;
+    cancel: () => void;
+  } | null;
   exportingWorkspace: boolean;
   backendHealth: ApiHealthResponse | null;
   backendDiagnostics: ApiDiagnosticsResponse | null;
   healthError: string;
   diagnosticsError: string;
+  healthRetry: RetryDeadline | null;
+  diagnosticsRetry: RetryDeadline | null;
   projectError: string;
   savedProjects: SavedProject[];
   activeProjectId: string | null;
   savedProjectSnapshot: string | null;
   dirtyState: ProjectDirtyState;
   projectHistory: ProjectHistory | null;
+  demoSnapshotRetry: { deadline: RetryDeadline | null; resume: () => void } | null;
   projectHistoryError: string;
   loadingProjectHistory: boolean;
   projectHistoryWindow: ProjectHistoryWindow;
@@ -67,7 +79,7 @@ export type ProjectStoreValues = {
   comparingProjectId: string | null;
   apiTokenDraft: string;
   apiTokenConfigured: boolean;
-  apiTokenStatus: string;
+  apiTokenStatus: ToastMessage;
   activeProject: SavedProject | null;
   activeSavedProjects: SavedProject[];
   archivedProjects: SavedProject[];
@@ -80,19 +92,27 @@ export type ProjectStoreValues = {
   // Stateless calculators (/calculate, /analyze, /results/*, exports…) stay available
   // to read-scope sessions; they only need a confirmed reachable backend.
   canUseCompute: boolean;
-  backendMutationMessage: string;
+  // A download or calculation may only record its result in the session that started it.
+  writeSession: number | null;
+  backendMutationMessage: ToastMessage;
+};
+
+export type ProjectLoads = {
+  requested: { projectId: string } | null;
+  selected: { projectId: string } | null;
 };
 
 export type ProjectStoreActions = {
   clearProjectError: () => void;
   clearComparison: () => void;
   markDraftChanged: (serializedForm?: string) => void;
-  resetProjectSelection: () => void;
+  resetProjectSelection: (removedProjectId?: string) => void;
   loadBackendHealth: () => Promise<ApiHealthResponse | null>;
   loadBackendDiagnostics: () => Promise<ApiDiagnosticsResponse | null>;
-  refreshBackendState: (options?: { suppressProjectErrors?: boolean }) => Promise<ApiDiagnosticsResponse | null>;
+  refreshBackendState: (options?: { includeProjects?: boolean; suppressProjectErrors?: boolean }) => Promise<ApiDiagnosticsResponse | null>;
   refreshProjects: () => Promise<boolean>;
   loadProjects: () => Promise<boolean>;
+  openDemoSnapshot: (record: ProjectRecordResponse, isCurrent: () => boolean) => Promise<void>;
   refreshProjectHistory: (
     projectId: string,
     silent?: boolean,
@@ -119,19 +139,23 @@ export type ProjectStoreActions = {
     analysisRunId: string | null;
   } | null>;
   persistAnalysisSnapshot: (
-    draft: FullPayload,
-    analysisResult: AnalysisResponsePayload
+    analysisResult: AnalysisResponsePayload,
+    writeSession?: number | null
   ) => Promise<{
     message: string;
     projectId: string | null;
     analysisRunId: string | null;
-  }>;
-  loadProject: (projectId: string) => Promise<ProjectRecordResponse | null>;
+  } | null>;
+  loadProject: (
+    projectId: string,
+    onRecordLoaded?: (record: ProjectRecordResponse) => void,
+    options?: { guest?: boolean }
+  ) => Promise<ProjectRecordResponse | null>;
   archiveProject: (projectId: string) => Promise<{ deleted: boolean; deletedActive: boolean }>;
   deleteProject: (projectId: string) => Promise<{ deleted: boolean; deletedActive: boolean }>;
   restoreProject: (projectId: string) => Promise<ProjectRecordResponse | null>;
   exportWorkspace: () => Promise<string | null>;
-  importWorkspace: (raw: string) => Promise<string | null>;
+  importWorkspace: (source: string | File, options?: { refreshSidebar?: boolean }) => Promise<string | null>;
   updateApiTokenDraft: (value: string) => void;
   saveRuntimeApiToken: () => Promise<string | null>;
   clearRuntimeApiToken: () => Promise<string | null>;
@@ -147,11 +171,12 @@ export type ProjectStoreActions = {
   ) => Promise<string | null>;
   exportProjectData: (
     projectId: string,
-    format: "csv" | "xlsx"
+    format: "csv" | "xlsx",
+    linkedAnalysisRunId?: string | null
   ) => Promise<string | null>;
   compareProjects: (projectIds: string[]) => Promise<string | null>;
   compareProject: (candidateProjectId: string) => Promise<string | null>;
-  openHistoryRun: (runId: string) => boolean;
+  openHistoryRun: (run: string | ProjectHistory["analysis_runs"][number]) => boolean;
   clearHistoryRunSelection: () => boolean;
   loadProjectRevision: (revisionId: string) => { draft: FullPayload; message: string } | null;
 };
@@ -167,7 +192,7 @@ export type ApplyStoreUpdate = (
 
 export type SyncPersistedProject = (
   record: ProjectRecordResponse,
-  serializedPayloadFallback: string,
+  savedSerializedForm: string,
   dirtyState?: ProjectDirtyState
 ) => { savedProjectId: string | null; savedProject: SavedProject | null };
 

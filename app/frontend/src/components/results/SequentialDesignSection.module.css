@@ -1,0 +1,83 @@
+.grid {
+  container-type: inline-size;
+  margin-block-start: 12px;
+  max-inline-size: 100%;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+}
+
+/* Firefox scrolls to the table before the chart's compact readout collapses. */
+@media (width < 520px) {
+  .grid {
+    scroll-margin-block-start: 8rem;
+  }
+}
+
+.grid table {
+  inline-size: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.grid th,
+.grid td {
+  padding: 8px 12px;
+  border-block-end: 1px solid var(--color-border-soft);
+  text-align: right;
+}
+
+.grid td {
+  direction: ltr;
+  white-space: nowrap;
+}
+
+.grid tbody tr:last-child {
+  font-weight: 600;
+}
+
+.grid th:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  max-inline-size: 40cqi;
+  overflow-wrap: anywhere;
+  background: var(--color-surface-subtle);
+  border-inline-end: 1px solid var(--color-border-soft);
+}
+
+/* Snap to complete columns so a clipped minus sign cannot turn a limit positive. */
+@container (width < 520px) {
+  .grid table {
+    --look-width: min(5rem, 35cqi);
+    --visible-columns: 1;
+    table-layout: fixed;
+  }
+
+  .grid th,
+  .grid td {
+    padding-inline: 6px;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .grid thead th:first-child {
+    width: var(--look-width);
+  }
+
+  .grid thead th:not(:first-child) {
+    width: calc((100cqi - var(--look-width)) / var(--visible-columns));
+    scroll-snap-align: end;
+  }
+}
+
+@container (300px <= width < 520px) {
+  .grid table {
+    --visible-columns: 2;
+  }
+}
+
+@container (width < 300px) {
+  .grid thead th:first-child::after {
+    content: " ↔" / "";
+  }
+}

@@ -1,3 +1,6 @@
+import type { ReactNode } from "react";
+
+import { messageText } from "../../hooks/useToast";
 import type { SensitivityResponse } from "../../lib/generated/api-contract";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { useProjectStore } from "../../stores/projectStore";
@@ -7,10 +10,10 @@ import { getDisplayedAnalysis } from "./resultsShared";
 type SensitivitySectionProps = {
   sensitivityData: SensitivityResponse | null;
   sensitivityLoading: boolean;
-  sensitivityUnavailableMessage: string;
+  sensitivityUnavailableMessage: ReactNode;
   standaloneExporting: boolean;
   standaloneExportError: string;
-  canExportPdf: boolean;
+  canExportSavedReport: boolean;
   onExportReport: (format: "markdown" | "html") => void;
   onExportPdf: () => void;
   onExportProjectData: (format: "csv" | "xlsx") => void;
@@ -37,7 +40,7 @@ export default function SensitivitySection(props: SensitivitySectionProps) {
       activeProject={activeProject}
       projectHistory={projectHistory}
       canUseCompute={canUseCompute}
-      backendMutationMessage={backendMutationMessage}
+      backendMutationMessage={messageText(backendMutationMessage)}
     />
   );
 }

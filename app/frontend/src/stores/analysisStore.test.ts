@@ -183,6 +183,28 @@ describe("analysisStore", () => {
     expect(useAnalysisStore.getState().analysisError).toBe("");
   });
 
+  it("keeps a draft import error translatable until feedback is cleared or replaced", async () => {
+    const { useAnalysisStore } = await loadAnalysisModules();
+    const { showError, showStatus, clearFeedback, invalidateResults, clearAnalysis } = useAnalysisStore.getState();
+    let message = "Invalid file";
+    showError(() => message);
+    message = "Ошибка в файле";
+    expect(useAnalysisStore.getState().analysisError).toBe("Invalid file");
+    expect(useAnalysisStore.getState().error).toBe("Invalid file");
+    expect(useAnalysisStore.getState().formatError?.()).toBe(message);
+    showError("Server returned 503");
+    expect(useAnalysisStore.getState().formatError).toBeNull();
+    expect(useAnalysisStore.getState().analysisError).toBe("Server returned 503");
+
+    for (const reset of [clearFeedback, invalidateResults, clearAnalysis, () => showStatus("Done")]) {
+      showError(() => message);
+      reset();
+      expect(useAnalysisStore.getState().formatError).toBeNull();
+      expect(useAnalysisStore.getState().analysisError).toBe("");
+    }
+    clearFeedback();
+  });
+
   it("clears completed analysis state together with linked project metadata", async () => {
     const { requestAnalysis, useAnalysisStore } = await loadAnalysisModules();
     requestAnalysis.mockResolvedValueOnce(buildAnalysisResult());
@@ -243,9 +265,13 @@ describe("analysisStore", () => {
   it("tracks explicit toast types for status and error feedback", async () => {
     const { useAnalysisStore } = await loadAnalysisModules();
 
+    useAnalysisStore.getState().showLoadedProject("Checkout");
+    expect(useAnalysisStore.getState().formatStatus?.()).toBe("Loaded project Checkout into the wizard.");
+
     useAnalysisStore.getState().showStatus("Saved", "success");
 
     expect(useAnalysisStore.getState().statusMessage).toBe("Saved");
+    expect(useAnalysisStore.getState().formatStatus).toBeNull();
     expect(useAnalysisStore.getState().statusToastType).toBe("success");
     expect(useAnalysisStore.getState().analysisError).toBe("");
 

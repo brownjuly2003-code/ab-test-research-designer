@@ -353,6 +353,55 @@ def test_calculate_endpoint_returns_deterministic_payload() -> None:
     assert float(response.headers["x-process-time-ms"]) >= 0
 
 
+@pytest.mark.parametrize(("baseline", "mde_pct", "expected"), [
+    (1e-180, 20.0, 6.594044700563715e182),
+    (1 - 2**-53, 75 * 2**-53, 2.7383170342771205e17),
+])
+def test_calculate_rare_binary_outcome_with_unequal_allocation(
+    baseline: float, mde_pct: float, expected: float,
+) -> None:
+    # Pooled z-test sizing evaluated at 260 decimal digits for a 4:1 allocation.
+    response = TestClient(create_app()).post("/api/v1/calculate", json=_cluster_calculate_body(
+        baseline_value=baseline, mde_pct=mde_pct, traffic_split=[4, 1], randomization_unit="user",
+    ))
+    assert response.status_code == 200, response.text
+    results = response.json()["results"]
+    assert results["sample_size_per_variant"] == pytest.approx(expected, rel=3e-14)
+    assert results["total_sample_size"] == 2 * results["sample_size_per_variant"]
+
+
+def test_calculate_rejects_unrepresentable_binary_sample_size() -> None:
+    response = TestClient(create_app()).post("/api/v1/calculate", json=_cluster_calculate_body(
+        baseline_value=1e-308, mde_pct=10.0, randomization_unit="user",
+    ))
+    assert response.status_code == 400
+    assert "sample size" in response.text
+
+
+def test_design_and_exports_preserve_small_guardrail_effects() -> None:
+    client = TestClient(create_app())
+    project = _full_payload()
+    project["metrics"]["mde_pct"] = 0.0001
+    binary, continuous = project["metrics"]["guardrail_metrics"]
+    binary["baseline_rate"] = 1e-5
+    continuous["std_dev"] = 1e-6
+    response = client.post("/api/v1/design", json=project, headers={"Accept-Language": "ru"})
+    assert response.status_code == 200, response.text
+    report = response.json()
+    binary, continuous = report["guardrail_metrics"]
+    pp = binary["detectable_mde_pp"]
+    absolute = continuous["detectable_mde_absolute"]
+    assert 0 < pp < 1e-6
+    assert 0 < absolute < 1e-10
+    assert format(pp, ".3g").replace(".", ",") in binary["note"]
+    assert format(absolute, ".4g").replace(".", ",") in continuous["note"]
+    for endpoint in ("markdown", "html"):
+        exported = client.post(f"/api/v1/export/{endpoint}", json=report)
+        assert exported.status_code == 200
+        content = exported.json()["content"]
+        assert str(pp) in content and str(absolute) in content
+
+
 def test_calculate_endpoint_warns_for_cluster_randomization_unit() -> None:
     client = TestClient(create_app())
 
@@ -415,6 +464,23 @@ def test_calculate_endpoint_inflates_sizing_for_cluster_design() -> None:
     assert "CLUSTER_RANDOMIZATION" in {w["code"] for w in body["warnings"]}
 
 
+def test_calculate_cluster_at_exact_day_boundary() -> None:
+    # The continuous design needs 100 per arm. DEFF 1.1 gives exactly 55 pairs.
+    response = TestClient(create_app()).post(
+        "/api/v1/calculate",
+        json=_cluster_calculate_body(
+            metric_type="continuous", baseline_value=100, std_dev=12.6, mde_pct=5,
+            avg_cluster_size=2, icc=0.1, expected_daily_traffic=22, audience_share_in_test=1,
+        ),
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["results"]["sample_size_per_variant"] == 110
+    assert body["results"]["total_sample_size"] == 220
+    assert body["clusters_per_variant"] == 55
+    assert body["results"]["estimated_duration_days"] == 10
+
+
 def test_calculate_endpoint_rejects_icc_out_of_range() -> None:
     client = TestClient(create_app())
     response = client.post("/api/v1/calculate", json=_cluster_calculate_body(icc=1.5))
@@ -473,6 +539,20 @@ def test_calculate_endpoint_returns_cuped_fields_for_continuous_metric() -> None
     assert payload["cuped_duration_days"] <= payload["results"]["estimated_duration_days"]
 
 
+def test_calculate_preserves_small_cuped_estimates_and_sign() -> None:
+    response = TestClient(create_app()).post("/api/v1/calculate", json={
+        "metric_type": "continuous", "baseline_value": 1e-4, "std_dev": 1.2e-5,
+        "mde_pct": 5, "alpha": 0.05, "power": 0.8, "expected_daily_traffic": 100,
+        "audience_share_in_test": 1, "traffic_split": [50, 50], "variants_count": 2,
+        "cuped_pre_experiment_std": 12.0, "cuped_correlation": -0.01,
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["cuped_std"] == pytest.approx(1.2e-5 * 0.9999**0.5, rel=1e-14, abs=0)
+    assert body["cuped_theta"] == pytest.approx(-1e-8, rel=1e-14, abs=0)
+    assert body["cuped_variance_reduction_pct"] == pytest.approx(0.01)
+
+
 def _count_calculate_body(exposure_per_user: float) -> dict:
     return {
         "metric_type": "count",
@@ -500,6 +580,21 @@ def test_calculate_endpoint_plans_count_metric_via_poisson() -> None:
     assert payload["calculation_summary"]["planned_test"] == "poisson_rate"
     assert payload["results"]["sample_size_per_variant"] > 0
     assert payload["results"]["estimated_duration_days"] > 0
+
+
+@pytest.mark.parametrize(("baseline", "exposure", "mde", "expected", "description"), [
+    (1e308, 1e-308, 20, 431, "4.30909e-306 exposure units"),
+    (0.3, 1.0, 1e-14, 5.232586489566059e33, "1/2 + 2.5e-17"),
+])
+def test_count_plan_preserves_small_exposure_and_effect_in_assumptions(
+    baseline: float, exposure: float, mde: float, expected: float, description: str,
+) -> None:
+    body = {**_count_calculate_body(exposure), "baseline_value": baseline, "mde_pct": mde}
+    response = TestClient(create_app()).post("/api/v1/calculate", json=body)
+    assert response.status_code == 200, response.text
+    plan = response.json()
+    assert plan["results"]["sample_size_per_variant"] == pytest.approx(expected, rel=2e-15)
+    assert description in plan["assumptions"][0]
 
 
 def test_calculate_endpoint_count_exposure_per_user_scales_sample_size() -> None:
@@ -796,6 +891,46 @@ def test_sensitivity_ratio_requires_positive_std_dev() -> None:
     )
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(("metric", "options", "baseline", "grid_inputs", "grid_mde"), [
+    ("binary", {}, 0.2, {"baseline_rate": 20}, 5),
+    ("binary", {"planned_test": "fisher_exact"}, 0.2, {"baseline_rate": 20}, 5),
+    ("continuous", {"planned_test": "mann_whitney"}, 20, {"baseline_mean": 20, "std_dev": 7}, 1),
+    ("continuous", {"planned_test": "tost", "equivalence_margin_pct": 3}, 20,
+     {"baseline_mean": 20, "std_dev": 7}, 1),
+    ("ratio", {"randomization_unit": "cluster", "avg_cluster_size": 8, "icc": 0.25},
+     2.5, {"baseline_mean": 2.5, "std_dev": 4}, 0.125),
+    ("count", {"exposure_per_user": 3}, 4, {"baseline_rate": 4}, 5),
+])
+def test_sensitivity_cell_matches_calculated_design(
+    metric: str, options: dict, baseline: float, grid_inputs: dict, grid_mde: float,
+) -> None:
+    client = TestClient(create_app())
+    design = {
+        "metric_type": metric, "baseline_value": baseline, "mde_pct": 5, "power": 0.85, "alpha": 0.05,
+        "traffic_split": [70, 20, 10], "variants_count": 3, "expected_daily_traffic": 2000,
+        "audience_share_in_test": 0.4, "std_dev": grid_inputs.get("std_dev"), **options,
+    }
+    grid = {
+        "metric_type": metric, "power_values": [0.85], "mde_values": [grid_mde], "variants": 3,
+        "traffic_split": [0.7, 0.2, 0.1], "daily_traffic": 2000, "audience_share": 0.4,
+        **grid_inputs, **options,
+    }
+    if options:
+        allocations = {"holdout_fraction": 0.2, "mutually_exclusive_experiments": 2}
+        design.update(allocations)
+        grid.update(allocations)
+    calculated = client.post("/api/v1/calculate", json=design)
+    assert calculated.status_code == 200, calculated.text
+    expected = calculated.json()["results"]
+    response = client.post("/api/v1/sensitivity", json=grid)
+    assert response.status_code == 200, response.text
+    assert response.json()["cells"] == [{
+        "mde": grid_mde, "power": 0.85,
+        "sample_size_per_variant": expected["sample_size_per_variant"],
+        "duration_days": expected["estimated_duration_days"],
+    }]
 
 
 def test_simulate_bandit_endpoint_returns_allocation_and_regret_curve() -> None:
@@ -1722,6 +1857,58 @@ def test_api_rate_limiting_rejects_excess_requests(monkeypatch) -> None:
     assert int(third.headers["retry-after"]) >= 1
     assert third.headers["x-content-type-options"] == "nosniff"
     get_settings.cache_clear()
+
+
+def test_api_rate_limiting_exposes_retry_after_to_allowed_cors_origin(monkeypatch, tmp_path: Path) -> None:
+    diagnostics_path = "/api/v1/diagnostics"
+    allowed_origin = "http://127.0.0.1:5173"
+    request_id = "cors-rate-limit-test"
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "cors.sqlite3"))
+    monkeypatch.setenv("AB_CORS_ORIGINS", allowed_origin)
+    monkeypatch.setenv("AB_CORS_HEADERS", "Accept,Content-Type,X-Request-ID")
+    monkeypatch.setenv("AB_RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("AB_RATE_LIMIT_REQUESTS", "1")
+    monkeypatch.setenv("AB_RATE_LIMIT_WINDOW_SECONDS", "60")
+    monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
+    get_settings.cache_clear()
+
+    try:
+        with TestClient(create_app()) as client:
+            preflight = client.options(
+                diagnostics_path,
+                headers={
+                    "Origin": allowed_origin,
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "x-request-id",
+                },
+            )
+            first = client.get(diagnostics_path, headers={"Origin": allowed_origin})
+            throttled = client.get(
+                diagnostics_path,
+                headers={"Origin": allowed_origin, "X-Request-ID": request_id},
+            )
+            disallowed = client.get(diagnostics_path, headers={"Origin": "https://unlisted.example"})
+    finally:
+        get_settings.cache_clear()
+
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == allowed_origin
+    assert "x-request-id" in preflight.headers["access-control-allow-headers"].lower()
+    assert preflight.headers["x-request-id"]
+    assert float(preflight.headers["x-process-time-ms"]) >= 0
+    assert first.status_code == 200
+    assert disallowed.status_code == 429
+    assert "access-control-allow-origin" not in disallowed.headers
+    assert throttled.status_code == 429
+    assert throttled.headers["x-error-code"] == "rate_limited"
+    assert throttled.headers["x-request-id"] == throttled.json()["request_id"] == request_id
+    assert float(throttled.headers["x-process-time-ms"]) >= 0
+    assert int(throttled.headers["retry-after"]) >= 1
+    assert throttled.headers.get("access-control-allow-origin") == allowed_origin
+    assert throttled.headers["access-control-allow-credentials"] == "true"
+    assert "origin" in throttled.headers["vary"].lower()
+    exposed_headers = throttled.headers.get("access-control-expose-headers", "")
+    assert {"retry-after", "content-disposition"} <= {header.strip().lower() for header in exposed_headers.split(",")}
 
 
 def test_heavy_compute_paths_get_a_tighter_rate_limit_bucket(monkeypatch) -> None:
@@ -2675,6 +2862,53 @@ def _save_binary_project_for_sensitivity(client: TestClient, baseline: float, md
     return project_id, analysis["calculations"]["results"]["sample_size_per_variant"]
 
 
+@pytest.mark.parametrize("file_format", ["pdf", "csv", "xlsx"])
+def test_saved_report_preserves_power_settings_and_guardrail_precision(monkeypatch, tmp_path, file_format) -> None:
+    import csv
+    from io import BytesIO, StringIO
+
+    from openpyxl import load_workbook
+    from pypdf import PdfReader
+
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "reports.sqlite3"))
+    get_settings.cache_clear()
+    design = _full_payload()
+    design["metrics"].update(alpha=0.004, power=0.80002)
+    analysis = _saved_analysis_payload()
+    analysis["calculations"]["calculation_summary"].update(alpha=0.004, power=0.80002)
+    # A saved binary guardrail can already have been rounded to zero by the analysis.
+    guardrail = analysis["report"]["guardrail_metrics"][0]
+    guardrail.update(detectable_mde_pp=0.0, note="Binary estimate")
+    analysis["report"]["guardrail_metrics"].append({
+        "name": "Refund value", "metric_type": "continuous", "baseline": 18,
+        "detectable_mde_absolute": 0.0045, "note": "Continuous estimate",
+    })
+    with TestClient(create_app()) as client:
+        created = client.post("/api/v1/projects", json=design)
+        assert created.status_code == 200, created.text
+        path = f"/api/v1/projects/{created.json()['id']}"
+        saved = client.post(f"{path}/analysis", json=analysis)
+        assert saved.status_code == 200, saved.text
+        response = client.get(f"{path}/report/{file_format}")
+    get_settings.cache_clear()
+    assert response.status_code == 200
+
+    if file_format == "pdf":
+        page = " ".join(PdfReader(BytesIO(response.content)).pages[1].extract_text().split())
+        assert "alpha=0.004, power=0.80002" in page
+        assert "Payment error rate 0 pp Tracked" in page
+        assert "Refund value 0.0045 Tracked" in page
+    elif file_format == "csv":
+        rows = {row[0]: row for row in csv.reader(StringIO(response.text)) if row}
+        assert float(rows["Payment error rate"][2]) == 0
+        assert float(rows["Refund value"][2]) == 0.0045
+    else:
+        sheet = load_workbook(BytesIO(response.content))["Guardrails"]
+        assert [(row[0], row[2]) for row in list(sheet.values)[1:]] == [
+            ("Payment error rate", 0), ("Refund value", 0.0045),
+        ]
+
+
 @pytest.mark.parametrize(
     ("baseline", "mde", "effects"),
     [
@@ -2717,9 +2951,241 @@ def test_saved_project_exports_feasible_sensitivity_rows(monkeypatch, tmp_path, 
         assert f"{row[0]}%" in table
 
 
+@pytest.mark.parametrize(("project_factory", "metric_parameter"), [
+    (_ratio_full_payload, "std_dev"), (_count_full_payload, "exposure_per_user"),
+])
+@pytest.mark.parametrize("history", ["revision", "unchanged_without_revision", "edited_without_revision"])
+def test_saved_export_sensitivity_uses_the_design_at_analysis_time(
+    monkeypatch, tmp_path, project_factory, metric_parameter, history,
+) -> None:
+    import csv
+    import sqlite3
+    from io import BytesIO, StringIO
+
+    from openpyxl import load_workbook
+    from pypdf import PdfReader
+
+    from app.backend.app.services.calculations_service import (
+        calculate_experiment_metrics,
+    )
+
+    db_path = tmp_path / "saved-exports.sqlite3"
+    monkeypatch.setenv("AB_DB_PATH", str(db_path))
+    get_settings.cache_clear()
+    project = project_factory()
+    project["metrics"].update(baseline_value=4.0, mde_pct=5.0, **{metric_parameter: 3.0})
+    project["setup"].update(
+        traffic_split=[20, 80], expected_daily_traffic=90, audience_share_in_test=0.5,
+        randomization_unit="cluster", avg_cluster_size=10, icc=0.15,
+    )
+    project["constraints"].update(holdout_fraction=0.25, mutually_exclusive_experiments=2)
+    with TestClient(create_app()) as client:
+        created = client.post("/api/v1/projects", json=project)
+        assert created.status_code == 200, created.text
+        project_id = created.json()["id"]
+        design = client.post("/api/v1/design", json=project)
+        assert design.status_code == 200, design.text
+        inputs = {**project["metrics"], **project["setup"], **project["constraints"]}
+        analysis = _saved_analysis_payload()
+        analysis.update(calculations=calculate_experiment_metrics(inputs), report=design.json())
+        saved = client.post(f"/api/v1/projects/{project_id}/analysis", json=analysis)
+        assert saved.status_code == 200, saved.text
+
+        if history != "unchanged_without_revision":
+            project["metrics"][metric_parameter] = 12.0
+            project["setup"].update(traffic_split=[50, 50], expected_daily_traffic=1000, avg_cluster_size=50)
+            project["constraints"]["holdout_fraction"] = 0.75
+            edited = client.put(f"/api/v1/projects/{project_id}", json=project)
+            assert edited.status_code == 200, edited.text
+        if history != "revision":
+            with sqlite3.connect(db_path) as connection:
+                connection.execute("DELETE FROM project_revisions WHERE project_id = ?", (project_id,))
+
+        exports = {ext: client.get(f"/api/v1/projects/{project_id}/report/{ext}") for ext in ("csv", "xlsx", "pdf")}
+    get_settings.cache_clear()
+    assert {ext: res.text for ext, res in exports.items() if res.status_code != 200} == {}
+
+    csv_rows = list(csv.reader(StringIO(exports["csv"].text)))
+    start = csv_rows.index(["# Sensitivity Analysis"]) + 2
+    csv_grid = csv_rows[start:csv_rows.index([], start)] if csv_rows[start] else []
+    workbook = load_workbook(BytesIO(exports["xlsx"].content))
+    xlsx_grid = list(workbook["Sensitivity"].values)[1:]
+    pages = PdfReader(BytesIO(exports["pdf"].content)).pages
+    pdf_grid = pages[2].extract_text()
+
+    # Of 90 visitors per day, half qualify, a quarter of those are held out,
+    # and two mutually exclusive experiments split the remainder.
+    daily_traffic = 16.875
+    heading = "Daily experiment traffic"
+    sample_page = pages[1].extract_text()
+    assert csv_rows[1][2] == workbook["Summary"]["C4"].value == heading
+    assert heading in sample_page
+    assert (
+        [float(row[2]) for row in csv_rows[2:4]],
+        [workbook["Summary"][cell].value for cell in ("C5", "C6")],
+        sample_page.split().count(str(daily_traffic)),
+    ) == ([daily_traffic] * 2, [daily_traffic] * 2, 2)
+
+    if history == "edited_without_revision":
+        note = "Some sensitivity estimates are unavailable"
+        assert len(csv_grid) == 1 and csv_grid[0][0].startswith(f"# {note}")
+        assert isinstance(xlsx_grid[-1][0], str) and xlsx_grid[-1][0].startswith(note)
+        assert note in pdf_grid
+        assert "# Sample Size Results" in exports["csv"].text
+        assert workbook["Summary"]["B5"].value == analysis["calculations"]["results"]["sample_size_per_variant"]
+        assert "Sample Size Results" in pages[1].extract_text()
+        return
+
+    expected_rows = []
+    for effect in (2.5, 5.0, 7.5, 10.0):
+        expected = [effect]
+        for power in (0.8, 0.9):
+            result = calculate_experiment_metrics({**inputs, "mde_pct": effect, "power": power})["results"]
+            expected.extend((result["sample_size_per_variant"], result["estimated_duration_days"]))
+            assert f"{result['sample_size_per_variant']:,}" in pdf_grid
+        expected_rows.append(tuple(expected))
+    assert [(float(row[0]), *(int(cell) for cell in row[1:])) for row in csv_grid] == expected_rows
+    assert xlsx_grid == expected_rows
+
+
+@pytest.mark.parametrize("public_demo", [False, True])
+def test_project_analysis_run_reads_the_requested_snapshot(monkeypatch, tmp_path, public_demo) -> None:
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "analysis-runs.sqlite3"))
+    monkeypatch.setenv("AB_API_TOKEN", "write-token")
+    monkeypatch.setenv("AB_READONLY_API_TOKEN", "read-token")
+    monkeypatch.setenv("AB_PUBLIC_DEMO", str(public_demo).lower())
+    get_settings.cache_clear()
+    write_headers = {"Authorization": "Bearer write-token"}
+    read_headers = {} if public_demo else {"Authorization": "Bearer read-token"}
+
+    with TestClient(create_app()) as client:
+        project = client.post("/api/v1/projects", json=_full_payload(), headers=write_headers)
+        other_project = client.post("/api/v1/projects", json=_full_payload(), headers=write_headers)
+        assert project.status_code == other_project.status_code == 200
+        project_id = project.json()["id"]
+        project_url = f"/api/v1/projects/{project_id}"
+        older = client.post(
+            f"{project_url}/analysis",
+            json=_saved_analysis_payload(total_sample_size=468),
+            headers=write_headers,
+        )
+        newer = client.post(
+            f"{project_url}/analysis",
+            json=_saved_analysis_payload(total_sample_size=1790),
+            headers=write_headers,
+        )
+        assert older.status_code == newer.status_code == 200
+        old_id = older.json()["last_analysis_run_id"]
+        run_url = f"{project_url}/analysis/{old_id}"
+
+        history = client.get(f"{project_url}/history", params={"analysis_limit": 1}, headers=read_headers)
+        assert history.status_code == 200
+        assert [run["id"] for run in history.json()["analysis_runs"]] == [newer.json()["last_analysis_run_id"]]
+
+        snapshot = client.get(run_url, headers=read_headers)
+        assert snapshot.status_code == 200, snapshot.text
+        assert snapshot.json()["id"] == old_id
+        assert snapshot.json()["project_id"] == project_id
+        assert snapshot.json()["summary"]["total_sample_size"] == 468
+        assert snapshot.json()["analysis"]["calculations"]["results"]["total_sample_size"] == 468
+
+        assert client.get(f"{project_url}/analysis/missing-run", headers=read_headers).status_code == 404
+        other_url = f"/api/v1/projects/{other_project.json()['id']}/analysis/{old_id}"
+        assert client.get(other_url, headers=read_headers).status_code == 404
+        if not public_demo:
+            assert client.get(run_url).status_code == 401
+    get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("format", ["pdf", "csv", "xlsx"])
+def test_saved_report_filename_keeps_unicode_letters_and_marks(monkeypatch, tmp_path, format) -> None:
+    from email.message import Message
+
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "report-name.sqlite3"))
+    get_settings.cache_clear()
+    with TestClient(create_app()) as client:
+        project = _create_saved_project(client, "Тест/हिन्दी Café")
+        response = client.get(f"/api/v1/projects/{project['id']}/report/{format}")
+    get_settings.cache_clear()
+
+    assert response.status_code == 200
+    header = Message()
+    header["Content-Disposition"] = response.headers["content-disposition"]
+    assert header.get_filename() == f"тест-हिन्दी-café-report.{format}"
+
+
+def test_project_report_downloads_use_the_requested_analysis_run(monkeypatch, tmp_path) -> None:
+    import csv
+    from io import BytesIO, StringIO
+
+    from openpyxl import load_workbook
+    from pypdf import PdfReader
+
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "historical-reports.sqlite3"))
+    get_settings.cache_clear()
+    with TestClient(create_app()) as client:
+        payload = _full_payload()
+        payload["project"]["project_name"] = "Original checkout"
+        payload["hypothesis"]["hypothesis_statement"] = "Original checkout changes first purchase conversion."
+        created = client.post("/api/v1/projects", json=payload)
+        assert created.status_code == 200, created.text
+        project_id = created.json()["id"]
+        project_url = f"/api/v1/projects/{project_id}"
+        older = client.post(f"{project_url}/analysis", json=_saved_analysis_payload(total_sample_size=468))
+        assert older.status_code == 200, older.text
+        old_id = older.json()["last_analysis_run_id"]
+
+        payload["project"]["project_name"] = "Updated checkout"
+        payload["hypothesis"]["hypothesis_statement"] = "Updated checkout changes repeat purchase conversion."
+        assert client.put(project_url, json=payload).status_code == 200
+        newer = client.post(f"{project_url}/analysis", json=_saved_analysis_payload(total_sample_size=1790))
+        assert newer.status_code == 200, newer.text
+        foreign = _create_saved_project(client, "Other experiment")
+        foreign_analysis = client.post(
+            f"/api/v1/projects/{foreign['id']}/analysis", json=_saved_analysis_payload(total_sample_size=468)
+        )
+        assert foreign_analysis.status_code == 200, foreign_analysis.text
+        foreign_id = foreign_analysis.json()["last_analysis_run_id"]
+        assert foreign_id and foreign_id != old_id
+
+        for format in ("csv", "xlsx", "pdf"):
+            report_url = f"{project_url}/report/{format}"
+            historical = client.get(report_url, params={"analysis_run_id": old_id})
+            latest = client.get(report_url)
+            assert historical.status_code == latest.status_code == 200
+            if format == "csv":
+                old_rows = list(csv.reader(StringIO(historical.text)))
+                new_rows = list(csv.reader(StringIO(latest.text)))
+                assert (old_rows[2][1], new_rows[2][1]) == ("234", "895")
+            elif format == "xlsx":
+                old_workbook = load_workbook(BytesIO(historical.content))
+                new_workbook = load_workbook(BytesIO(latest.content))
+                assert (old_workbook["Summary"]["B5"].value, new_workbook["Summary"]["B5"].value) == (234, 895)
+                assert old_workbook["Summary"]["B1"].value == "Original checkout"
+                old_inputs = dict(list(old_workbook["Raw Inputs"].values)[1:])
+                assert old_inputs["hypothesis.hypothesis_statement"] == "Original checkout changes first purchase conversion."
+            else:
+                old_pages = PdfReader(BytesIO(historical.content)).pages
+                new_pages = PdfReader(BytesIO(latest.content)).pages
+                assert "234" in old_pages[1].extract_text()
+                assert "895" in new_pages[1].extract_text()
+                assert "Project: Original checkout" in old_pages[0].extract_text()
+                assert "Hypothesis: Original checkout changes first purchase conversion." in old_pages[0].extract_text()
+                assert all("Updated checkout" not in page.extract_text() for page in old_pages)
+            assert f'filename="original-checkout-report.{format}"' in historical.headers["content-disposition"]
+            assert f'filename="updated-checkout-report.{format}"' in latest.headers["content-disposition"]
+            for run_id in (foreign_id, "missing-run"):
+                assert client.get(report_url, params={"analysis_run_id": run_id}).status_code == 404
+    get_settings.cache_clear()
+
+
 @pytest.mark.parametrize(
     ("baseline", "mde", "effects"),
-    [(0.99, 0.1, {0.1, 0.5, 1}), (0.1, 0.00004, {0.00004, 0.1, 0.5, 1, 2})],
+    [
+        (0.99, 0.1, {0.1, 0.5, 1}),
+        (0.1, 0.00004, {0.00004, 0.1, 0.5, 1, 2}),
+        (0.9900990099009901, 0.1, {0.1, 0.5, 1}),  # 1% uplift still leaves a positive failure rate.
+    ],
 )
 def test_project_comparison_preserves_feasible_sensitivity_rows(monkeypatch, tmp_path, baseline, mde, effects) -> None:
     monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "comparison.sqlite3"))
@@ -3144,6 +3610,23 @@ def test_calculate_endpoint_sizes_mann_whitney_plan() -> None:
     assert any("3/pi" in assumption for assumption in payload["assumptions"])
 
 
+def test_mann_whitney_keeps_the_fractional_part_of_the_are_inflation() -> None:
+    # Parametric n = 209,259,755. Multiplying by pi/3 gives 219,136,303.00000000119...
+    # The extra participant in each arm also pushes the duration past 31 full days.
+    response = TestClient(create_app()).post(
+        "/api/v1/calculate",
+        json=_sizing_calculate_payload(
+            planned_test="mann_whitney", std_dev=3651.10246, mde_pct=1,
+            expected_daily_traffic=14_137_826,
+        ),
+    )
+    assert response.status_code == 200
+    results = response.json()["results"]
+    assert results["sample_size_per_variant"] == 219_136_304
+    assert results["total_sample_size"] == 438_272_608
+    assert results["estimated_duration_days"] == 32
+
+
 def test_calculate_endpoint_sizes_tost_plan_with_margin() -> None:
     client = TestClient(create_app())
 
@@ -3342,9 +3825,8 @@ def test_readyz_reserves_open_for_a_genuinely_open_surface(
 ) -> None:
     """`get_auth_mode` calls the last two cases "open"; `auth_enabled()` disagrees.
 
-    An admin token or public-demo mode already makes anonymous mutations answer
-    401, so reporting either as "open" on a readiness probe would be a lie in the
-    dangerous direction.
+    Both modes block anonymous project writes. Admin-only deployments return
+    401 and public demos return 403.
     """
     assert _readyz_auth_mode(monkeypatch, has_keys=has_keys, **overrides) == expected
 
@@ -3424,3 +3906,36 @@ def test_startup_does_not_warn_when_a_token_is_configured(monkeypatch) -> None:
 
     assert _startup_warnings(create_app()) == []
     get_settings.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_mode", "status"),
+    [
+        ({"AB_ADMIN_TOKEN": "fixture-admin-only"}, "admin_only", 401),
+        ({"AB_PUBLIC_DEMO": "true"}, "public_demo", 403),
+        ({"AB_API_TOKEN": "fixture-write"}, "token", 401),
+    ],
+)
+def test_startup_and_rejection_logs_match_readiness_auth_mode(
+    monkeypatch, caplog, tmp_path: Path, overrides: dict[str, str], expected_mode: str, status: int
+) -> None:
+    monkeypatch.delenv("AB_DATABASE_URL", raising=False)
+    _readyz_env(monkeypatch, AB_DB_PATH=str(tmp_path / "auth.sqlite3"), AB_LOG_LEVEL="INFO", **overrides)
+    app = create_app()
+    # create_app reconfigures the root logger, so attach the capture handler afterwards.
+    main_module.logger.addHandler(caplog.handler)
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/v1/projects", json=_full_payload())
+    finally:
+        main_module.logger.removeHandler(caplog.handler)
+        get_settings.cache_clear()
+
+    assert response.status_code == status
+    events = [getattr(record, "fields", {}) for record in caplog.records]
+    assert not any(event.get("event") == "auth_open" for event in events)
+    assert [
+        (event["event"], event["auth_mode"])
+        for event in events
+        if event.get("event") in {"startup", "http_request_auth"}
+    ] == [("startup", expected_mode), ("http_request_auth", expected_mode)]

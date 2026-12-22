@@ -3,17 +3,37 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="Plan A/B tests, estimate sample sizes and experiment duration, and compare results with confidence intervals and guardrail metrics."
+    />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
       rel="stylesheet"
     />
-    <script src="/theme-init.js"></script>
+    <script src="/theme-init.js" data-planner></script>
     <title>AB Test Research Designer</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <main class="page">
+        <div id="startup">
+          Enable JavaScript and check your connection to open the application.
+          <a href="">Reload page</a>
+        </div>
+        <template id="startup-errors">
+          <p lang="en" data-reload="Reload page">Could not load the application. Check your connection and try again.</p>
+          <p lang="ru" data-reload="Перезагрузить страницу">Не удалось загрузить приложение. Проверьте подключение и повторите попытку.</p>
+          <p lang="de" data-reload="Seite neu laden">Die Anwendung konnte nicht geladen werden. Prüfen Sie Ihre Verbindung und versuchen Sie es erneut.</p>
+          <p lang="es" data-reload="Volver a cargar la página">No se pudo cargar la aplicación. Comprueba la conexión e inténtalo de nuevo.</p>
+          <p lang="fr" data-reload="Recharger la page">Impossible de charger l’application. Vérifiez votre connexion et réessayez.</p>
+          <p lang="zh" data-reload="重新加载页面">无法加载应用。请检查网络连接后重试。</p>
+          <p lang="ar" data-reload="إعادة تحميل الصفحة">تعذّر تحميل التطبيق. تحقّق من اتصالك وحاول مرة أخرى.</p>
+        </template>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

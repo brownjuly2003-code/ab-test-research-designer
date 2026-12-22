@@ -5,11 +5,7 @@ import math
 from typing import Any, cast
 
 from app.backend.app.i18n import translate
-from app.backend.app.schemas.api import (
-    ObservedResultsBinary,
-    ObservedResultsContinuous,
-    ResultsRequest,
-)
+from app.backend.app.schemas.api import ResultsRequest
 from app.backend.app.services.calculations_service import (
     calculate_experiment_metrics,
     default_planned_test,
@@ -22,20 +18,20 @@ from app.backend.app.services.results_service import (
     analyze_results,
     build_ratio_results_response,
 )
+from app.backend.app.stats.binary import binomial_difference_variance
 from app.backend.app.stats.ratio import compare_ratios, ratio_estimate
 from app.backend.app.stats.srm import chi_square_srm
 
 from .common import (
+    LiveBinaryObservations,
+    LiveContinuousObservations,
     _always_valid_block,
     _arm_stat,
     _calc_payload_from_design,
     _continuous_moments,
+    _reported_continuous_probability,
 )
-from .constants import (
-    _BAYESIAN_PROBABILITY_DECIMALS,
-    _BAYESIAN_SEED,
-    _BAYESIAN_SIMULATIONS,
-)
+from .constants import _BAYESIAN_SEED, _BAYESIAN_SIMULATIONS
 
 
 def _build_srm_block(
@@ -53,7 +49,7 @@ def _build_srm_block(
             "verdict": translate("live_stats.srm.insufficient_data"),
         }
     chi_square, p_value, is_srm = chi_square_srm(observed_counts, expected_fractions)
-    expected_counts = [round(fraction * total, 4) for fraction in expected_fractions]
+    expected_counts = [fraction * total for fraction in expected_fractions]
     verdict = (
         translate("live_stats.srm.detected")
         if is_srm
@@ -61,8 +57,8 @@ def _build_srm_block(
     )
     return {
         "status": "srm_detected" if is_srm else "ok",
-        "chi_square": round(chi_square, 4),
-        "p_value": round(p_value, 6),
+        "chi_square": chi_square,
+        "p_value": p_value,
         "is_srm": is_srm,
         "observed_counts": observed_counts,
         "expected_counts": expected_counts,
@@ -78,12 +74,10 @@ def _build_comparison(
     treatment: dict[str, Any],
     mixture_variance: float | None = None,
 ) -> dict[str, Any]:
-    control_stat = _arm_stat(metric_type, control)
-    treatment_stat = _arm_stat(metric_type, treatment)
     base: dict[str, Any] = {
         "treatment_index": treatment["variation_index"],
-        "control": control_stat,
-        "treatment": treatment_stat,
+        "control": {"variation_index": control["variation_index"], **_arm_stat(metric_type, control)},
+        "treatment": {"variation_index": treatment["variation_index"], **_arm_stat(metric_type, treatment)},
         "analysis": None,
         "probability_treatment_beats_control": None,
         "sequential_significant": None,
@@ -111,7 +105,7 @@ def _binary_comparison(
 ) -> dict[str, Any]:
     request = ResultsRequest(
         metric_type="binary",
-        binary=ObservedResultsBinary(
+        binary=LiveBinaryObservations(
             control_conversions=control["converted_users"],
             control_users=control["exposed_users"],
             treatment_conversions=treatment["converted_users"],
@@ -120,8 +114,6 @@ def _binary_comparison(
         ),
     )
     analysis = analyze_results(request)
-    control_rate = control["converted_users"] / control["exposed_users"]
-    treatment_rate = treatment["converted_users"] / treatment["exposed_users"]
     base["status"] = "ok"
     base["analysis"] = analysis.model_dump()
     base["probability_treatment_beats_control"] = (
@@ -132,11 +124,9 @@ def _binary_comparison(
             treatment_conversions=treatment["converted_users"],
         )
     )
-    # Anytime-valid view over the same observed difference. Unpooled variance matches the variance
-    # behind the displayed frequentist confidence interval, so the two readouts stay consistent.
-    effect = treatment_rate - control_rate
-    variance = control_rate * (1 - control_rate) / control["exposed_users"] + (
-        treatment_rate * (1 - treatment_rate) / treatment["exposed_users"]
+    effect, variance = binomial_difference_variance(
+        treatment["converted_users"], treatment["exposed_users"],
+        control["converted_users"], control["exposed_users"],
     )
     base["always_valid"] = _always_valid_block(effect, variance, mixture_variance, alpha)
     return base
@@ -161,7 +151,7 @@ def _continuous_comparison(
     treatment_mean = cast("float", treatment_mean)
     request = ResultsRequest(
         metric_type="continuous",
-        continuous=ObservedResultsContinuous(
+        continuous=LiveContinuousObservations(
             control_mean=control_mean,
             control_std=control_std,
             control_n=control["exposed_users"],
@@ -183,8 +173,8 @@ def _continuous_comparison(
     )
     base["status"] = "ok"
     base["analysis"] = analyze_results(request).model_dump()
-    base["probability_treatment_beats_control"] = round(
-        simulation["probability_uplift_positive"], _BAYESIAN_PROBABILITY_DECIMALS
+    base["probability_treatment_beats_control"] = _reported_continuous_probability(
+        simulation["probability_uplift_positive"]
     )
     # Anytime-valid view over the same observed mean difference (Welch variance of the estimate).
     effect = treatment_mean - control_mean
@@ -227,7 +217,7 @@ def _ratio_arm_stat(arm: dict[str, Any]) -> dict[str, Any]:
         "variation_index": int(arm["variation_index"]),
         "exposed_users": n,
         "converted_users": 0,  # a ratio metric has no single per-user conversion count
-        "ratio": round(estimate["ratio"], 6) if estimate is not None else None,
+        "ratio": estimate["ratio"] if estimate is not None else None,
     }
 
 
@@ -407,8 +397,7 @@ def resolve_monitoring_plan(
     23978 users, and a read at the old count found no boundary). An edited design is planned
     again, as it always was.
 
-    Reads never store: the plan is bound by the write-authorized operations
-    (``services.monitoring_plan_service.bind_monitoring_plan``).
+    The repository binds the plan in the exposure or design-edit transaction. Reads never store it.
     """
     stored_inputs = (stored_plan or {}).get("inputs")
     if (

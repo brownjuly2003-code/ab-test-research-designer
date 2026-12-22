@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../hooks/useCalculationPreview", () => ({
@@ -31,7 +32,7 @@ import { useAnalysisStore } from "../stores/analysisStore";
 import { useDraftStore } from "../stores/draftStore";
 import { useProjectStore } from "../stores/projectStore";
 import { useWizardStore } from "../stores/wizardStore";
-import { click, findButton, flushEffects, renderIntoDocument, waitForSelector } from "../test/dom";
+import { changeValue, click, findButton, flushEffects, renderIntoDocument, waitForSelector } from "../test/dom";
 import WizardPanel from "./WizardPanel";
 import WizardReviewStep from "./WizardReviewStep";
 
@@ -124,6 +125,76 @@ describe("Wizard snapshots", () => {
     useDraftStore.setState(initialDraftState, true);
     useProjectStore.setState(initialProjectState, true);
     useWizardStore.setState(initialWizardState, true);
+  });
+
+  it.each([
+    { metricType: "ratio", field: "std_dev", error: "Ratio metrics require a positive std dev." },
+    { metricType: "count", field: "exposure_per_user", error: "Exposure per user must be greater than 0." }
+  ] as const)("shows the touched $metricType error on review and after returning to metrics", async ({ metricType, field, error }) => {
+    const form = cloneInitialState();
+    form.metrics.metric_type = metricType;
+    if (metricType === "ratio") {
+      form.metrics.numerator_metric_name = "clicks";
+      form.metrics.denominator_metric_name = "views";
+    }
+    form.metrics[field] = 0;
+    seedWizardPanelState({ form, step: sections.findIndex(({ section }) => section === "metrics") });
+    const view = await renderIntoDocument(<WizardPanel />);
+    try {
+      const selector = `#metrics-${field}`;
+      const input = view.container.querySelector<HTMLInputElement>(selector)!;
+      expect(input.hasAttribute("aria-invalid")).toBe(false);
+      await act(async () => {
+        input.focus();
+        input.blur();
+      });
+      expect(input.nextElementSibling?.textContent).toBe(error);
+      expect(useAnalysisStore.getState().validationErrors).toEqual([]);
+
+      await click(findButton(view.container, "Next"));
+      await click(findButton(view.container, "Next"));
+      expect(view.container.querySelector("h2")?.textContent).toBe("Review inputs");
+      expect(view.container.querySelector('[role="alert"] li')?.textContent).toBe(error);
+      await click(findButton(view.container, "Back"));
+      await click(findButton(view.container, "Back"));
+
+      const returned = view.container.querySelector<HTMLInputElement>(selector)!;
+      expect(returned.nextElementSibling?.textContent).toBe(error);
+      expect(returned.getAttribute("aria-invalid")).toBe("true");
+      await changeValue(returned, "1.5");
+      await click(findButton(view.container, "Next"));
+      await click(findButton(view.container, "Next"));
+      expect(view.container.querySelector('[role="alert"]')).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("does not carry touched fields into a new draft", async () => {
+    const form = cloneInitialState();
+    form.metrics.metric_type = "ratio";
+    const metricsStep = sections.findIndex(({ section }) => section === "metrics");
+    seedWizardPanelState({ form, step: metricsStep });
+    const view = await renderIntoDocument(<WizardPanel />);
+    try {
+      const original = view.container.querySelector<HTMLInputElement>("#metrics-std_dev")!;
+      await act(async () => {
+        original.focus();
+        original.blur();
+      });
+      const issue = "Ratio metrics require a positive std dev.";
+      expect(original.nextElementSibling?.textContent).toBe(issue);
+
+      await click(findButton(view.container, "New draft"));
+      await click(view.container.querySelector<HTMLButtonElement>(`[data-step-index="${metricsStep}"]`)!);
+      await changeValue(view.container.querySelector<HTMLSelectElement>("#metrics-metric_type")!, "ratio");
+
+      const current = view.container.querySelector<HTMLInputElement>("#metrics-std_dev")!;
+      expect(view.container.querySelector('[role="alert"]')?.textContent).toContain(issue);
+      expect(current.nextElementSibling).toBeNull();
+    } finally {
+      await view.unmount();
+    }
   });
 
   it("renders the draft-step wizard shell consistently", async () => {

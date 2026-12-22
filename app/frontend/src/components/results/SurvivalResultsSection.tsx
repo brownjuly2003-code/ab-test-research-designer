@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
 
 import type { SurvivalArm, SurvivalCurvePoint, SurvivalResultsRequest, SurvivalResultsResponse } from "../../lib/generated/api-contract";
-import { formatCount, formatPValueAtAlpha, formatStat, formatSurvivalEstimate } from "../../lib/formatNumber";
+import { formatCount, formatObservedConfidencePercent, formatPValueAtAlpha, formatRatio, formatStat, formatSurvivalEstimate } from "../../lib/formatNumber";
 import Icon from "../Icon";
 import SurvivalCurveChart, { type SurvivalSeriesPoint } from "../SurvivalCurveChart";
 import { isSurvivalAnalysis } from "./experimentResultValidation";
@@ -119,25 +119,6 @@ export function buildSurvivalSeries(
 
 function lastObservation(arm: SurvivalArm): number {
   return arm.durations.reduce((last, time) => Math.max(last, time), 0);
-}
-
-function formatSurvivalConfidencePercent(alpha: number): string {
-  // Submitted alpha is 0.001–0.1. Subtract in decimal units to preserve the digits sent to the API.
-  const fraction = String(alpha).slice(2);
-  const scale = 10n ** BigInt(fraction.length);
-  const digits = (scale - BigInt(fraction)).toString().padEnd(2, "0");
-  return digits.length > 2 ? `${digits.slice(0, 2)}.${digits.slice(2)}` : digits;
-}
-
-function formatRatio(value: number | null | undefined): string {
-  if (value == null) return "-";
-  let digits = 3;
-  let compact = formatStat(value, digits);
-  while (value !== 1 && compact === "1") {
-    digits += 1;
-    compact = formatStat(value, digits);
-  }
-  return compact;
 }
 
 function formatSurvivalBound(value: number): string {
@@ -318,7 +299,7 @@ export default function SurvivalResultsSection() {
     limit
   }) : requestError;
   const ciLabel = analysis ? t("results.survivalResults.curve.ci", {
-    percent: formatSurvivalConfidencePercent(Number(alpha))
+    percent: formatObservedConfidencePercent(Number(alpha))
   }) : "";
   const unroundedChiSquare = analysis?.chi_square_unrounded;
   const chiSquareText = analysis ? formatStat(unroundedChiSquare ?? analysis.chi_square) : "";

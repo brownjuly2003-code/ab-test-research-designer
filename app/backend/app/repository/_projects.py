@@ -2,16 +2,53 @@
 
 import uuid
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any
 
 from app.backend.app.constants import METRIC_TYPE_FILTERS
 from app.backend.app.errors import ApiError
-from app.backend.app.repository._core import _BackendCore
+from app.backend.app.repository._core import PROJECT_ANALYSIS_RUN_ID_SQL
+from app.backend.app.repository._monitoring import _MonitoringPlansMixin
 from app.backend.app.repository._rows import project_list_row_to_record, row_to_project
 from app.backend.app.repository._utils import JsonParam
 
 
-class _ProjectsMixin(_BackendCore):
+class _ProjectsMixin(_MonitoringPlansMixin):
+    _listed_analysis_join = f"""
+        LEFT JOIN analysis_runs AS listed_run
+          ON listed_run.project_id = projects.id
+         AND listed_run.id = {PROJECT_ANALYSIS_RUN_ID_SQL}
+    """
+
+    @staticmethod
+    def _json_extract_expression(column: str, *path: str) -> str:
+        return f"json_extract({column}, '$.{'.'.join(path)}')"
+
+    def _listed_duration_expression(self) -> str:
+        column = "listed_run.analysis_json"
+        per_variant = self._json_extract_expression(column, "calculations", "sequential_adjusted_sample_size")
+        total = self._json_extract_expression(column, "calculations", "sequential_total_sample_size")
+        sequential_days = self._json_extract_expression(column, "calculations", "sequential_duration_days")
+        fixed_days = self._json_extract_expression(column, "calculations", "results", "estimated_duration_days")
+        report_days = self._json_extract_expression(column, "report", "calculations", "estimated_duration_days")
+        # Match sequential_design_sizes in the history summary and support report-only rows.
+        return f"""
+            CAST(CASE
+                WHEN {per_variant} IS NOT NULL AND {total} IS NOT NULL AND {sequential_days} IS NOT NULL
+                THEN {sequential_days}
+                ELSE COALESCE({fixed_days}, {report_days})
+            END AS INTEGER)
+        """
+
+    @staticmethod
+    def _project_list_order(sort_by: str, sort_dir: str) -> str:
+        direction = "ASC" if str(sort_dir).lower() == "asc" else "DESC"
+        if sort_by == "name":
+            return f"ORDER BY lower(projects.project_name) {direction}, projects.updated_at DESC, projects.id DESC"
+        if sort_by == "duration_days":
+            return f"ORDER BY duration_days {direction} NULLS LAST, projects.updated_at DESC, projects.id DESC"
+        column = "projects.created_at" if sort_by == "created_at" else "projects.updated_at"
+        return f"ORDER BY {column} {direction}, projects.id DESC"
+
     def list_projects(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
         archived_filter = "" if include_archived else "WHERE projects.archived_at IS NULL"
         with self._transaction() as connection:
@@ -22,18 +59,7 @@ class _ProjectsMixin(_BackendCore):
                     projects.project_name,
                     json_extract(projects.payload_json, '$.hypothesis.hypothesis_statement') AS hypothesis,
                     json_extract(projects.payload_json, '$.metrics.metric_type') AS metric_type,
-                    CAST(
-                        json_extract(
-                            (
-                                SELECT analysis_json
-                                FROM analysis_runs
-                                WHERE analysis_runs.project_id = projects.id
-                                ORDER BY created_at DESC, id DESC
-                                LIMIT 1
-                            ),
-                            '$.report.calculations.estimated_duration_days'
-                        ) AS INTEGER
-                    ) AS duration_days,
+                    {self._listed_duration_expression()} AS duration_days,
                     projects.payload_schema_version,
                     projects.archived_at,
                     (
@@ -49,13 +75,14 @@ class _ProjectsMixin(_BackendCore):
                     projects.last_analysis_at,
                     projects.last_analysis_run_id,
                     projects.last_exported_at,
-                    CASE WHEN projects.last_analysis_run_id IS NOT NULL THEN 1 ELSE 0 END AS has_analysis_snapshot,
+                    listed_run.id IS NOT NULL AS has_analysis_snapshot,
                     CASE WHEN projects.archived_at IS NOT NULL THEN 1 ELSE 0 END AS is_archived,
                     projects.created_at,
                     projects.updated_at
                 FROM projects
+                {self._listed_analysis_join}
                 {archived_filter}
-                ORDER BY projects.updated_at DESC
+                ORDER BY projects.updated_at DESC, projects.id DESC
                 """
             ).fetchall()
         return [project_list_row_to_record(row) for row in rows]
@@ -76,8 +103,6 @@ class _ProjectsMixin(_BackendCore):
         normalized_query = q.strip().lower() if isinstance(q, str) else ""
         normalized_status = status if status in {"active", "archived", "all"} else "active"
         normalized_metric_type = metric_type if metric_type in METRIC_TYPE_FILTERS else "all"
-        normalized_sort_by = sort_by if sort_by in {"created_at", "updated_at", "name", "duration_days"} else "updated_at"
-        normalized_sort_dir = "ASC" if str(sort_dir).lower() == "asc" else "DESC"
         where_clauses: list[str] = []
         params: list[object] = []
 
@@ -104,13 +129,6 @@ class _ProjectsMixin(_BackendCore):
             params.extend([like_pattern, like_pattern, like_pattern])
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-        if normalized_sort_by == "name":
-            order_sql = f"ORDER BY lower(projects.project_name) {normalized_sort_dir}, projects.updated_at DESC"
-        elif normalized_sort_by == "duration_days":
-            order_sql = f"ORDER BY duration_days IS NULL, duration_days {normalized_sort_dir}, projects.updated_at DESC"
-        else:
-            order_column = "projects.created_at" if normalized_sort_by == "created_at" else "projects.updated_at"
-            order_sql = f"ORDER BY {order_column} {normalized_sort_dir}, projects.id DESC"
 
         with self._transaction() as connection:
             total = connection.execute(
@@ -128,18 +146,7 @@ class _ProjectsMixin(_BackendCore):
                     projects.project_name,
                     json_extract(projects.payload_json, '$.hypothesis.hypothesis_statement') AS hypothesis,
                     json_extract(projects.payload_json, '$.metrics.metric_type') AS metric_type,
-                    CAST(
-                        json_extract(
-                            (
-                                SELECT analysis_json
-                                FROM analysis_runs
-                                WHERE analysis_runs.project_id = projects.id
-                                ORDER BY created_at DESC, id DESC
-                                LIMIT 1
-                            ),
-                            '$.report.calculations.estimated_duration_days'
-                        ) AS INTEGER
-                    ) AS duration_days,
+                    {self._listed_duration_expression()} AS duration_days,
                     projects.payload_schema_version,
                     projects.archived_at,
                     (
@@ -155,13 +162,14 @@ class _ProjectsMixin(_BackendCore):
                     projects.last_analysis_at,
                     projects.last_analysis_run_id,
                     projects.last_exported_at,
-                    CASE WHEN projects.last_analysis_run_id IS NOT NULL THEN 1 ELSE 0 END AS has_analysis_snapshot,
+                    listed_run.id IS NOT NULL AS has_analysis_snapshot,
                     CASE WHEN projects.archived_at IS NOT NULL THEN 1 ELSE 0 END AS is_archived,
                     projects.created_at,
                     projects.updated_at
                 FROM projects
+                {self._listed_analysis_join}
                 {where_sql}
-                {order_sql}
+                {self._project_list_order(sort_by, sort_dir)}
                 LIMIT ?
                 OFFSET ?
                 """,
@@ -204,9 +212,8 @@ class _ProjectsMixin(_BackendCore):
                 ),
             )
             self._create_revision(connection, project_id, payload, "create", timestamp)
-
-        # The project was just inserted in this transaction, so it always exists.
-        return cast("dict[str, Any]", self.get_project(project_id, include_archived=True))
+            row = self._get_project_row(connection, project_id)
+            return row_to_project(self._require_active_project(row))
 
     def get_project(self, project_id: str, *, include_archived: bool = False) -> dict[str, Any] | None:
         with self._transaction() as connection:
@@ -237,28 +244,18 @@ class _ProjectsMixin(_BackendCore):
                     project_id,
                 ),
             )
-            if cursor.rowcount > 0:
-                self._create_revision(connection, project_id, payload, "update", timestamp)
-
-        if cursor.rowcount == 0:
-            return None
-
-        return self.get_project(project_id, include_archived=True)
+            if cursor.rowcount == 0:
+                return None
+            self._create_revision(connection, project_id, payload, "update", timestamp)
+            self._bind_monitoring_plan(connection, project_id, payload, only_if_bound=True)
+            row = self._get_project_row(connection, project_id)
+            return row_to_project(self._require_active_project(row))
 
     def record_analysis(self, project_id: str, analysis_payload: dict[str, Any]) -> dict[str, Any] | None:
         timestamp = datetime.now(UTC).isoformat()
         analysis_run_id = str(uuid.uuid4())
 
         with self._transaction() as connection:
-            self._ensure_project_active(connection, project_id)
-
-            connection.execute(
-                """
-                INSERT INTO analysis_runs (id, project_id, analysis_json, created_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (analysis_run_id, project_id, JsonParam(analysis_payload), timestamp),
-            )
             cursor = connection.execute(
                 """
                 UPDATE projects
@@ -267,18 +264,45 @@ class _ProjectsMixin(_BackendCore):
                 """,
                 (timestamp, analysis_run_id, project_id),
             )
+            if cursor.rowcount == 0:
+                self._ensure_project_active(connection, project_id)
+                return None
 
-        if cursor.rowcount == 0:
-            return None
-
-        return self.get_project(project_id, include_archived=True)
+            connection.execute(
+                """
+                INSERT INTO analysis_runs (id, project_id, analysis_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (analysis_run_id, project_id, JsonParam(analysis_payload), timestamp),
+            )
+            # Read before commit so the response identifies the run this caller recorded.
+            row = self._get_project_row(connection, project_id)
+            return row_to_project(row) if row is not None else None
 
     def record_export(self, project_id: str, export_format: str, analysis_run_id: str | None = None) -> dict[str, Any] | None:
         timestamp = datetime.now(UTC).isoformat()
         export_event_id = str(uuid.uuid4())
 
         with self._transaction() as connection:
-            self._ensure_project_active(connection, project_id)
+            cursor = connection.execute(
+                """
+                UPDATE projects
+                SET last_exported_at = (
+                    SELECT MAX(exported_at)
+                    FROM (
+                        SELECT projects.last_exported_at AS exported_at
+                        UNION ALL SELECT ?
+                        UNION ALL
+                        SELECT MAX(created_at) FROM export_events WHERE project_id = projects.id
+                    ) AS export_times
+                )
+                WHERE id = ? AND archived_at IS NULL
+                """,
+                (timestamp, project_id),
+            )
+            if cursor.rowcount == 0:
+                self._ensure_project_active(connection, project_id)
+                return None
 
             if analysis_run_id is not None:
                 linked_run = connection.execute(
@@ -302,19 +326,8 @@ class _ProjectsMixin(_BackendCore):
                 """,
                 (export_event_id, project_id, analysis_run_id, export_format, timestamp),
             )
-            cursor = connection.execute(
-                """
-                UPDATE projects
-                SET last_exported_at = ?
-                WHERE id = ? AND archived_at IS NULL
-                """,
-                (timestamp, project_id),
-            )
-
-        if cursor.rowcount == 0:
-            return None
-
-        return self.get_project(project_id, include_archived=True)
+            row = self._get_project_row(connection, project_id)
+            return row_to_project(row) if row is not None else None
 
     def archive_project(self, project_id: str) -> dict[str, Any] | None:
         timestamp = datetime.now(UTC).isoformat()

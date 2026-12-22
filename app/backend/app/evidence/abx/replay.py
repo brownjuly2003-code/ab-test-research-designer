@@ -7,6 +7,7 @@ from typing import Any, cast
 
 from app.backend.app.evidence._common import canonical_digest
 from app.backend.app.stats.binary import (
+    binomial_proportion_difference,
     newcombe_difference_interval,
     standard_normal_sf,
 )
@@ -112,9 +113,9 @@ def _numbers(arms: list[dict[str, Any]], alpha: float) -> dict[str, float]:
     control, treatment = arms
     nc, nt = control["users"], treatment["users"]
     xc, xt = control["conversions"], treatment["conversions"]
-    effect = xt / nt - xc / nc
-    pooled = (xc + xt) / (nc + nt)
-    error = math.sqrt(max(0.0, pooled * (1 - pooled) * (1 / nc + 1 / nt)))
+    effect = binomial_proportion_difference(xt, nt, xc, nc)
+    events, total = xc + xt, nc + nt
+    error = math.sqrt(events * (total - events) / (total * nc * nt))
     p_value = 1.0 if error == 0 else min(1.0, 2 * standard_normal_sf(abs(effect / error)))
     lower, upper = newcombe_difference_interval(xt, nt, xc, nc, alpha)
     return {"/point_estimate": effect, "/uncertainty/lower": lower,

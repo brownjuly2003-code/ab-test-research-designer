@@ -146,12 +146,20 @@ class GuardrailMetricInput(BaseModel):
 # Which planned analysis methods can size which metric type. "z_test" is the historical
 # normal-approximation plan; the alternatives were added by the P2.1 sizing-parity increment
 # (fisher_exact = exact small-n binary power, mann_whitney = rank-test ARE inflation,
-# tost = two-one-sided-tests equivalence power). Shared by MetricsConfig and CalculationRequest.
+# tost = two-one-sided-tests equivalence power).
 PLANNED_TESTS_BY_METRIC_TYPE: dict[str, set[str]] = {
     "binary": {"z_test", "fisher_exact"},
     "continuous": {"z_test", "mann_whitney", "tost"},
     "ratio": {"z_test"},
+    "count": {"poisson_rate"},
 }
+
+
+def _validate_planned_test(metric_type: str, planned_test: str | None, equivalence_margin_pct: float | None) -> None:
+    if planned_test is not None and planned_test not in PLANNED_TESTS_BY_METRIC_TYPE.get(metric_type, set()):
+        raise ValueError(translate("errors.schemas.planned_test_metric_mismatch"))
+    if planned_test == "tost" and equivalence_margin_pct is None:
+        raise ValueError(translate("errors.schemas.tost_margin_required"))
 
 
 class MetricsConfig(BaseModel):
@@ -207,12 +215,7 @@ class MetricsConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_planned_test(self) -> "MetricsConfig":
-        if self.planned_test is not None and self.planned_test not in PLANNED_TESTS_BY_METRIC_TYPE.get(
-            self.metric_type, set()
-        ):
-            raise ValueError(translate("errors.schemas.planned_test_metric_mismatch"))
-        if self.planned_test == "tost" and self.equivalence_margin_pct is None:
-            raise ValueError(translate("errors.schemas.tost_margin_required"))
+        _validate_planned_test(self.metric_type, self.planned_test, self.equivalence_margin_pct)
         return self
 
 

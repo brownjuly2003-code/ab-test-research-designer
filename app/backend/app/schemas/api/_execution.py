@@ -334,6 +334,7 @@ class LiveStratifiedComparison(BaseModel):
     treatment_index: int
     status: str
     effect: float | None = None  # post-stratified Δ = Σ (n_s/N)·Δ_s
+    alpha: float | None = None  # per-comparison threshold after adjusting for treatment count
     standard_error: float | None = None
     test_statistic: float | None = None
     p_value: float | None = None
@@ -376,6 +377,7 @@ class LiveGuardrailComparison(BaseModel):
     effect: float | None = None  # Δ = treatment − control in the metric's natural units
     harm: float | None = None  # signed degradation in the harmful direction (+ is worse)
     harm_lower_bound: float | None = None  # one-sided (1−α) lower confidence bound on the harm
+    alpha: float | None = None  # per-comparison threshold for the one-sided breach test
     margin: float | None = None  # tolerated degradation in natural units (0 ⇒ any significant harm)
     p_value: float | None = None  # one-sided breach p-value (H1: harm > margin)
     is_breached: bool | None = None

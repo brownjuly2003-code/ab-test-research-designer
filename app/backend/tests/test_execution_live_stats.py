@@ -7,12 +7,16 @@ the read endpoints (live-stats + pre-period ingestion).
 """
 
 import copy
+import json
 import math
 import random
+import sqlite3
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import NormalDist
+from threading import Event
 
 import numpy as np
 import pytest
@@ -24,6 +28,7 @@ from app.backend.app.config import get_settings
 from app.backend.app.constants import DECISION_SHIP_PROBABILITY, MAX_CUPED_COVARIATES
 from app.backend.app.main import create_app
 from app.backend.app.repository import ProjectRepository
+from app.backend.app.services.decision_service import synthesize_decision
 from app.backend.app.services.live_stats.common import _calc_payload_from_design
 from app.backend.app.services.live_stats.primary import (
     _SIZING_INPUT_KEYS,
@@ -32,10 +37,7 @@ from app.backend.app.services.live_stats.primary import (
     resolve_monitoring_plan,
 )
 from app.backend.app.services.live_stats_service import build_live_stats
-from app.backend.app.services.monitoring_plan_service import (
-    MonitoringPlanConflict,
-    bind_monitoring_plan,
-)
+from app.backend.app.services.monitoring_plan_service import bind_monitoring_plan
 from app.backend.app.stats.sequential import obrien_fleming_boundaries
 from app.backend.app.stats.student_t import t_cdf, t_ppf
 from app.backend.tests.test_api_routes import _continuous_full_payload, _full_payload
@@ -677,7 +679,7 @@ def test_p_b_beats_a_boundary_has_no_decision_threshold_flip(
 
 def test_live_stats_continuous_probability_rounded_to_monte_carlo_precision() -> None:
     # Continuous P(treatment > control) remains a 10k-draw Monte-Carlo estimate
-    # whose standard error is ~0.005, so it carries no digits past the third.
+    # with standard error up to 0.005. Away from boundaries, three decimals suffice.
     continuous = build_live_stats(
         "e",
         _continuous_design(),
@@ -688,6 +690,49 @@ def test_live_stats_continuous_probability_rounded_to_monte_carlo_precision() ->
     )["comparisons"][0]["probability_treatment_beats_control"]
     assert continuous is not None
     assert round(continuous, 3) == continuous
+
+
+@pytest.mark.parametrize(("difference", "positive_draws", "confidence"), [
+    (0.594, 9497, None), (0.595, 9501, "medium"),
+    (0.833, 9899, "medium"), (0.834, 9900, "high"), (0.835, 9901, "high"),
+    (-0.863, 101, "medium"), (-0.864, 99, "high"),
+    (1.3, 9998, "high"), (-1.3, 4, "high"),
+])
+def test_continuous_probability_preserves_decision_and_extreme_outcomes(
+    difference: float, positive_draws: int, confidence: str | None,
+) -> None:
+    # The observed SDs exceed the planned SD. All positive near-threshold
+    # effects clear the planned sample, Welch test and practical minimum.
+    design = _continuous_design()
+    design["metrics"].update(alpha=0.1, mde_pct=0.001, std_dev=0.01)
+    n = 10_000
+    control, treatment = 45.0, 45.0 + difference
+    control_sq = n * control**2 + (n - 1) * 20**2
+    treatment_sq = n * treatment**2 + (n - 1) * 30**2
+    live = build_live_stats(
+        "e", design,
+        _aggregates(
+            _arm(0, n, n, n * control, control_sq),
+            _arm(1, n, n, n * treatment, treatment_sq),
+        ),
+        holdout_aggregates=_holdout_aggregates(n, n, n * control, control_sq),
+    )
+    comparison = live["comparisons"][0]
+    decision = synthesize_decision(live, project_payload=design)
+    probability = positive_draws / 10_000
+    if difference > 0:
+        assert comparison["analysis"]["is_significant"]
+        assert comparison["analysis"]["ci_lower"] > decision["policy"]["minimum_worthwhile_effect"]
+        assert (decision["verdict"] == "ship") == (probability >= DECISION_SHIP_PROBABILITY)
+        if probability < DECISION_SHIP_PROBABILITY:
+            reason = next(r for r in decision["reasons"] if r["code"] == "bayesian_probability_below_threshold")
+            assert reason["params"]["probability"] == probability
+    else:
+        assert decision["verdict"] == "no_ship"
+    if confidence is not None:
+        assert decision["confidence"] == confidence
+    assert comparison["probability_treatment_beats_control"] == probability
+    assert live["holdout"]["probability_treated_beats_holdout"] == probability
 
 
 def test_live_stats_comparison_insufficient_data_when_arm_too_small() -> None:
@@ -769,8 +814,65 @@ def test_live_stats_ratio_insufficient_when_arm_too_small() -> None:
     assert comparison["control"]["ratio"] is None
 
 
-def test_live_stats_ratio_multi_arm_uses_bonferroni() -> None:
+@pytest.mark.parametrize("unit", [1e-9, 1e-154])
+def test_live_ratio_preserves_units_in_both_analyses(unit: float) -> None:
     design = _ratio_design()
+    design["metrics"]["baseline_value"] = 0  # Use the observed variance as the mixing variance.
+    result = build_live_stats(
+        "e", design, _aggregates(_arm(0, 4, 0), _arm(1, 4, 0)),
+        ratio_aggregates=_ratio_aggregates(
+            _cuped_arm(0, [1.0] * 4, [i * unit for i in (1, 2, 3, 4)]),
+            _cuped_arm(1, [1.0] * 4, [i * unit for i in (4, 5, 6, 7)]),
+        ),
+    )
+    comparison = result["comparisons"][0]
+    assert comparison["control"]["ratio"] / unit == pytest.approx(2.5)
+    assert comparison["treatment"]["ratio"] / unit == pytest.approx(5.5)
+    assert comparison["analysis"]["observed_effect"] / unit == pytest.approx(3)
+    block = comparison["always_valid"]
+    assert block["status"] == "ok"
+    assert block["mixture_variance"] / unit / unit == pytest.approx(5 / 6)
+    radius = 2 * math.sqrt((5 / 6) * (math.log(20) + 0.5 * math.log(2)))
+    assert block["ci_sequence_lower"] / unit == pytest.approx(3 - radius, rel=1e-12)
+    assert block["ci_sequence_upper"] / unit == pytest.approx(3 + radius, rel=1e-12)
+    assert block["always_valid_p_value"] == pytest.approx(math.sqrt(2) * math.exp(-2.7), rel=1e-12)
+
+
+def test_live_ratio_without_recoverable_variance_is_insufficient() -> None:
+    # All stored second moments have underflowed, but the arm estimates are still known.
+    xs = [1e-200] * 4
+    result = build_live_stats(
+        "e", _ratio_design(), _aggregates(_arm(0, 4, 0), _arm(1, 4, 0)),
+        ratio_aggregates=_ratio_aggregates(
+            _cuped_arm(0, xs, [i * 1e-200 for i in (1, 2, 3, 4)]),
+            _cuped_arm(1, xs, [i * 1e-200 for i in (4, 5, 6, 7)]),
+        ),
+    )
+    comparison = result["comparisons"][0]
+    assert comparison["status"] == "insufficient_data"
+    assert comparison["control"]["ratio"] == pytest.approx(2.5)
+    assert comparison["treatment"]["ratio"] == pytest.approx(5.5)
+    assert comparison["analysis"] is None
+
+
+def test_live_monitoring_reports_only_representable_sequence_bounds() -> None:
+    from app.backend.app.services.live_stats.common import _always_valid_block
+
+    block = _always_valid_block(1e308, 1e308, 1.0, 0.05)
+    assert block["status"] == "ok"
+    assert block["always_valid_p_value"] == pytest.approx(math.exp(-0.5))
+    assert block["ci_sequence_lower"] / 1e308 == pytest.approx(1 - math.sqrt(2 * math.log(20)))
+    assert block["ci_sequence_upper"] is None
+
+
+@pytest.mark.parametrize(("nominal_alpha", "confidence_percent"), [
+    (0.05, "97.5"),
+    (1e-17, "99.9999999999999995"),
+    (1e-30, "(100 − 5e-29)"),
+])
+def test_live_stats_ratio_multi_arm_uses_bonferroni(nominal_alpha: float, confidence_percent: str) -> None:
+    design = _ratio_design()
+    design["metrics"]["alpha"] = nominal_alpha
     design["setup"]["variants_count"] = 3
     design["setup"]["traffic_split"] = [34, 33, 33]
     result = build_live_stats(
@@ -786,10 +888,31 @@ def test_live_stats_ratio_multi_arm_uses_bonferroni() -> None:
     comparisons = result["comparisons"]
     assert len(comparisons) == 2
     for comparison in comparisons:
-        if comparison["status"] == "ok":
-            # Bonferroni alpha = 0.05 / 2 comparisons = 0.025 -> CI level 0.975.
-            assert comparison["analysis"]["ci_level"] == pytest.approx(0.975)
-            assert "Bonferroni" in (comparison["note"] or "")
+        assert comparison["status"] == "ok"
+        analysis = comparison["analysis"]
+        assert analysis["ci_level"] == 1 - nominal_alpha / 2
+        assert analysis["is_significant"] == (analysis["p_value"] < nominal_alpha / 2)
+        assert "Bonferroni" in comparison["note"]
+        assert f"{confidence_percent}% CI" in analysis["interpretation"]
+        if nominal_alpha < 0.05:
+            assert f"alpha={nominal_alpha / 2}" in analysis["verdict"]
+            assert analysis["ci_lower"] < 0 < analysis["ci_upper"]
+
+
+def test_live_ratio_reports_underflow_below_the_design_alpha() -> None:
+    design = _ratio_design()
+    design["metrics"]["alpha"] = 1e-30
+    result = build_live_stats(
+        "e", design, _aggregates(_arm(0, 2, 0), _arm(1, 2, 0)),
+        ratio_aggregates=_ratio_aggregates(
+            _cuped_arm(0, [1, 1], [1, 3]),
+            _cuped_arm(1, [1, 1], [101, 103]),
+        ),
+    )
+    analysis = result["comparisons"][0]["analysis"]
+    assert analysis["p_value"] == 0
+    assert analysis["is_significant"]
+    assert "p-value < 1e-30" in analysis["interpretation"]
 
 
 def test_live_stats_ratio_sequential_does_not_crash_with_multiple_looks() -> None:
@@ -829,11 +952,17 @@ def test_live_stats_multi_arm_applies_bonferroni_to_each_comparison() -> None:
     design = _binary_design()
     design["setup"]["traffic_split"] = [34, 33, 33]
     design["setup"]["variants_count"] = 3
+    _with_guardrails(design, _guardrail_metric("error_rate", baseline_rate=5))
+    arms = [_arm(0, 4000, 400), _arm(1, 4000, 480), _arm(2, 4000, 360)]
     result = build_live_stats(
         "e",
         design,
-        _aggregates(_arm(0, 4000, 400), _arm(1, 4000, 480), _arm(2, 4000, 360)),
+        _aggregates(*arms),
+        stratified_aggregates=_stratified_aggregates(_stratum("all", *arms)),
+        guardrail_aggregates={"error_rate": _aggregates(*arms)},
     )
+    for comparison in result["stratified"]["comparisons"] + result["guardrail"]["metrics"][0]["comparisons"]:
+        assert comparison["alpha"] == 0.025
     comparisons = result["comparisons"]
     assert [c["treatment_index"] for c in comparisons] == [1, 2]
     for comparison in comparisons:
@@ -852,6 +981,86 @@ def test_live_stats_two_arm_keeps_nominal_alpha() -> None:
     assert comparison["status"] == "ok"
     assert comparison["analysis"]["ci_level"] == 0.95
     assert comparison["note"] is None
+
+
+@pytest.mark.parametrize("metric_type", ["binary", "continuous"])
+@pytest.mark.parametrize("nominal_alpha,confidence_percent", [
+    (0.001, "99.95"), (0.4, "80.0"), (1e-17, "99.9999999999999995"),
+])
+def test_live_primary_and_holdout_use_project_alpha(
+    metric_type: str, nominal_alpha: float, confidence_percent: str,
+) -> None:
+    design = _binary_design() if metric_type == "binary" else _continuous_design()
+    design["metrics"]["alpha"] = nominal_alpha
+    design["setup"].update(variants_count=3, traffic_split=[34, 33, 33])
+    # Sums and squared sums represent the same 0/1 outcomes as the counts.
+    result = build_live_stats(
+        "e", design, _aggregates(_arm(0, 1000, 100, 100, 100), _arm(1, 1000, 150, 150, 150),
+                                 _arm(2, 1000, 150, 150, 150)),
+        holdout_aggregates=_holdout_aggregates(1000, 100, 100, 100),
+    )
+    alpha = nominal_alpha / 2
+    for comparison in [*result["comparisons"], result["holdout"]]:
+        assert comparison["status"] == "ok"
+        analysis = comparison["analysis"]
+        assert analysis["ci_level"] == 1 - alpha
+        assert f"{confidence_percent}% CI" in analysis["interpretation"]
+        assert analysis["is_significant"] == (analysis["p_value"] < alpha)
+        assert (analysis["ci_lower"] > 0) == analysis["is_significant"]
+        assert comparison["always_valid"]["confidence_level"] == 1 - alpha
+
+
+@pytest.mark.parametrize("n,alpha", [(100, math.nextafter(1, 0)), (2**60, 0.05)])
+def test_live_binary_interval_preserves_width_for_equal_rates(n: int, alpha: float) -> None:
+    design = _binary_design()
+    design["metrics"]["alpha"] = alpha
+    result = build_live_stats(
+        "e", design, _aggregates(_arm(0, n, n // 2), _arm(1, n, n // 2)),
+        holdout_aggregates=_holdout_aggregates(n, n // 2),
+    )
+    # At p = 1/2 each Wilson interval is symmetric. Combining the two
+    # independent radii gives this Newcombe half-width in percentage points.
+    z = -NormalDist().inv_cdf(alpha / 2)
+    radius = 100 * z / math.sqrt(2 * (n + z * z))
+    for comparison in (result["comparisons"][0], result["holdout"]):
+        analysis = comparison["analysis"]
+        assert (analysis["ci_lower"], analysis["ci_upper"]) == pytest.approx(
+            (-radius, radius), rel=1e-12, abs=0,
+        )
+
+
+def test_live_binary_multi_arm_preserves_two_sided_tail_at_tiny_alpha() -> None:
+    # With equal arms and every outcome different, z² = 2n. The two-sided
+    # tail for n=738 is 13.00142... times the smallest positive float.
+    n = 738
+    design = _binary_design()
+    design["metrics"]["alpha"] = 28 * math.ulp(0.0)
+    design["setup"].update(variants_count=3, traffic_split=[34, 33, 33])
+    result = build_live_stats(
+        "e", design, _aggregates(_arm(0, n, 0), _arm(1, n, n), _arm(2, n, n)),
+    )
+    expected_p = math.erfc(math.sqrt(n))
+    assert expected_p < design["metrics"]["alpha"] / 2
+    for comparison in result["comparisons"]:
+        assert comparison["analysis"]["p_value"] == expected_p
+        assert comparison["analysis"]["is_significant"] is True
+
+
+@pytest.mark.parametrize("alpha", [1e-24, math.ulp(0.0)])
+def test_live_welch_interval_for_small_samples_and_tiny_alpha(alpha: float) -> None:
+    # Two observations per arm, [0, 1] and [1, 2]: Welch df=2, SE=sqrt(1/2).
+    # For df=2, P(|T|>t)=1-t/sqrt(t²+2), so the exact CI radius is
+    # (1-alpha)/sqrt(alpha*(2-alpha)). Split the roots to preserve subnormals.
+    design = _continuous_design()
+    design["metrics"]["alpha"] = alpha
+    result = build_live_stats(
+        "e", design, _aggregates(_arm(0, 2, 1, 1, 1), _arm(1, 2, 2, 3, 5)),
+    )
+    radius = (1 - alpha) / (math.sqrt(alpha) * math.sqrt(2 - alpha))
+    analysis = result["comparisons"][0]["analysis"]
+    assert (analysis["ci_lower"], analysis["ci_upper"]) == pytest.approx(
+        (1 - radius, 1 + radius), rel=1e-12, abs=0,
+    )
 
 
 # --- service: always-valid (mSPRT) ----------------------------------------------------
@@ -1117,6 +1326,50 @@ def test_live_stats_route_returns_404_for_unknown_experiment() -> None:
     client = TestClient(create_app())
     response = client.get("/api/v1/experiments/missing/live-stats")
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize(("control", "treatment", "detected"), [
+    (306, 393, True), (386, 483, False), (12, 100, True),
+])
+def test_srm_routes_and_decision_preserve_p_value(control: int, treatment: int, detected: bool) -> None:
+    client = TestClient(create_app())
+    project_id = _create_binary_project(client)
+    root = f"/api/v1/experiments/{project_id}"
+    counts = [control, treatment]
+    exposures = [
+        {"user_id": f"{arm}-{i}", "variation_index": arm}
+        for arm, count in enumerate(counts) for i in range(count)
+    ]
+    posted = client.post(f"{root}/exposures", json={"exposures": exposures})
+    assert posted.status_code == 200, posted.text
+    live = client.get(f"{root}/live-stats")
+    standalone = client.post(
+        "/api/v1/srm-check", json={"observed_counts": counts, "expected_fractions": [0.5, 0.5]}
+    )
+    assert live.status_code == 200, live.text
+    assert standalone.status_code == 200, standalone.text
+    live_srm = live.json()["srm"]
+    assert live_srm["status"] == ("srm_detected" if detected else "ok")
+
+    statistic = (control - treatment) ** 2 / sum(counts)
+    p = math.erfc(math.sqrt(statistic / 2))
+    for result in (live_srm, standalone.json()):
+        assert result["p_value"] == pytest.approx(p, rel=1e-14, abs=0)
+        assert result["chi_square"] == pytest.approx(statistic, rel=1e-14)
+        assert result["is_srm"] is detected
+        assert (result["p_value"] < 0.001) is detected
+
+    decision = client.get(f"{root}/decision")
+    assert decision.status_code == 200, decision.text
+    blockers = [b for b in decision.json()["blockers"] if b["code"] == "srm_mismatch"]
+    assert [b["params"]["p_value"] for b in blockers] == ([live_srm["p_value"]] if detected else [])
+
+
+def test_live_srm_preserves_small_expected_count() -> None:
+    design = _binary_design()
+    design["setup"]["traffic_split"] = [1, 99999]
+    stats = build_live_stats("e", design, _aggregates(_arm(1, 1, 0)))
+    assert stats["srm"]["expected_counts"] == [0.00001, 0.99999]
 
 
 def test_live_stats_route_reports_srm_and_comparison() -> None:
@@ -1546,101 +1799,51 @@ def test_a_plan_stored_under_an_earlier_key_is_kept_for_an_unchanged_design(
     assert resolve_monitoring_plan(design, 4, {**plan, "inputs": None})[1] is True
 
 
-def test_a_design_edit_between_the_reads_of_a_bind_does_not_leave_a_stale_plan(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo = _repo()
-
-    def payload(mde_pct: float) -> dict:
-        design = _binary_design(n_looks=4)
-        design["metrics"]["mde_pct"] = mde_pct
-        return {
-            "project": {"project_name": "Live exp"},
-            "hypothesis": {},
-            "additional_context": {},
-            **design,
-        }
-
-    project_id = repo.create_project(payload(5))["id"]
+def test_bind_waits_for_an_ongoing_design_edit_and_returns_its_plan(monitoring_database) -> None:
+    repo = ProjectRepository(str(monitoring_database))
+    payload = _full_payload()
+    project_id = repo.create_project(payload)["id"]
     first = bind_monitoring_plan(repo, project_id)
-    assert first is not None and first["inputs"]["mde_pct"] == 5
+    assert first is not None
+    payload["metrics"]["mde_pct"] = 10
+    expected = compute_monitoring_plan(payload, payload["constraints"].get("n_looks", 1))
+    assert expected is not None and expected != first
+    started = Event()
 
-    # Writer B has read the design; writer A then edits it and binds the plan of the edit.
-    read_by_b = repo.get_project(project_id, include_archived=True)
-    assert repo.update_project(project_id, payload(10)) is not None
-    plan_of_a = bind_monitoring_plan(repo, project_id, only_if_bound=True)
-    assert plan_of_a is not None and plan_of_a["inputs"]["mde_pct"] == 10
+    def bind():
+        started.set()
+        return bind_monitoring_plan(repo, project_id)
 
-    # B goes on with the design it read: it finds A's plan, takes it for a plan of an older
-    # design and replaces it. The look after the write finds the edited design.
-    real_get_project = repo.get_project
-    reads: list[int] = []
-
-    def get_project(experiment_id: str, **kwargs: object) -> dict | None:
-        reads.append(1)
-        return read_by_b if len(reads) == 1 else real_get_project(experiment_id, **kwargs)
-
-    monkeypatch.setattr(repo, "get_project", get_project)
-    bound = bind_monitoring_plan(repo, project_id)
-    assert len(reads) == 3  # the stale read, the look after each of the two writes
-    assert bound == plan_of_a
-    assert repo.get_monitoring_plan(project_id) == plan_of_a
+    # A separate writer holds an uncommitted design change. A bind used to read the
+    # previous design and return its matching stored plan immediately.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with sqlite3.connect(monitoring_database) as writer:
+            writer.execute("UPDATE projects SET payload_json = ? WHERE id = ?", (json.dumps(payload), project_id))
+            pending = pool.submit(bind)
+            assert started.wait(timeout=5)
+            with pytest.raises(TimeoutError):
+                pending.result(timeout=0.1)
+        assert pending.result(timeout=5) == expected
+    assert repo.get_monitoring_plan(project_id) == expected
 
 
-def test_a_bind_that_never_finds_its_design_again_says_so(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Re-audit 2026-11-21 (`.tmp/cc-briefs/audit-12eab919.out`): after the last write the call
-    # returned a plan it had not looked at again, for a design that was no longer in force.
-    repo = _repo()
-
-    def payload(mde_pct: float) -> dict:
-        design = _binary_design(n_looks=4)
-        design["metrics"]["mde_pct"] = mde_pct
-        return {
-            "project": {"project_name": "Live exp"},
-            "hypothesis": {},
-            "additional_context": {},
-            **design,
-        }
-
-    project_id = repo.create_project(payload(5))["id"]
-    record = repo.get_project(project_id, include_archived=True)
-    assert record is not None
-    real_get_project = repo.get_project
-    edits = iter([5, 10, 20, 40])
-    writes: list[float] = []
-    real_save = repo.save_monitoring_plan
-
-    def get_project(experiment_id: str, **kwargs: object) -> dict | None:
-        # Every read of the call finds another edit of the design.
-        return {**record, "payload": payload(next(edits))}
-
-    def save(experiment_id: str, plan: dict, **kwargs: object) -> dict:
-        writes.append(plan["inputs"]["mde_pct"])
-        return real_save(experiment_id, plan, **kwargs)
-
-    monkeypatch.setattr(repo, "get_project", get_project)
-    monkeypatch.setattr(repo, "save_monitoring_plan", save)
-    with pytest.raises(MonitoringPlanConflict, match="changed during each of 3 attempts"):
-        bind_monitoring_plan(repo, project_id)
-    # Three writes, and a fourth read that found the design changed once more.
-    assert writes == [5, 10, 20]
-    assert next(edits, None) is None
-
-    # The plan left behind is the one of an earlier design: a read does not take it for the
-    # plan of the design in force, and the next write replaces it.
-    monkeypatch.setattr(repo, "get_project", real_get_project)
-    assert repo.update_project(project_id, payload(40)) is not None
-    left = repo.get_monitoring_plan(project_id)
-    assert left is not None and left["inputs"]["mde_pct"] == 20
-    in_force = real_get_project(project_id, include_archived=True)
-    assert in_force is not None
-    assert resolve_monitoring_plan(in_force["payload"], 4, left)[1] is True
-    bound = bind_monitoring_plan(repo, project_id, only_if_bound=True)
-    assert bound is not None and bound["inputs"]["mde_pct"] == 40
-    assert repo.get_monitoring_plan(project_id) == bound
-    assert writes == [5, 10, 20, 40]
+def test_bind_under_sustained_contention_leaves_no_stale_write(monitoring_database) -> None:
+    repo = ProjectRepository(str(monitoring_database), busy_timeout_ms=50)
+    payload = _full_payload()
+    project_id = repo.create_project(payload)["id"]
+    first = bind_monitoring_plan(repo, project_id)
+    assert first is not None
+    with sqlite3.connect(monitoring_database) as writer:
+        for mde in (10, 20, 40):
+            payload["metrics"]["mde_pct"] = mde
+            writer.execute("UPDATE projects SET payload_json = ? WHERE id = ?", (json.dumps(payload), project_id))
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                bind_monitoring_plan(repo, project_id)
+            assert repo.get_monitoring_plan(project_id) == first
+    # The independent writer represents a legacy edit that left a stale plan.
+    recovered = bind_monitoring_plan(repo, project_id, only_if_bound=True)
+    assert recovered is not None and recovered["inputs"]["mde_pct"] == 40
+    assert repo.get_monitoring_plan(project_id) == recovered
 
 
 def test_the_first_stored_monitoring_plan_wins() -> None:
@@ -1676,6 +1879,41 @@ def _post_exposures(client: TestClient, project_id: str, count: int = 40) -> int
     ).status_code
 
 
+@pytest.fixture
+def monitoring_database(tmp_path, monkeypatch):
+    path = tmp_path / "monitoring.sqlite3"
+    monkeypatch.setenv("AB_DB_PATH", str(path))
+    monkeypatch.delenv("AB_DATABASE_URL", raising=False)
+    get_settings.cache_clear()
+    try:
+        yield path
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("operation", ["exposures", "edit"])
+def test_failed_plan_write_rolls_back_the_request(monitoring_database, operation) -> None:
+    client = TestClient(create_app(), raise_server_exceptions=False)
+    project_id = _create_binary_project(client)
+    url = f"/api/v1/projects/{project_id}"
+    if operation == "edit":
+        assert _post_exposures(client, project_id) == 200
+    before = client.get(url).json()
+    plan = _sequential(client, project_id)
+    verb = "UPDATE" if operation == "edit" else "INSERT"
+    with sqlite3.connect(monitoring_database) as connection:
+        connection.execute(f"""CREATE TRIGGER fail_plan BEFORE {verb} ON monitoring_plans
+            BEGIN SELECT RAISE(ABORT, 'injected plan storage failure'); END""")
+    if operation == "edit":
+        edited = copy.deepcopy(before["payload"])
+        edited["metrics"]["mde_pct"] = 10
+        assert client.put(url, json=edited).status_code == 500
+        assert client.get(url).json() == before  # including revision_count
+    else:
+        assert _post_exposures(client, project_id) == 500
+    assert _sequential(client, project_id) == plan  # includes total_exposed and plan_stored
+
+
 def test_exposure_ingestion_binds_the_plan_and_reads_store_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1708,22 +1946,22 @@ def test_exposure_ingestion_binds_the_plan_and_reads_store_nothing(
     assert decision.status_code == 200, decision.text
 
 
-def test_a_read_never_calls_the_plan_store(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_read_never_calls_the_plan_store(monkeypatch: pytest.MonkeyPatch, monitoring_database) -> None:
     from app.backend.app.repository import SQLiteBackend
 
     client = TestClient(create_app(), raise_server_exceptions=False)
     project_id = _create_binary_project(client)
-    real_save = SQLiteBackend.save_monitoring_plan
+    real_save = SQLiteBackend._write_monitoring_plan
     writes: list[str] = []
     out_of_order = {"on": True}
 
-    def save(self: object, *args: object, **kwargs: object) -> dict:
+    def save(self: object, *args: object, **kwargs: object) -> bool:
         writes.append("save")
         if out_of_order["on"]:
             raise RuntimeError("storage is read-only")
         return real_save(self, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr("app.backend.app.repository.SQLiteBackend.save_monitoring_plan", save)
+    monkeypatch.setattr("app.backend.app.repository.SQLiteBackend._write_monitoring_plan", save)
 
     def read_everything(plan_stored: bool) -> None:
         assert _sequential(client, project_id)["plan_stored"] is plan_stored
@@ -1732,8 +1970,13 @@ def test_a_read_never_calls_the_plan_store(monkeypatch: pytest.MonkeyPatch) -> N
     # No exposures and no plan.
     read_everything(False)
     assert writes == []
-    # Exposures without a plan (the upload could not store one): a read that stored only a
-    # missing plan would do it here.
+    # Historical exposures without a plan: even a read that finds a missing plan must not store it.
+    with sqlite3.connect(monitoring_database) as legacy:
+        legacy.execute(
+            "INSERT INTO exposures (id, experiment_id, user_id, variation_index, created_at, occurred_at) "
+            "VALUES (?, ?, ?, 0, ?, ?)",
+            (str(uuid.uuid4()), project_id, "legacy", "2025-01-01", "2025-01-01"),
+        )
     assert _post_exposures(client, project_id) == 500
     assert writes == ["save"]
     read_everything(False)
@@ -1752,22 +1995,24 @@ def test_exposure_ingestion_reports_a_plan_that_cannot_be_stored(
     client = TestClient(create_app(), raise_server_exceptions=False)
     project_id = _create_binary_project(client)
 
-    def broken(self: object, *args: object, **kwargs: object) -> dict:
+    def broken(self: object, *args: object, **kwargs: object) -> bool:
         raise RuntimeError("storage is read-only")
 
     with monkeypatch.context() as outage:
-        outage.setattr("app.backend.app.repository.SQLiteBackend.save_monitoring_plan", broken)
+        outage.setattr("app.backend.app.repository.SQLiteBackend._write_monitoring_plan", broken)
         # Not a silent success: the caller learns the plan is not bound.
         assert _post_exposures(client, project_id) == 500
         assert _sequential(client, project_id)["plan_stored"] is False
 
-    # The exposures were recorded and dedup, so the retry only binds the plan.
+    # The failed transaction rolled back all 40 exposures. A retry records them once.
     retry = client.post(
         f"/api/v1/experiments/{project_id}/exposures",
         json={"exposures": [{"user_id": f"u{i}", "variation_index": i % 2} for i in range(40)]},
     )
     assert retry.status_code == 200, retry.text
-    assert retry.json()["recorded"] == 0
+    assert retry.json()["recorded"] == 40
+    assert _post_exposures(client, project_id) == 200
+    assert _sequential(client, project_id)["total_exposed"] == 40
     assert _sequential(client, project_id)["plan_stored"] is True
 
 
@@ -1940,8 +2185,8 @@ def test_cuped_correlated_covariate_reduces_variance_and_preserves_effect() -> N
     )
     cuped = result["cuped"]
     assert cuped["status"] == "available"
-    assert cuped["theta"] == 8.5  # cov(X,Y)/var(X) pooled = (85/7)/(10/7)
-    assert cuped["covariates"] == [{"name": "__default__", "theta": 8.5}]
+    assert cuped["theta"] == pytest.approx(8.5, abs=math.ulp(8.5))  # (85/7)/(10/7)
+    assert cuped["covariates"] == [{"name": "__default__", "theta": cuped["theta"]}]
     assert cuped["variance_reduction_pct"] > 50.0  # strong correlation -> large reduction
     assert cuped["covariate_users_total"] == 8
     comparison = cuped["comparisons"][0]
@@ -1971,7 +2216,7 @@ def test_cuped_theta_uses_within_arm_centering_ignores_between_arm_mean_gap() ->
     )
     cuped = result["cuped"]
     assert cuped["status"] == "available"
-    assert cuped["theta"] == 1.0
+    assert cuped["theta"] == pytest.approx(1.0, abs=math.ulp(1.0))
     comparison = cuped["comparisons"][0]
     assert (
         comparison["treatment"]["adjusted_mean"] - comparison["control"]["adjusted_mean"]
@@ -2252,7 +2497,7 @@ def _cuped_ancova_k1_expected(
     *,
     alpha: float = 0.05,
 ) -> tuple[dict, dict]:
-    """Common-slope ANCOVA (A=2, k=1) from the fixture; analysis rounded like ResultsResponse."""
+    """Common-slope ANCOVA (A=2, k=1) from the fixture's within-arm sums."""
     sxx = sxy = syy = 0.0
     for xs, ys in ((xs_c, ys_c), (xs_t, ys_t)):
         n = len(ys)
@@ -2283,7 +2528,6 @@ def _cuped_ancova_k1_expected(
     xbar_g = (nc * xbar_c + nt * xbar_t) / n_total
     adj_c = ybar_c - theta * (xbar_c - xbar_g)
     adj_t = ybar_t - theta * (xbar_t - xbar_g)
-    relative = (tau / adj_c * 100.0) if adj_c != 0.0 else 0.0
     power = min(
         1.0,
         max(
@@ -2307,15 +2551,15 @@ def _cuped_ancova_k1_expected(
 
     analysis = {
         "metric_type": "continuous",
-        "observed_effect": round(tau, 4),
-        "observed_effect_relative": round(relative, 2),
-        "ci_lower": round(ci_lower, 4),
-        "ci_upper": round(ci_upper, 4),
-        "ci_level": round(1.0 - alpha, 4),
-        "p_value": round(p_raw, 6),
-        "test_statistic": round(t_stat, 4),
+        "observed_effect": pytest.approx(tau, rel=1e-9, abs=1e-12),
+        "observed_effect_relative": pytest.approx(tau / adj_c * 100.0, rel=1e-12) if adj_c else None,
+        "ci_lower": pytest.approx(ci_lower, rel=1e-9, abs=1e-12),
+        "ci_upper": pytest.approx(ci_upper, rel=1e-9, abs=1e-12),
+        "ci_level": 1.0 - alpha,
+        "p_value": pytest.approx(p_raw, rel=1e-9, abs=1e-15),
+        "test_statistic": pytest.approx(t_stat, rel=1e-10),
         "is_significant": p_raw < alpha,
-        "power_achieved": round(power, 3),
+        "power_achieved": pytest.approx(power, rel=1e-12),
     }
     meta = {
         "theta": theta,
@@ -2408,7 +2652,7 @@ def test_cuped_ancova_inference_accounts_for_fitted_theta_and_imbalance() -> Non
     # Fixture must differ from naive Welch on (full-precision) adjusted arm moments.
     welch_se = math.sqrt(meta["std_c"] ** 2 / meta["nc"] + meta["std_t"] ** 2 / meta["nt"])
     welch_t = meta["tau"] / welch_se
-    assert round(welch_t, 4) != expected["test_statistic"]
+    assert welch_t != expected["test_statistic"]
 
     result = _cuped_live_from_xy(xs_c, ys_c, xs_t, ys_t)
     comparison = result["cuped"]["comparisons"][0]
@@ -2488,9 +2732,28 @@ def test_cuped_ancova_rank_deficient_covariates_use_effective_rank() -> None:
     assert two_cmp["analysis"] == one_cmp["analysis"]
 
 
-def test_cuped_inference_uses_full_precision_before_display_rounding() -> None:
-    # Adjusted means/std carry meaningful digits past 6 d.p.; inference must use full raw
-    # precision (ANCOVA from unrounded moments). Public arm display fields may stay rounded.
+def test_cuped_small_outcome_units_preserve_arm_moments_and_coefficient() -> None:
+    xs = [1.0, 2.0, 3.0, 4.0]
+    control = [1.0, 3.0, 2.0, 5.0]
+    treatment = [3.0, 5.0, 4.0, 8.0]
+    unit = 2.0 ** -30
+    base = _cuped_live_from_xy(xs, control, xs, treatment)["cuped"]
+    scaled = _cuped_live_from_xy(
+        xs, [value * unit for value in control], xs, [value * unit for value in treatment],
+    )["cuped"]
+    for block in (base, scaled):
+        assert block["comparisons"][0]["status"] == "ok"
+        assert block["covariates"][0]["theta"] == block["theta"]
+    assert scaled["theta"] / unit == pytest.approx(base["theta"])
+    for arm in ("control", "treatment"):
+        for field in ("adjusted_mean", "unadjusted_mean", "adjusted_std"):
+            assert scaled["comparisons"][0][arm][field] / unit == pytest.approx(
+                base["comparisons"][0][arm][field]
+            )
+
+
+def test_cuped_inference_and_public_arm_moments_preserve_full_precision() -> None:
+    # Adjusted means/std carry meaningful digits past 6 d.p. in this ANCOVA contrast.
     xs_c = [1.0, 2.0, 3.0, 4.0, 5.0]
     ys_c = [
         13.234567891234,
@@ -2535,11 +2798,10 @@ def test_cuped_inference_uses_full_precision_before_display_rounding() -> None:
     assert analysis is not None
     for key, value in expected.items():
         assert analysis[key] == value
-    # Display fields may remain rounded to 6 d.p.
-    assert comparison["control"]["adjusted_mean"] == round(meta["adj_c"], 6)
-    assert comparison["treatment"]["adjusted_mean"] == round(meta["adj_t"], 6)
-    assert comparison["control"]["adjusted_std"] == round(meta["std_c"], 6)
-    assert comparison["treatment"]["adjusted_std"] == round(meta["std_t"], 6)
+    assert comparison["control"]["adjusted_mean"] == pytest.approx(meta["adj_c"], rel=1e-12)
+    assert comparison["treatment"]["adjusted_mean"] == pytest.approx(meta["adj_t"], rel=1e-12)
+    assert comparison["control"]["adjusted_std"] == pytest.approx(meta["std_c"], rel=1e-12)
+    assert comparison["treatment"]["adjusted_std"] == pytest.approx(meta["std_t"], rel=1e-12)
 
 
 def test_cuped_ancova_allows_one_zero_arm_residual_variance() -> None:
@@ -3016,6 +3278,27 @@ def test_stratified_reduces_variance_when_strata_explain_outcome_continuous() ->
     assert comparison["num_strata"] == 2
 
 
+def test_stratified_continuous_preserves_small_effects_and_interval() -> None:
+    unit = 2.0 ** -30
+    # Values [0, 1, 2, 3] and [4, 5, 6, 7] in the chosen measurement unit.
+    control = _arm(0, 4, 4, 6 * unit, 14 * unit**2)
+    treatment = _arm(1, 4, 4, 22 * unit, 126 * unit**2)
+    result = build_live_stats(
+        "e", _continuous_design(), _aggregates(control, treatment),
+        stratified_aggregates=_stratified_aggregates(_stratum("all", control, treatment)),
+    )
+    comparison = result["stratified"]["comparisons"][0]
+    effect = 4 * unit
+    se = math.sqrt(5 / 6) * unit
+    half_width = NormalDist().inv_cdf(0.975) * se
+    assert comparison["effect"] == comparison["strata"][0]["effect"] == effect
+    assert comparison["standard_error"] == pytest.approx(se, abs=0)
+    assert comparison["ci_lower"] == pytest.approx(effect - half_width, rel=2e-15, abs=0)
+    assert comparison["ci_upper"] == pytest.approx(effect + half_width, rel=2e-15, abs=0)
+    assert comparison["p_value"] == pytest.approx(math.erfc(effect / se / math.sqrt(2)), abs=0)
+    assert comparison["is_significant"] is True
+
+
 def test_stratified_continuous_large_mean_stable_centered_e2e() -> None:
     """Continuous post-stratification keeps within-cell and pooled variance stable near 1e9."""
     mean = 1e9
@@ -3111,6 +3394,7 @@ def test_stratified_drops_stratum_with_a_sparse_arm() -> None:
     comparison = result["stratified"]["comparisons"][0]
     assert comparison["status"] == "ok"
     assert comparison["num_strata"] == 1  # only "A" contributed
+    assert comparison["variance_reduction_pct"] == pytest.approx(0.0)
     by_name = {row["stratum"]: row for row in comparison["strata"]}
     assert by_name["A"]["effect"] is not None
     assert by_name["B"]["effect"] is None  # sparse arm -> dropped from the combine
@@ -3561,7 +3845,7 @@ def test_guardrail_multi_treatment_reports_the_worst_status() -> None:
     assert result["guardrail"]["any_breached"] is True
 
 
-def _create_guardrail_project(client: TestClient, guardrail: dict) -> str:
+def _create_guardrail_project(client: TestClient, guardrail: dict, *, alpha: float) -> str:
     """A binary primary experiment that declares one guardrail metric, for the endpoint path."""
     payload = {
         "project": {
@@ -3595,7 +3879,7 @@ def _create_guardrail_project(client: TestClient, guardrail: dict) -> str:
             "metric_type": "binary",
             "baseline_value": 0.10,
             "mde_pct": 5,
-            "alpha": 0.05,
+            "alpha": alpha,
             "power": 0.8,
             "std_dev": None,
             "guardrail_metrics": [guardrail],
@@ -3618,10 +3902,19 @@ def _create_guardrail_project(client: TestClient, guardrail: dict) -> str:
     return created.json()["id"]
 
 
-def test_live_stats_route_collects_guardrail_aggregates_by_name() -> None:
+@pytest.mark.parametrize("breach", [False, True])
+def test_live_stats_route_collects_guardrail_aggregates_by_name(breach: bool) -> None:
     # End-to-end: a guardrail's outcomes ride the ordinary conversion stream under the guardrail's
     # name; the endpoint rolls them up per name and the live block reports the breach. This proves
     # routes/execution._compute_live_stats assembles guardrail_aggregates keyed by metric name.
+    control_rate, treatment_rate = 2 / 41, 7 / 41
+    # Keep the rational effect and variance intact until the floating-point z test.
+    effect = (7 - 2) / 41
+    margin_pct = 2.3456789
+    margin = 0.05 * margin_pct / 100
+    variance = (2 * (41 - 2) + 7 * (41 - 7)) / 41**3
+    p = math.erfc((effect - margin) / math.sqrt(variance) / math.sqrt(2)) / 2
+    alpha = math.nextafter(p, 1) if breach else p
     client = TestClient(create_app())
     project_id = _create_guardrail_project(
         client,
@@ -3630,11 +3923,13 @@ def test_live_stats_route_collects_guardrail_aggregates_by_name() -> None:
             "metric_type": "binary",
             "baseline_rate": 5.0,
             "direction": "increase_is_bad",
+            "non_inferiority_margin_pct": margin_pct,
         },
+        alpha=alpha,
     )
 
-    control = [f"c{i}" for i in range(40)]
-    treatment = [f"t{i}" for i in range(40)]
+    control = [f"c{i}" for i in range(41)]
+    treatment = [f"t{i}" for i in range(41)]
     exposures = [{"user_id": u, "variation_index": 0} for u in control]
     exposures += [{"user_id": u, "variation_index": 1} for u in treatment]
     assert (
@@ -3644,12 +3939,12 @@ def test_live_stats_route_collects_guardrail_aggregates_by_name() -> None:
         == 200
     )
 
-    # Guardrail outcomes under the guardrail's own metric name: 2/40 control vs 20/40 treatment.
+    # Guardrail outcomes under the guardrail's own metric name.
     guardrail_events = [
         {"user_id": u, "metric": "error_rate", "value": 1.0} for u in control[:2]
     ]
     guardrail_events += [
-        {"user_id": u, "metric": "error_rate", "value": 1.0} for u in treatment[:20]
+        {"user_id": u, "metric": "error_rate", "value": 1.0} for u in treatment[:7]
     ]
     assert (
         client.post(
@@ -3661,14 +3956,23 @@ def test_live_stats_route_collects_guardrail_aggregates_by_name() -> None:
     response = client.get(f"/api/v1/experiments/{project_id}/live-stats")
     assert response.status_code == 200, response.text
     block = response.json()["guardrail"]
-    assert block["status"] == "breached"
-    assert block["any_breached"] is True
+    assert block["status"] == ("breached" if breach else "warning")
+    assert block["any_breached"] is breach
     metric = block["metrics"][0]
     assert metric["name"] == "error_rate"
     comparison = metric["comparisons"][0]
-    assert comparison["is_breached"] is True
-    assert comparison["control"]["point_estimate"] == pytest.approx(0.05)  # 2/40
-    assert comparison["treatment"]["point_estimate"] == pytest.approx(0.5)  # 20/40
+    assert comparison["is_breached"] is breach
+    assert comparison["alpha"] == alpha
+    assert comparison["p_value"] == p
+    assert comparison["control"]["point_estimate"] == control_rate
+    assert comparison["treatment"]["point_estimate"] == treatment_rate
+    assert comparison["effect"] == comparison["harm"] == effect
+    assert comparison["margin"] == margin
+    assert (comparison["harm_lower_bound"] > margin) == breach
+    assert (comparison["harm_lower_bound"] == margin) == (p == alpha)
+    decision = client.get(f"/api/v1/experiments/{project_id}/decision")
+    assert decision.status_code == 200, decision.text
+    assert ("guardrail_breach" in [item["code"] for item in decision.json()["blockers"]]) == breach
 
 
 @pytest.mark.parametrize("split,treatment_errors,guardrail_status,verdict,blocker", [
@@ -3825,6 +4129,77 @@ def test_holdout_ok_continuous_cumulative_effect() -> None:
     assert block["analysis"]["observed_effect"] == pytest.approx(3.0, abs=1e-6)
     assert block["analysis"]["is_significant"] is True
     assert block["always_valid"]["status"] == "ok"
+
+
+def test_live_primary_and_holdout_retain_rare_conversion_rates() -> None:
+    n = 10_000_000
+    result = build_live_stats(
+        "e", _binary_design(), _aggregates(_arm(0, n, 1), _arm(1, n, 2)),
+        holdout_aggregates=_holdout_aggregates(n, 3),
+    )
+    comparison = result["comparisons"][0]
+    holdout = result["holdout"]
+    assert [comparison["control"]["conversion_rate"], comparison["treatment"]["conversion_rate"]] == [1 / n, 2 / n]
+    assert [holdout["holdout"]["conversion_rate"], holdout["treated"]["conversion_rate"]] == [3 / n, 2 / n]
+
+
+@pytest.mark.parametrize("count_failures", [False, True], ids=["rare-success", "rare-failure"])
+def test_live_binary_anytime_inference_preserves_rare_outcomes(count_failures: bool) -> None:
+    n = 2**59
+    control_n, holdout_n = n // 2, n // 4
+    control, treatment, holdout = (control_n - 16, n, holdout_n - 2) if count_failures else (16, 0, 2)
+    design = _binary_design()
+    # Set tau from the planned MDE so both outcome codings use the same mixture.
+    design["metrics"]["mde_pct"] = 16 / n * 100 / design["metrics"]["baseline_value"]
+    result = build_live_stats(
+        "e", design, _aggregates(_arm(0, control_n, control), _arm(1, n, treatment)),
+        holdout_aggregates=_holdout_aggregates(holdout_n, holdout),
+    )
+    tau_sq = (16 / n) ** 2
+    for comparison, size, count in (
+        (result["comparisons"][0], control_n, 16), (result["holdout"], holdout_n, 2),
+    ):
+        effect = count / size if count_failures else -count / size
+        variance = count * (size - count) / size**3
+        ratio = tau_sq / variance
+        p_value = min(1.0, math.sqrt(1 + ratio) * math.exp(-effect**2 / (2 * variance) * ratio / (1 + ratio)))
+        radius = math.sqrt(2 * variance * (1 + 1 / ratio) * (math.log(20) + math.log1p(ratio) / 2))
+        block = comparison["always_valid"]
+        assert block["status"] == "ok"
+        assert block["always_valid_p_value"] == pytest.approx(p_value, rel=1e-12, abs=0)
+        assert block["is_significant"] == (p_value < 0.05)
+        assert (block["ci_sequence_lower"], block["ci_sequence_upper"]) == pytest.approx(
+            (effect - radius, effect + radius), rel=1e-12, abs=0,
+        )
+
+
+def test_live_primary_and_holdout_retain_small_continuous_moments() -> None:
+    # Three values per arm: [0, 1, 2], [1, 2, 3], [2, 3, 4] in the chosen units.
+    unit = 1e-8
+    result = build_live_stats(
+        "e", _continuous_design(),
+        _aggregates(_arm(0, 3, 2, 3 * unit, 5 * unit**2), _arm(1, 3, 3, 6 * unit, 14 * unit**2)),
+        holdout_aggregates=_holdout_aggregates(3, 3, 9 * unit, 29 * unit**2),
+    )
+    comparison = result["comparisons"][0]
+    holdout = result["holdout"]
+    for arm, mean in (
+        (comparison["control"], unit), (comparison["treatment"], 2 * unit),
+        (holdout["holdout"], 3 * unit), (holdout["treated"], 2 * unit),
+    ):
+        assert arm["mean"] == pytest.approx(mean, rel=1e-12, abs=0)
+        assert arm["std"] == pytest.approx(unit, rel=1e-12, abs=0)
+
+
+def test_binary_holdout_probability_matches_posterior_for_identical_comparisons() -> None:
+    result = build_live_stats(
+        "e", _binary_design(), _aggregates(_arm(0, 3, 1), _arm(1, 3, 2)),
+        holdout_aggregates=_holdout_aggregates(3, 1),
+    )
+    # Integrating Beta(3, 2) against the CDF of Beta(2, 3) gives 53/70.
+    probability = result["holdout"]["probability_treated_beats_holdout"]
+    assert probability == pytest.approx(53 / 70, abs=1e-12)
+    assert probability == result["comparisons"][0]["probability_treatment_beats_control"]
 
 
 def test_holdout_continuous_large_mean_stable_centered_e2e() -> None:

@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
@@ -55,6 +56,36 @@ def test_binary_sample_size_is_positive_and_finite(params: dict[str, float | int
     assert summary["total_sample_size"] == summary["sample_size_per_variant"] * params["variants_count"]
     assert math.isfinite(summary["mde_absolute"])
     assert 0 < summary["adjusted_alpha"] <= params["alpha"]
+
+
+@pytest.mark.parametrize(("baseline", "control_n", "treatment_n", "decrease", "expected"), [
+    (1e-180, 1e200, 2e200, False, 3.431227127983842e-190),
+    (1e-180, 1e200, 2e200, True, 3.4312271273168474e-190),
+    (1 - 2**-53, 1e18, 2e18, False, 3.2961482456598574e-17),
+    (0.125, 1e308, 1e308, True, 1.310321503253634e-154),
+])
+def test_binary_detectable_mde_at_extreme_arm_sizes(
+    baseline: float, control_n: float, treatment_n: float, decrease: bool, expected: float,
+) -> None:
+    # Independent bisection of the pooled-null / unpooled-alternative planning
+    # equation using 260 decimal digits and inverse-erf normal quantiles.
+    effect = calculate_detectable_mde_binary(
+        control_n, baseline, 0.05, 0.8, treatment_n=treatment_n, decrease=decrease,
+    )
+    assert effect == pytest.approx(expected, rel=3e-14, abs=0)
+
+
+def test_binary_sample_size_keeps_one_user_when_the_planning_quantiles_cancel() -> None:
+    plan = calculate_binary_sample_size(0.5, 1e-15, 0.05, 0.025)
+    assert plan["sample_size_per_variant"] == 1
+    assert plan["total_sample_size"] == 2
+    assert calculate_detectable_mde_binary(100, 0.5, 0.05, 0.025) == 0.0
+
+
+def test_binary_sample_size_when_the_detection_threshold_is_negative() -> None:
+    plan = calculate_binary_sample_size(0.5, 1.0, 0.05, 0.001)
+    assert plan["sample_size_per_variant"] == 1
+    assert calculate_detectable_mde_binary(1000, 0.5, 0.05, 0.001) == 0.0
 
 
 def test_binary_ninety_ten_allocation_achieves_requested_power() -> None:

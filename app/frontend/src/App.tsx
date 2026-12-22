@@ -1,25 +1,22 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { Suspense, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import ErrorBoundary from "./components/ErrorBoundary";
-import SidebarPanel from "./components/SidebarPanel";
+import { lazyPanel } from "./components/PanelRecovery";
 import WizardPanel, { GlobalSideEffects, OnboardingPanel } from "./components/WizardPanel";
+import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "./i18n";
 import { isAdminMode } from "./lib/adminMode";
+import { measureBar } from "./lib/measureBar";
 import { useDraftStore } from "./stores/draftStore";
 import { useProjectStore } from "./stores/projectStore";
 import { useThemeStore } from "./stores/themeStore";
 import { useWizardStore } from "./stores/wizardStore";
 
-const WorkbenchPage = lazy(() => import("./features/preflight/WorkbenchPage"));
+const SidebarPanel = lazyPanel(() => import("./components/SidebarPanel"));
+// The Workbench route never mounts the wizard or edits its draft.
+const WorkbenchPage = lazyPanel(() => import("./features/preflight/WorkbenchPage"), { protectDraft: false });
 
-const SUPPORTED_LANGUAGES = ["en", "ru", "de", "es", "fr", "zh", "ar"] as const;
-type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number];
-
-function resolveLanguage(candidate: string | undefined): SupportedLanguage {
-  return (SUPPORTED_LANGUAGES as readonly string[]).includes(candidate ?? "")
-    ? (candidate as SupportedLanguage)
-    : "en";
-}
+const reserveTopbarSpace = measureBar("--topbar-height");
 
 export default function App() {
   const { t, i18n } = useTranslation();
@@ -30,28 +27,29 @@ export default function App() {
   const isDirty = useDraftStore((state) => state.isDirty);
   const activeProjectId = useProjectStore((state) => state.activeProjectId);
   const isEmptyState = showOnboarding && !isDirty && !activeProjectId && step === 0;
-  const language = resolveLanguage(i18n.resolvedLanguage);
+  const language = i18n.resolvedLanguage ?? "en";
+  const [pendingLanguage, setPendingLanguage] = useState<SupportedLanguage>();
+  const [languageError, setLanguageError] = useState(false);
   const helpHref = language === "en" ? "/help.html" : `/help.${language}.html`;
   const isWorkbenchRoute = /^\/runs(?:\/[^/]+)?\/?$/.test(window.location.pathname);
   // Operator surfaces (saved-project sidebar) are hidden from the public app.
   const [admin] = useState(isAdminMode);
 
-  useEffect(() => {
-    document.documentElement.lang = language;
-    document.documentElement.dir = language === "ar" ? "rtl" : "ltr";
-  }, [language]);
-
-  async function handleLanguageChange(nextLanguage: SupportedLanguage) {
-    window.localStorage.setItem("ab-test:language", nextLanguage);
-    await i18n.changeLanguage(nextLanguage);
+  function handleLanguageChange(nextLanguage: SupportedLanguage) {
+    setPendingLanguage(nextLanguage);
+    setLanguageError(false);
+    void i18n.changeLanguage(nextLanguage, (error) => {
+      setPendingLanguage(current => current === nextLanguage ? undefined : current);
+      if (error) setLanguageError(true);
+    });
   }
 
   return (
     <>
       <a href="#main-content" className="skip-link">{t("app.skipToMainContent")}</a>
-      <header className="topbar">
+      <header className="topbar" ref={reserveTopbarSpace}>
         <div className="topbar-inner">
-          <a className="brand" href="/" aria-label={t("app.title")}>
+          <a className="brand" href="/">
             <span className="brand-mark" aria-hidden="true">
               <span>A</span>
               <span>B</span>
@@ -74,9 +72,10 @@ export default function App() {
             </a>
             <select
               className="lang-select"
-              value={language}
+              value={pendingLanguage ?? language}
+              aria-busy={!!pendingLanguage}
               aria-label={t("app.language.ariaLabel")}
-              onChange={(event) => void handleLanguageChange(event.target.value as SupportedLanguage)}
+              onChange={(event) => handleLanguageChange(event.target.value as SupportedLanguage)}
             >
               {SUPPORTED_LANGUAGES.map((option) => (
                 <option key={option} value={option}>
@@ -101,6 +100,7 @@ export default function App() {
             </div>
           </div>
         </div>
+        {languageError && <div className="callout workspace" role="alert">{t("app.language.loadFailed")}</div>}
       </header>
       <main id="main-content" className="page" tabIndex={-1}>
         <div
@@ -120,9 +120,15 @@ export default function App() {
             </ErrorBoundary>
           ) : (
             <>
-              <GlobalSideEffects />
-              {isEmptyState ? <OnboardingPanel /> : <ErrorBoundary><WizardPanel /></ErrorBoundary>}
-              {admin ? <ErrorBoundary><SidebarPanel /></ErrorBoundary> : null}
+              <GlobalSideEffects admin={admin} />
+              {isEmptyState ? <OnboardingPanel admin={admin} /> : <ErrorBoundary><WizardPanel /></ErrorBoundary>}
+              {admin ? (
+                <ErrorBoundary>
+                  <Suspense fallback={<p className="status" role="status">{t("app.loadingProjects")}</p>}>
+                    <SidebarPanel />
+                  </Suspense>
+                </ErrorBoundary>
+              ) : null}
             </>
           )}
         </div>

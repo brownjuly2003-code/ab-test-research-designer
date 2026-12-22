@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import type { MetricType, SavedProject } from "../../lib/types";
+import type { MetricType } from "../../lib/types";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { useProjectStore } from "../../stores/projectStore";
 
@@ -26,34 +26,30 @@ export function useProjectFilters() {
   const showStatus = useAnalysisStore((state) => state.showStatus);
 
   const [query, setQuery] = useState("");
+  const [appliedQuery, setAppliedQuery] = useState("");
   const [status, setStatus] = useState<ProjectStatusFilter>("active");
   const [metricType, setMetricType] = useState<ProjectMetricTypeFilter>("all");
   const [sortBy, setSortBy] = useState<ProjectSortBy>("updated_desc");
   const [selectedComparisonProjectIds, setSelectedComparisonProjectIds] = useState<string[]>([]);
 
-  const normalizedQuery = query.trim().toLowerCase();
+  useEffect(() => {
+    const normalizedQuery = query.trim().toLowerCase();
+    if (!normalizedQuery) {
+      setAppliedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => setAppliedQuery(normalizedQuery), 300);
+    return () => window.clearTimeout(timer);
+  }, [query]);
 
-  const filteredProjects: SavedProject[] = allSavedProjects
-    .filter((project) => {
-      if (status === "archived") {
-        return project.is_archived;
-      }
-      if (status === "all") {
-        return true;
-      }
-      return !project.is_archived;
-    })
-    .filter((project) => (
-      metricType === "all" ? true : project.metric_type === metricType
-    ))
-    .filter((project) => {
-      if (normalizedQuery.length === 0) {
-        return true;
-      }
-      const hypothesis = String(project.hypothesis ?? "").toLowerCase();
-      return project.project_name.toLowerCase().includes(normalizedQuery) || hypothesis.includes(normalizedQuery);
-    })
-    .sort((left, right) => {
+  const filteredProjects = useMemo(() => {
+    const matches = allSavedProjects.filter((project) => {
+      if (status !== "all" && Boolean(project.is_archived) !== (status === "archived")) return false;
+      if (metricType !== "all" && project.metric_type !== metricType) return false;
+      return !appliedQuery || project.project_name.toLowerCase().includes(appliedQuery)
+        || (project.hypothesis ?? "").toLowerCase().includes(appliedQuery);
+    });
+    return matches.sort((left, right) => {
       if (sortBy === "name_asc") {
         return left.project_name.localeCompare(right.project_name);
       }
@@ -62,22 +58,25 @@ export function useProjectFilters() {
       }
       return right.updated_at.localeCompare(left.updated_at);
     });
-
-  const compareCandidates = filteredProjects.filter(
-    (savedProject) => savedProject.has_analysis_snapshot && !savedProject.is_archived
+  }, [allSavedProjects, appliedQuery, metricType, sortBy, status]);
+  const compareCandidateIds = useMemo(
+    () => new Set(filteredProjects
+      .filter((project) => project.has_analysis_snapshot && !project.is_archived)
+      .map((project) => project.id)),
+    [filteredProjects]
   );
-  const compareCandidateIdsKey = compareCandidates.map((savedProject) => savedProject.id).join("|");
+  const comparisonLimitReached = selectedComparisonProjectIds.length >= MAX_COMPARISON_PROJECTS;
   const canCompareSelected =
     selectedComparisonProjectIds.length >= MIN_COMPARISON_PROJECTS &&
     selectedComparisonProjectIds.length <= MAX_COMPARISON_PROJECTS;
-  const showArchivedSection = status === "active" && normalizedQuery.length === 0 && metricType === "all";
+  const showArchivedSection = status === "active" && !appliedQuery && metricType === "all";
 
   useEffect(() => {
     setSelectedComparisonProjectIds((current) => {
-      const next = current.filter((projectId) => compareCandidates.some((projectItem) => projectItem.id === projectId));
+      const next = current.filter((projectId) => compareCandidateIds.has(projectId));
       return next.length === current.length ? current : next;
     });
-  }, [compareCandidateIdsKey]);
+  }, [compareCandidateIds]);
 
   function resetFilters() {
     setQuery("");
@@ -118,7 +117,8 @@ export function useProjectFilters() {
     setSortBy,
     resetFilters,
     filteredProjects,
-    compareCandidates,
+    compareCandidateIds,
+    comparisonLimitReached,
     canCompareSelected,
     showArchivedSection,
     selectedComparisonProjectIds,

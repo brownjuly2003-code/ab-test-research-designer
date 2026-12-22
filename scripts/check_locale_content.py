@@ -18,6 +18,8 @@ Failure conditions:
    (Latin incl. Latin-1 accents, Cyrillic, CJK, Arabic). When an accented or
    non-ASCII glyph is lost in a bad round-trip it collapses to ``?`` *inside* a
    word (e.g. ``Français`` -> ``Fran?ais``, ``Francés`` -> ``Franc?s``).
+3. **Misdecoded Latin letters** — a two-byte UTF-8 character from U+00C0
+   through U+00FF read as Latin-1 or Windows-1252.
 
 Genuine question marks are not flagged: a real interrogative ``?`` closes a
 clause and is followed by whitespace / punctuation / end-of-string, never by a
@@ -47,6 +49,10 @@ LOCALE_DIRS = (
 )
 
 REPLACEMENT_CHAR = "�"
+# C3 followed by a continuation byte. Windows-1252 maps 80–9F to printable
+# characters where Latin-1 uses controls. A standalone Ã is legitimate.
+_CP1252_CONTINUATIONS = bytes(range(0x80, 0xA0)).decode("cp1252", errors="ignore")
+MISDECODED_LATIN = re.compile(r"Ã[\x80-\xBF" + re.escape(_CP1252_CONTINUATIONS) + "]")
 
 # Word characters across every script the project ships: ASCII + Latin-1
 # accented letters, Cyrillic, CJK unified ideographs, Arabic.
@@ -102,6 +108,8 @@ def find_violations_in_string(key: str, value: str, path: Path) -> list[Violatio
     if REPLACEMENT_CHAR in value:
         idx = value.index(REPLACEMENT_CHAR)
         out.append(Violation(path, key, "U+FFFD replacement char", value, value[max(0, idx - 8) : idx + 9]))
+    if match := MISDECODED_LATIN.search(value):
+        out.append(Violation(path, key, "misdecoded UTF-8", value, match.group(0)))
     for match in MOJIBAKE_QMARK.finditer(value):
         qmark_index = match.start() + 1
         if _qmark_is_structural(value, qmark_index):
@@ -146,12 +154,16 @@ def self_test() -> int:
         "mojibake (Français)": "Fran?ais",
         "replacement char": "r�sumo",
         "cyrillic mojibake": "ма?ина",
+        "German umlaut read as Latin-1": "Für".encode().decode("latin-1"),
+        "Spanish accent read as Latin-1": "distribución".encode().decode("latin-1"),
+        "uppercase umlaut read as Windows-1252": "Über".encode().decode("cp1252"),
     }
     must_pass = {
         "genuine question": "¿Estás seguro?",
         "trailing ellipsis question": "Continuer…?",
         "url query string": "Open https://x.com/path?lang=en now",
         "clean accented": "Français · Diseñador · 测试 · اختبار",
+        "genuine capital accents": "SÃO PAULO · Âge · Für · distribución",
         "ascii sentence": "Ship or do not ship?",
     }
     failures: list[str] = []

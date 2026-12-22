@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ResultsAnalysisResponse } from "../../lib/experiment";
-import { formatPValue } from "../../lib/formatNumber";
+import { formatPValueAtAlpha, formatStat } from "../../lib/formatNumber";
 import Icon from "../Icon";
 import { isResultsAnalysis } from "./experimentResultValidation";
 import { parseNumericCells } from "./observedResultsShared";
@@ -12,6 +12,10 @@ type RatioResultsSectionProps = {
   onResultsAnalysisChange?: (analysis: ResultsAnalysisResponse | null) => void;
 };
 
+function formatResultNumber(value: number | null): string {
+  return value == null ? "—" : formatStat(value, 6);
+}
+
 export default function RatioResultsSection({ onResultsAnalysisChange }: RatioResultsSectionProps) {
   const { t } = useTranslation();
   const [controlNumeratorsText, setControlNumeratorsText] = useState("");
@@ -19,6 +23,8 @@ export default function RatioResultsSection({ onResultsAnalysisChange }: RatioRe
   const [treatmentNumeratorsText, setTreatmentNumeratorsText] = useState("");
   const [treatmentDenominatorsText, setTreatmentDenominatorsText] = useState("");
   const [alpha, setAlpha] = useState("0.05");
+  const parsedAlpha = Number(alpha);
+  const alphaValue = Number.isFinite(parsedAlpha) ? parsedAlpha : 0.05;
   const { analysis, loading, error, resetAnalysis, submitAnalysis } = useResultsRequest<ResultsAnalysisResponse>(
     "/api/v1/results/ratio", t("results.ratioResults.validation.analysisUnavailable"), {
       isAnalysis: value => isResultsAnalysis(value, "ratio"),
@@ -52,11 +58,10 @@ export default function RatioResultsSection({ onResultsAnalysisChange }: RatioRe
       resetAnalysis(t("results.ratioResults.validation.lengthMismatch"));
       return;
     }
-    const alphaValue = Number(alpha);
     return submitAnalysis({
       control_arm: { numerators: controlNumerators, denominators: controlDenominators },
       treatment_arm: { numerators: treatmentNumerators, denominators: treatmentDenominators },
-      alpha: Number.isFinite(alphaValue) ? alphaValue : 0.05
+      alpha: alphaValue
     });
   }
 
@@ -71,6 +76,15 @@ export default function RatioResultsSection({ onResultsAnalysisChange }: RatioRe
     { id: "ratio-treatment-numerators", labelKey: "results.ratioResults.treatmentNumeratorsLabel", value: treatmentNumeratorsText, onChange: setTreatmentNumeratorsText },
     { id: "ratio-treatment-denominators", labelKey: "results.ratioResults.treatmentDenominatorsLabel", value: treatmentDenominatorsText, onChange: setTreatmentDenominatorsText }
   ];
+  const lower = analysis?.ci_lower;
+  const upper = analysis?.ci_upper;
+  const formatEstimate = lower != null && upper != null && lower !== upper
+    && formatResultNumber(lower) === formatResultNumber(upper)
+    ? String
+    : formatResultNumber;
+  const power = analysis?.power_achieved ?? null;
+  const compactPower = formatResultNumber(power);
+  const displayedPower = compactPower === "1" && power !== 1 ? String(power) : compactPower;
 
   return (
     <div className="card">
@@ -110,11 +124,20 @@ export default function RatioResultsSection({ onResultsAnalysisChange }: RatioRe
             <div style={{ display: "grid", gap: "6px" }}><strong>{analysis.verdict}</strong><span>{analysis.interpretation}</span></div>
           </div>
           <div style={{ display: "grid", gap: "var(--space-3)", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))" }}>
-            <div className="card"><strong>{t("results.ratioResults.results.effect")}</strong><div style={{ marginTop: "8px" }}>{analysis.observed_effect} <span className="muted">[{analysis.ci_lower}, {analysis.ci_upper}]</span></div></div>
-            <div className="card"><strong>{t("results.ratioResults.results.relativeEffect")}</strong><div style={{ marginTop: "8px" }}>{analysis.observed_effect_relative == null ? "—" : `${analysis.observed_effect_relative}%`}</div></div>
-            <div className="card"><strong>{t("results.ratioResults.results.pValue")}</strong><div style={{ marginTop: "8px" }}>{formatPValue(analysis.p_value)}</div></div>
-            <div className="card"><strong>{t("results.ratioResults.results.testStatistic")}</strong><div style={{ marginTop: "8px" }}>{analysis.test_statistic}</div></div>
-            <div className="card"><strong>{t("results.ratioResults.results.power")}</strong><div style={{ marginTop: "8px" }}>{analysis.power_achieved}</div></div>
+            <div className="card">
+              <strong>{t("results.ratioResults.results.effect")}</strong>
+              <div style={{ marginTop: "8px" }}>{formatEstimate(analysis.observed_effect)} <span className="muted">
+                {t("results.observedResults.cards.ciLabel", { percent: formatStat(analysis.ci_level * 100, 15) })}: [{formatEstimate(analysis.ci_lower)}, {formatEstimate(analysis.ci_upper)}]
+              </span></div>
+            </div>
+            <div className="card"><strong>{t("results.ratioResults.results.relativeEffect")}</strong><div style={{ marginTop: "8px" }}>{analysis.observed_effect_relative == null ? "—" : `${formatResultNumber(analysis.observed_effect_relative)}%`}</div></div>
+            <div className="card">
+              <strong>{t("results.ratioResults.results.pValue")}</strong>
+              <div style={{ marginTop: "8px" }}>{analysis.p_value == null || analysis.is_significant == null
+                ? "—" : formatPValueAtAlpha(analysis.p_value, alphaValue, analysis.is_significant)}</div>
+            </div>
+            <div className="card"><strong>{t("results.ratioResults.results.testStatistic")}</strong><div style={{ marginTop: "8px" }}>{formatResultNumber(analysis.test_statistic)}</div></div>
+            <div className="card"><strong>{t("results.ratioResults.results.power")}</strong><div style={{ marginTop: "8px" }}>{displayedPower}</div></div>
           </div>
         </div>
       ) : null}

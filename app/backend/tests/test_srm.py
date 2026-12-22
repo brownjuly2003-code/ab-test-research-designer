@@ -155,6 +155,38 @@ def test_srm_three_variants() -> None:
     assert response.json()["is_srm"] is False
 
 
+@pytest.mark.parametrize("fractions", [[0.333] * 3, [0.495] * 2, [0.505] * 2])
+def test_srm_check_normalizes_rounded_fractions(fractions: list[float]) -> None:
+    counts = [100] * len(fractions)
+    response = TestClient(create_app()).post(
+        "/api/v1/srm-check", json={"observed_counts": counts, "expected_fractions": fractions}
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["expected_counts"] == pytest.approx(counts, abs=1e-12)
+    assert data["chi_square"] == pytest.approx(0, abs=1e-25)
+    assert data["p_value"] == 1
+    assert data["is_srm"] is False
+
+
+def test_srm_check_preserves_small_expected_count() -> None:
+    response = TestClient(create_app()).post(
+        "/api/v1/srm-check",
+        json={"observed_counts": [0, 1], "expected_fractions": [0.00001, 0.99999]},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["expected_counts"] == [0.00001, 0.99999]
+
+
+@pytest.mark.parametrize("fractions", [[0, 1], [0.49, 0.499], [0.51, 0.501]])
+def test_srm_check_validates_expected_fractions(fractions: list[float]) -> None:
+    response = TestClient(create_app()).post(
+        "/api/v1/srm-check", json={"observed_counts": [1, 1], "expected_fractions": fractions}
+    )
+    assert response.status_code == 422
+
+
 def test_srm_fractions_must_sum_to_one() -> None:
     client = TestClient(create_app())
 

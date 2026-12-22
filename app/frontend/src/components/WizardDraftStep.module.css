@@ -67,6 +67,10 @@
   grid-column: 1 / -1;
 }
 
+.full bdi {
+  overflow-wrap: anywhere;
+}
+
 .filled :global(input),
 .filled :global(textarea),
 .filled :global(select) {

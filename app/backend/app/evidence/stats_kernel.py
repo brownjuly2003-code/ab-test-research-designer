@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import subprocess
+from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 from statistics import NormalDist
@@ -453,19 +454,13 @@ def _assert_oracle_parity(
     treatment = request.aggregates.treatment
     expected_control_rate = control.conversions / control.users
     expected_treatment_rate = treatment.conversions / treatment.users
-    expected_effect = expected_treatment_rate - expected_control_rate
-    pooled_rate = (
-        (control.conversions + treatment.conversions)
-        / (control.users + treatment.users)
+    # Keep the parity reference independent of rounding in the analyzer's arm rates.
+    expected_effect = float(
+        Fraction(treatment.conversions, treatment.users) - Fraction(control.conversions, control.users)
     )
-    standard_error = math.sqrt(
-        max(
-            pooled_rate
-            * (1.0 - pooled_rate)
-            * ((1.0 / control.users) + (1.0 / treatment.users)),
-            0.0,
-        )
-    )
+    total = control.users + treatment.users
+    successes = control.conversions + treatment.conversions
+    standard_error = math.sqrt(successes * (total - successes) / (total * control.users * treatment.users))
     expected_ci_lower, expected_ci_upper = newcombe_difference_interval(
         treatment.conversions,
         treatment.users,
@@ -591,15 +586,17 @@ class LegacyStatsKernelAdapter:
             raise StatsKernelParityError("legacy binary oracle returned an incompatible result")
         _assert_oracle_parity(oracle, request)
 
+        # ABX 0.1 records legacy display precision, including rounding in percentage
+        # points before converting to proportions. The interactive API retains precision.
         estimate = StatsKernelEstimate(
-            point_estimate=oracle.observed_effect / 100.0,
-            control_rate=oracle.control_rate / 100.0,
-            treatment_rate=oracle.treatment_rate / 100.0,
+            point_estimate=round(oracle.observed_effect, 4) / 100.0,
+            control_rate=round(oracle.control_rate, 4) / 100.0,
+            treatment_rate=round(oracle.treatment_rate, 4) / 100.0,
             uncertainty=StatsKernelUncertainty(
-                level=oracle.ci_level,
-                lower=oracle.ci_lower / 100.0,
-                upper=oracle.ci_upper / 100.0,
-                p_value=oracle.p_value,
+                level=round(oracle.ci_level, 4),
+                lower=round(oracle.ci_lower, 4) / 100.0,
+                upper=round(oracle.ci_upper, 4) / 100.0,
+                p_value=round(oracle.p_value, 6),
             ),
             sample_size=StatsKernelSampleSize(
                 total=control.users + treatment.users,
@@ -616,9 +613,9 @@ class LegacyStatsKernelAdapter:
             ),
         )
         diagnostics = StatsKernelDiagnostics(
-            test_statistic=oracle.test_statistic,
+            test_statistic=round(oracle.test_statistic, 4),
             is_significant=oracle.is_significant,
-            power_achieved=oracle.power_achieved,
+            power_achieved=round(oracle.power_achieved, 3),
         )
         lineage = StatsKernelLineage(
             kernel_version=self._build.kernel_version,

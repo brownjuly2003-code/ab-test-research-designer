@@ -28,8 +28,10 @@ from app.backend.app.evidence.decisions import (
 )
 from app.backend.app.evidence.runs import CompletedEvidenceRun
 from app.backend.app.http_runtime import Principal
-from app.backend.app.main import create_app
-from app.backend.tests.evidence_run_fixtures import completed_asos_run
+from app.backend.tests.evidence_run_fixtures import (
+    completed_asos_run,
+    create_workbench_app,
+)
 from app.backend.tests.test_persisted_workbench_routes import (
     _blocked_asos_run,
     _MemoryEvidenceRunStore,
@@ -66,15 +68,9 @@ def _serve(
     runs: tuple[CompletedEvidenceRun, ...],
 ) -> Iterator[tuple[FastAPI, TestClient]]:
     database_path = tmp_path / "workbench-auth.sqlite3"
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("AB_DB_PATH", str(database_path))
-    monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
-    for name in ("AB_API_TOKEN", "AB_READONLY_API_TOKEN", "AB_ADMIN_TOKEN"):
-        monkeypatch.delenv(name, raising=False)
-    get_settings.cache_clear()
     for run in runs:
         _persist_fixture(database_path, tmp_path / ".trialmark" / "artifacts", run)
-    app = create_app()
+    app = create_workbench_app(monkeypatch, database_path)
     try:
         with TestClient(app) as client:
             yield app, client

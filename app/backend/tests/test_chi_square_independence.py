@@ -7,12 +7,13 @@ an independent recomputation of the chi-square from the definition (no scipy); t
 the perfect-independence and strong-association extremes; the low-expected-count (Cochran) warning;
 monotonicity of the p-value as the table is scaled up; every degenerate guard (too few rows/columns,
 ragged shape, negative counts, empty row/column, zero total, over the cap, bad alpha); a Monte-Carlo
-proof of type-I control under the independence null; and the service + HTTP layer (rounding,
+proof of type-I control under the independence null; and the service + HTTP layer (precision,
 localization, 400 on a degenerate table, 422 on a malformed one).
 """
 
 import math
 import random
+from decimal import Decimal, localcontext
 
 import pytest
 from fastapi.testclient import TestClient
@@ -84,12 +85,42 @@ def test_transpose_invariance() -> None:
     assert a["cramers_v"] == pytest.approx(b["cramers_v"], rel=1e-12)
 
 
-def test_perfect_independence_is_zero() -> None:
-    result = chi_square_independence_test([[25, 25], [25, 25]])
-    assert result["chi_square"] == pytest.approx(0.0, abs=1e-12)
-    assert result["p_value"] == pytest.approx(1.0, abs=1e-12)
-    assert result["cramers_v"] == pytest.approx(0.0, abs=1e-12)
+@pytest.mark.parametrize("test", [chi_square_independence_test, g_test_independence])
+def test_perfect_independence_is_zero(test) -> None:
+    result = test([[12, 18, 30], [20, 30, 50]])
+    assert result["chi_square"] == 0
+    assert result["p_value"] == 1
+    assert result["cramers_v"] == 0
     assert result["is_significant"] is False
+
+
+def _decimal_g(table: list[list[int]]) -> float:
+    # Evaluate the original signed log-likelihood sum with enough guard digits for cancellation.
+    with localcontext() as context:
+        context.prec = 65
+        total = sum(map(sum, table))
+        column_totals = list(map(sum, zip(*table, strict=True)))
+        statistic = Decimal(0)
+        for row in table:
+            for observed, column_total in zip(row, column_totals, strict=True):
+                if observed:
+                    ratio = Decimal(observed * total) / (sum(row) * column_total)
+                    statistic += observed * ratio.ln()
+        return float(2 * statistic)
+
+
+@pytest.mark.parametrize("test", [chi_square_independence_test, g_test_independence])
+@pytest.mark.parametrize("n", [99_999, 1_000_000])
+def test_nearly_independent_counts(test, n) -> None:
+    table = [[n, n + 1], [n + 1, n + 2]]
+    total = 4 * n + 4
+    # For this 2x2 table ad - bc = -1, and the row and column margins coincide.
+    pearson = total / ((2 * n + 1) * (2 * n + 3)) ** 2
+    expected = pearson if test is chi_square_independence_test else _decimal_g(table)
+    result = test(table)
+    assert result["chi_square"] == pytest.approx(expected, rel=1e-13, abs=0)
+    assert result["cramers_v"] == pytest.approx(math.sqrt(pearson / total), rel=1e-13, abs=0)
+    assert result["p_value"] == pytest.approx(math.erfc(math.sqrt(expected / 2)), rel=0, abs=1e-15)
 
 
 def test_strong_association_cramers_v_near_one() -> None:
@@ -204,7 +235,7 @@ def test_type_one_error_is_controlled_under_independence() -> None:
 # --- service layer ---------------------------------------------------------------------------
 
 
-def test_service_rounds_and_sets_verdict() -> None:
+def test_service_preserves_estimates_and_sets_verdict() -> None:
     response = analyze_categorical_results(
         CategoricalResultsRequest(table=[[10, 20, 30], [30, 20, 10]])
     )
@@ -216,7 +247,7 @@ def test_service_rounds_and_sets_verdict() -> None:
     assert "Cramér's V" in response.interpretation
     # For two degrees of freedom the survival function is exp(-chi_square / 2).
     assert response.p_value == pytest.approx(math.exp(-10), abs=1e-11)
-    assert response.cramers_v == pytest.approx(0.4082, abs=1e-4)
+    assert response.cramers_v == pytest.approx(math.sqrt(20 / 120), rel=1e-14)
 
 
 def test_service_degenerate_raises_value_error() -> None:
@@ -225,6 +256,39 @@ def test_service_degenerate_raises_value_error() -> None:
 
 
 # --- HTTP endpoint ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("method", ["chi_square", "g_test"])
+def test_endpoint_preserves_nearly_independent_results(method) -> None:
+    table = [[99_999, 100_000], [100_000, 100_001]]
+    response = TestClient(create_app()).post(
+        "/api/v1/results/categorical", json={"table": table, "test_type": method},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    pearson = 400_000 / (199_999 * 200_001) ** 2
+    expected = pearson if method == "chi_square" else _decimal_g(table)
+    expected_v = math.sqrt(pearson / 400_000)
+    assert body["chi_square"] == pytest.approx(expected, rel=1e-13, abs=0)
+    assert body["cramers_v"] == pytest.approx(expected_v, rel=1e-13, abs=0)
+    statistic = body["interpretation"].split(" on ")[0].split()[-1]
+    effect = body["interpretation"].split("Cramér's V ")[1].split()[0]
+    assert float(statistic) == pytest.approx(expected, rel=1e-4, abs=0)
+    assert float(effect) == pytest.approx(expected_v, rel=1e-4, abs=0)
+
+
+@pytest.mark.parametrize("method", ["chi_square", "g_test"])
+@pytest.mark.parametrize("last_cell", [198_006, 198_005, 198_004])
+def test_endpoint_expected_count_at_warning_threshold(method, last_cell) -> None:
+    table = [[5, 995], [995, last_cell]]
+    expected = 1_000**2 / sum(map(sum, table))
+    response = TestClient(create_app()).post(
+        "/api/v1/results/categorical", json={"table": table, "test_type": method},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["min_expected_count"] == pytest.approx(expected, rel=1e-14)
+    assert body["low_expected_warning"] is (expected < 5)
 
 
 @pytest.mark.parametrize(
@@ -415,7 +479,7 @@ def test_endpoint_g_test_returns_g_statistic() -> None:
     assert body["test_type"] == "g_test"
     assert body["chi_square"] == pytest.approx(3.9620, abs=1e-4)
     assert body["p_value"] == pytest.approx(0.411175, abs=1e-6)
-    assert body["cramers_v"] == 0.1054
+    assert body["cramers_v"] == pytest.approx(0.10543391824413582, rel=1e-14)
 
 
 def test_endpoint_g_test_localizes_via_accept_language() -> None:

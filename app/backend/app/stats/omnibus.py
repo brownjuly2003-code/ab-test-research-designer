@@ -42,9 +42,12 @@ Welch statistic and denominator df are cross-checked against ``statsmodels.stats
 """
 
 import math
-from statistics import mean, median
+from decimal import Context, Decimal, localcontext
+from fractions import Fraction
+from statistics import mean
 from typing import Any
 
+from app.backend.app.stats.resampling import common_integer_units
 from app.backend.app.stats.srm import chi_square_sf
 from app.backend.app.stats.student_t import f_sf
 
@@ -71,6 +74,18 @@ def _validate_groups(groups: list[list[float]]) -> None:
         raise ValueError("omnibus values must be finite")
 
 
+def _group_moments(group: list[float]) -> tuple[Fraction, Decimal]:
+    """Accumulate the mean and sample variance exactly before dividing in measurement units."""
+    values, unit_denominator = common_integer_units(group)
+    n = len(values)
+    total = sum(values)
+    centered_sum = n * sum(value * value for value in values) - total * total
+    return (
+        Fraction(total, n * unit_denominator),
+        Decimal(centered_sum) / (n * (n - 1) * unit_denominator**2),
+    )
+
+
 def welch_anova_test(groups: list[list[float]], alpha: float = 0.05) -> dict[str, Any] | None:
     """Welch's heteroscedastic one-way ANOVA across ``k >= 2`` groups.
 
@@ -91,39 +106,37 @@ def welch_anova_test(groups: list[list[float]], alpha: float = 0.05) -> dict[str
         # A group of one has no within-group variance estimate: Welch's weights are undefined.
         return None
 
-    means = [mean(group) for group in groups]
-    variances = [
-        sum((value - means[i]) ** 2 for value in groups[i]) / (sizes[i] - 1) for i in range(k)
-    ]
-    if any(variance == 0 for variance in variances):
-        # Zero within-group variance ⇒ weight n_i/s_i² is infinite; the Welch statistic is undefined.
-        return None
+    total_n = sum(sizes)
+    # The variances and their reciprocals may both exceed float range in a single experiment.
+    # Use wide exponents only for the per-group summaries and the Welch reductions.
+    with localcontext(Context(prec=40)):
+        means, variances = zip(*(_group_moments(group) for group in groups), strict=True)
+        if not all(variances):
+            return None
+        weights = [sizes[i] / variances[i] for i in range(k)]
+        weight_total = sum(weights)
+        # Subtract the most precise arm's mean before conversion, retaining small contrasts
+        # even when all the reported means round to the same float.
+        reference = means[weights.index(max(weights))]
+        differences = [m - reference for m in means]
+        offsets = [Decimal(d.numerator) / d.denominator for d in differences]
+        weighted_center = sum(weights[i] * offsets[i] for i in range(k)) / weight_total
+        numerator = sum(weights[i] * (offsets[i] - weighted_center) ** 2 for i in range(k)) / (k - 1)
+        spread = sum((1 - w / weight_total) ** 2 / (n - 1) for w, n in zip(weights, sizes, strict=True))
+        f_statistic = float(numerator / (1 + 2 * (k - 2) * spread / (k**2 - 1)))
+        df_denominator = float((k**2 - 1) / (3 * spread))
 
-    weights = [sizes[i] / variances[i] for i in range(k)]
-    weight_total = sum(weights)
-    weighted_grand_mean = sum(weights[i] * means[i] for i in range(k)) / weight_total
-    numerator = sum(weights[i] * (means[i] - weighted_grand_mean) ** 2 for i in range(k)) / (k - 1)
-    # S = Σ (1 − w_i/W)² / (n_i − 1) is strictly positive for k >= 2 (each (1 − w_i/W)² > 0), so the
-    # denominator adjustment and df₂ never divide by zero.
-    spread = sum((1 - weights[i] / weight_total) ** 2 / (sizes[i] - 1) for i in range(k))
-    f_statistic = numerator / (1 + (2 * (k - 2) / (k**2 - 1)) * spread)
+        grand_center = sum(sizes[i] * offsets[i] for i in range(k)) / total_n
+        ss_between = sum(sizes[i] * (offsets[i] - grand_center) ** 2 for i in range(k))
+        ss_within = sum((sizes[i] - 1) * variances[i] for i in range(k))
+        eta_squared = float(ss_between / (ss_within + ss_between))
+        stds = [float(variance.sqrt()) for variance in variances]
+    if not all(map(math.isfinite, stds)):
+        raise ValueError("Welch group standard deviation exceeds the finite numeric range")
     df_numerator = k - 1
-    df_denominator = (k**2 - 1) / (3 * spread)
     p_value = _bounded_probability(f_sf(f_statistic, df_numerator, df_denominator))
-
-    # Descriptive η² = SS_between / SS_total on the raw (unweighted) data: the share of total variance
-    # explained by group membership. Independent of the Welch weighting, so it reads as a plain
-    # effect-size magnitude. SS_total > 0 here: zero total variance would require every within-group
-    # variance to be zero, already returned None above.
-    all_values = [value for group in groups for value in group]
-    total_n = len(all_values)
-    grand_mean = mean(all_values)
-    ss_between = sum(sizes[i] * (means[i] - grand_mean) ** 2 for i in range(k))
-    ss_total = sum((value - grand_mean) ** 2 for value in all_values)
-    eta_squared = ss_between / ss_total if ss_total > 0 else 0.0
-
     group_summaries = [
-        {"n": sizes[i], "mean": means[i], "std": math.sqrt(variances[i])} for i in range(k)
+        {"n": sizes[i], "mean": float(means[i]), "std": stds[i]} for i in range(k)
     ]
 
     return {
@@ -140,23 +153,30 @@ def welch_anova_test(groups: list[list[float]], alpha: float = 0.05) -> dict[str
     }
 
 
-def _midranks(values: list[float]) -> tuple[list[float], float]:
-    """Average (mid)ranks of ``values`` plus the tie term ``Σ(t_j³ − t_j)`` used by the H correction."""
+def _doubled_midranks(values: list[float]) -> tuple[list[int], int]:
+    """Twice each midrank (an integer), plus the tie term Σ(t_j³ − t_j)."""
     order = sorted(range(len(values)), key=lambda index: values[index])
-    ranks = [0.0] * len(values)
-    tie_term = 0.0
+    ranks = [0] * len(values)
+    tie_term = 0
     position = 0
     while position < len(order):
         end = position
         while end < len(order) and values[order[end]] == values[order[position]]:
             end += 1
-        average_rank = (position + 1 + end) / 2.0
+        doubled_rank = position + 1 + end
         for slot in range(position, end):
-            ranks[order[slot]] = average_rank
+            ranks[order[slot]] = doubled_rank
         block = end - position
         tie_term += block**3 - block
         position = end
     return ranks, tie_term
+
+
+def _median(group: list[float]) -> float:
+    ordered = sorted(group)
+    middle = len(ordered) // 2
+    # mean() sums the two middle values exactly, including at the limits of float range.
+    return mean(ordered[(len(ordered) - 1) // 2:middle + 1])
 
 
 def kruskal_wallis_test(groups: list[list[float]], alpha: float = 0.05) -> dict[str, Any] | None:
@@ -179,39 +199,38 @@ def kruskal_wallis_test(groups: list[list[float]], alpha: float = 0.05) -> dict[
     if total_n < 2 or total_n**3 - total_n == 0:
         return None
 
-    ranks, tie_term = _midranks(all_values)
-    correction = 1 - tie_term / (total_n**3 - total_n)
-    if correction <= 0:
+    doubled_ranks, tie_term = _doubled_midranks(all_values)
+    total_rank_ss = Fraction(total_n**3 - total_n - tie_term, 12)
+    if not total_rank_ss:
         # Every value is tied: no rank information, H is undefined.
         return None
 
-    rank_sums: list[float] = []
+    between_rank_ss = Fraction()
     mean_ranks: list[float] = []
     offset = 0
     for size in sizes:
-        rank_sum = sum(ranks[offset + j] for j in range(size))
-        rank_sums.append(rank_sum)
-        mean_ranks.append(rank_sum / size)
+        doubled_sum = sum(doubled_ranks[offset:offset + size])
+        mean_ranks.append(doubled_sum / (2 * size))
+        # The pooled mean rank is (N+1)/2. Center before squaring so identical
+        # mean ranks contribute zero and fully separated tied groups give ε² = 1.
+        centered_sum = doubled_sum - size * (total_n + 1)
+        between_rank_ss += Fraction(centered_sum**2, 4 * size)
         offset += size
 
-    h_raw = 12.0 / (total_n * (total_n + 1)) * sum(
-        rank_sums[i] ** 2 / sizes[i] for i in range(k)
-    ) - 3 * (total_n + 1)
-    h_statistic = h_raw / correction
+    epsilon_squared = between_rank_ss / total_rank_ss
+    h_statistic = float((total_n - 1) * epsilon_squared)
     df = k - 1
     p_value = _bounded_probability(chi_square_sf(h_statistic, df))
-    # ε² = H / (N − 1) ∈ [0, 1] — the rank analogue of η² (Tomczak & Tomczak 2014).
-    epsilon_squared = h_statistic / (total_n - 1)
 
     group_summaries = [
-        {"n": sizes[i], "median": median(groups[i]), "mean_rank": mean_ranks[i]} for i in range(k)
+        {"n": sizes[i], "median": _median(groups[i]), "mean_rank": mean_ranks[i]} for i in range(k)
     ]
 
     return {
         "test_statistic": h_statistic,
         "df_numerator": float(df),
         "p_value": p_value,
-        "effect_size": epsilon_squared,
+        "effect_size": float(epsilon_squared),
         "num_groups": k,
         "n_total": total_n,
         "group_summaries": group_summaries,

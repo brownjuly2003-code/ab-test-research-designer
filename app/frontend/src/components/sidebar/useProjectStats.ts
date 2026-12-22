@@ -29,16 +29,7 @@ export function useProjectStats() {
     if (!metricType) {
       return t("sidebarPanel.common.unknownMetric");
     }
-    if (metricType === "binary") {
-      return t("projectListFilters.metricType.binary");
-    }
-    if (metricType === "continuous") {
-      return t("projectListFilters.metricType.continuous");
-    }
-    if (metricType === "ratio") {
-      return t("projectListFilters.metricType.ratio");
-    }
-    return metricType;
+    return t(`projectListFilters.metricType.${metricType}`, { defaultValue: metricType });
   };
 
   const translateRevisionSource = (source: string) =>

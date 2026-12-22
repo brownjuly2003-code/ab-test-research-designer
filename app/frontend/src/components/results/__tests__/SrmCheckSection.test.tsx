@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import SrmCheckSection from "../SrmCheckSection";
 import { changeValue, click, findButton, flushEffects, renderIntoDocument } from "../../../test/dom";
+import { isSrmCheckResult } from "../experimentResultValidation";
 import { buildAnalysisResult, pendingResponse, resetResultsStores, seedResultsStores } from "./resultsTestUtils";
 
 const balanced = {
@@ -138,21 +139,71 @@ describe("SrmCheckSection", () => {
   });
 
   it.each([
-    { counts: [702, 584], expected: 643, chiSquare: 10.8274, detected: false },
-    { counts: [772, 648], expected: 710, chiSquare: 10.8282, detected: true }
-  ])("keeps the backend decision ($detected) when the p-value rounds to 0.001", async ({ counts, expected, chiSquare, detected }) => {
+    { counts: [702, 584], expected: 643, chiSquare: 10.8274, detected: false, p: 0.001, label: "≥ 0.001" },
+    { counts: [772, 648], expected: 710, chiSquare: 10.8282, detected: true, p: 0.001, label: "< 0.001" },
+    { counts: [702, 584], expected: 643, chiSquare: 10.82737169517885, detected: false, p: 0.001000105040419702, label: "= 0.001000105040419702" },
+    { counts: [772, 648], expected: 710, chiSquare: 10.828169014084507, detected: true, p: 0.0009996744621035905, label: "< 0.001" }
+  ])("shows p $label for a p-value of $p with detected=$detected", async ({ counts, expected, chiSquare, detected, p, label }) => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({
-      is_srm: detected, chi_square: chiSquare, p_value: 0.001, expected_counts: [expected, expected], observed_counts: counts,
-      verdict: "Decision before rounding"
+      is_srm: detected, chi_square: chiSquare, p_value: p, expected_counts: [expected, expected], observed_counts: counts,
+      verdict: "Decision at threshold"
     })));
     const view = await renderIntoDocument(<SrmCheckSection />);
     try {
       await enterCounts(view.container, ...counts);
       await click(findButton(view.container, "Check for SRM"));
       expect(view.container.querySelector(".callout strong")?.textContent).toBe(detected ? "SRM detected" : "No SRM detected");
+      expect(view.container.textContent).toContain(`, p ${label}`);
     } finally {
       await view.unmount();
     }
+  });
+
+  it("shows a tiny positive expected count alongside the observed counts", async () => {
+    const plan = buildAnalysisResult();
+    plan.report.experiment_design.traffic_split = [99.99999999, 0.00000001];
+    seedResultsStores({ analysis: plan });
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      is_srm: true, chi_square: 99999998.01, p_value: 0, expected_counts: [99.99999999, 1e-8], observed_counts: [99, 1],
+      verdict: "Sample-ratio mismatch detected."
+    })));
+    const view = await renderIntoDocument(<SrmCheckSection />);
+    try {
+      await enterCounts(view.container, 99, 1);
+      await click(findButton(view.container, "Check for SRM"));
+      expect(view.container.textContent).toContain("Expected: [100, 1e-8] | Observed: [99, 1]");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("validates expected counts against normalized request fractions", () => {
+    const request = { observed_counts: [50, 50], expected_fractions: [0.4975, 0.4975] };
+
+    expect(isSrmCheckResult(balanced, request)).toBe(true);
+    expect(isSrmCheckResult({ ...balanced, expected_counts: [49.75, 49.75] }, request)).toBe(false);
+  });
+
+  it("preserves fractional expected counts for an odd sample size", async () => {
+    const counts = [306, 393];
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      is_srm: true, chi_square: 10.82832618025751, p_value: 0.0009995896093451348,
+      expected_counts: [349.5, 349.5], observed_counts: counts, verdict: "Sample-ratio mismatch detected."
+    })));
+    const view = await renderIntoDocument(<SrmCheckSection />);
+    try {
+      await enterCounts(view.container, ...counts);
+      await click(findButton(view.container, "Check for SRM"));
+      expect(view.container.textContent).toContain("Expected: [349.5, 349.5] | Observed: [306, 393]");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("rejects mismatched expected counts that have more than legacy precision", () => {
+    const request = { observed_counts: [50, 50], expected_fractions: [0.5, 0.5] };
+
+    expect(isSrmCheckResult({ ...balanced, expected_counts: [50.01, 49.99] }, request)).toBe(false);
   });
 
   it("keeps the check unavailable when a saved design omits the traffic split", async () => {

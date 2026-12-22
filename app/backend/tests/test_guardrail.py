@@ -7,6 +7,7 @@ the harm is signed by direction, the breach decision and the one-sided p-value n
 a Monte-Carlo run under the null keeps the breach rate at the one-sided α (no false alarms).
 """
 
+import math
 import random
 import sys
 from pathlib import Path
@@ -147,6 +148,41 @@ def test_breach_flag_matches_pvalue_and_bound(effect: float, variance: float, ma
     assert result is not None
     assert result["is_breached"] == (result["p_value"] < alpha)
     assert result["is_breached"] == (result["harm_lower_bound"] > margin)
+
+
+@pytest.mark.parametrize(("effect", "direction", "margin"), [
+    (1.75, guardrail.INCREASE_IS_BAD, 0.0),
+    (-2.0, guardrail.DECREASE_IS_BAD, 1.0),
+])
+def test_guardrail_at_adjacent_significance_levels(effect: float, direction: str, margin: float) -> None:
+    p = math.erfc((abs(effect) - margin) / math.sqrt(2)) / 2
+    for alpha in (math.nextafter(p, 0), p, math.nextafter(p, 1)):
+        result = guardrail.evaluate_guardrail(effect, 1.0, direction=direction, margin=margin, alpha=alpha)
+        assert result is not None
+        assert result["p_value"] == p
+        assert result["is_breached"] == (p < alpha)
+        assert result["status"] == ("breached" if p < alpha else "warning")
+        lower = result["harm_lower_bound"]
+        assert (lower > margin) == (p < alpha)
+        assert (lower == margin) == (p == alpha)
+
+
+@pytest.mark.parametrize(("alpha", "critical"), [
+    (1e-20, 9.262340089798408),
+    (math.ulp(0.0), 38.467405617144344),
+])
+def test_guardrail_extreme_one_sided_quantile(alpha: float, critical: float) -> None:
+    result = guardrail.evaluate_guardrail(9.0, 1.0, direction=guardrail.INCREASE_IS_BAD, alpha=alpha)
+    assert result is not None
+    assert result["harm_lower_bound"] == pytest.approx(9.0 - critical, abs=1e-13, rel=0)
+    assert result["status"] == "warning"
+
+
+@pytest.mark.parametrize(("z", "reference"), [(37.5, 4.605353009581955e-308), (38.48, math.ulp(0.0)), (1e200, 0.0)])
+def test_guardrail_extreme_tail_probability(z: float, reference: float) -> None:
+    result = guardrail.evaluate_guardrail(z, 1.0, direction=guardrail.INCREASE_IS_BAD)
+    assert result is not None
+    assert result["p_value"] == pytest.approx(reference, rel=2e-15, abs=0)
 
 
 def test_non_positive_variance_is_unevaluable() -> None:

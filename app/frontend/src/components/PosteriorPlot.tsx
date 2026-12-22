@@ -10,6 +10,8 @@ import {
   YAxis
 } from "recharts";
 
+import { formatSensitivityNumber } from "../lib/formatNumber";
+
 export interface PosteriorPlotProps {
   posteriorMean: number;
   posteriorStd: number;
@@ -35,9 +37,10 @@ const tooltipStyle: CSSProperties = {
   minWidth: "220px"
 };
 
-function formatChartValue(value: number, metricType: "binary" | "continuous"): string {
-  const digits = metricType === "binary" ? 4 : Math.abs(value) >= 100 ? 0 : 2;
-  return value.toFixed(digits).replace(/\.?0+$/, "");
+function formatChartValue(value: number, metricType: "binary" | "continuous", posteriorStd: number): string {
+  const usualDigits = metricType === "binary" ? 4 : Math.abs(value) >= 100 ? 0 : 2;
+  const digits = Math.max(usualDigits, 2 - Math.ceil(Math.log10(posteriorStd)));
+  return digits > 15 ? formatSensitivityNumber(value) : String(Number(value.toFixed(digits)));
 }
 
 function formatDensity(value: number): string {
@@ -50,10 +53,6 @@ function formatDensity(value: number): string {
   }
 
   return value.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
-}
-
-function formatLevel(level: number): string {
-  return `${Number((level * 100).toFixed(2)).toString()}%`;
 }
 
 function normalPdf(x: number, mean: number, std: number): number {
@@ -86,8 +85,8 @@ function buildPosteriorData({
   priorMean,
   priorStd
 }: PosteriorPlotProps): PosteriorPoint[] {
-  const minX = posteriorMean - 4 * posteriorStd;
-  const maxX = posteriorMean + 4 * posteriorStd;
+  const minX = Math.min(posteriorMean - 4 * posteriorStd, credibilityInterval.lower);
+  const maxX = Math.max(posteriorMean + 4 * posteriorStd, credibilityInterval.upper);
   const step = (maxX - minX) / 199;
   const hasPrior = typeof priorMean === "number" && typeof priorStd === "number" && priorStd > 0;
 
@@ -124,14 +123,15 @@ function PosteriorTooltip({
 
   const density = payload[0]?.payload?.posterior ?? normalPdf(label, posteriorMean, posteriorStd);
   const cumulativeProbability = normalCdf(label, posteriorMean, posteriorStd);
+  const xLabel = formatChartValue(label, metricType, posteriorStd);
 
   return (
     <div style={tooltipStyle}>
       <div style={{ fontWeight: 700 }}>
-        x={formatChartValue(label, metricType)}
+        x={xLabel}
       </div>
       <div style={{ marginTop: "8px" }}>
-        P(theta &le; {formatChartValue(label, metricType)} | data) = {cumulativeProbability.toFixed(2)}
+        P(theta &le; {xLabel} | data) = {cumulativeProbability.toFixed(2)}
       </div>
       <div className="muted" style={{ marginTop: "6px" }}>
         density = {formatDensity(density)}
@@ -158,8 +158,8 @@ export default function PosteriorPlot({
     metricType
   });
   const ariaLabel =
-    `Bayesian posterior distribution with ${formatLevel(credibilityInterval.level)} credibility interval ` +
-    `from ${formatChartValue(credibilityInterval.lower, metricType)} to ${formatChartValue(credibilityInterval.upper, metricType)}`;
+    `Bayesian posterior distribution with ${formatSensitivityNumber(credibilityInterval.level, "percent")} credibility interval ` +
+    `from ${formatSensitivityNumber(credibilityInterval.lower)} to ${formatSensitivityNumber(credibilityInterval.upper)}`;
 
   return (
     <div role="img" aria-label={ariaLabel} style={{ height: 260, width: "100%" }}>
@@ -172,7 +172,7 @@ export default function PosteriorPlot({
             dataKey="x"
             type="number"
             domain={["dataMin", "dataMax"]}
-            tickFormatter={(value: number) => formatChartValue(value, metricType)}
+            tickFormatter={(value: number) => formatChartValue(value, metricType, sanitizedStd)}
             stroke="var(--color-text-secondary)"
           />
           <YAxis

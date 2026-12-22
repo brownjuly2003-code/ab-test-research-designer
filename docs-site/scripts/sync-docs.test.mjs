@@ -29,6 +29,14 @@ test('rewrites docs demo image links to public demo assets', () => {
   );
 });
 
+test('rewrites both the demo thumbnail and its video link', () => {
+  const markdown = '[![Watch demo](docs/demo/trialmark-workbench-demo.png)](docs/demo/trialmark-workbench-demo.mp4#t=5)';
+  const expected = `[![Watch demo](${SITE_BASE}/demo/trialmark-workbench-demo.png)](${SITE_BASE}/demo/trialmark-workbench-demo.mp4#t=5)`;
+
+  assert.equal(rewriteLinks(markdown, 'README.md'), expected);
+  assert.equal(rewriteLinks(expected, 'README.md'), expected);
+});
+
 test('rewrites root README and changelog links to guide pages', () => {
   assert.equal(
     rewriteLinks('[Readme](README.md) and [Changes](CHANGELOG.md)', 'docs/DEPLOY.md'),

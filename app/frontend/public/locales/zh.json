@@ -1,5 +1,11 @@
 {
   "app": {
+    "panelLoadFailed": "无法加载此部分。请检查网络连接并重新加载页面。",
+    "exportBeforeReload": "此标签页中的草稿可能无法恢复。请先导出草稿，再在浏览器中重新加载页面。",
+    "copyResultsBeforeReload": "重新加载前，请复制尚未保存的结果。导出的草稿不包含这些更改。",
+    "reloadPage": "重新加载页面",
+    "loadingProjects": "正在加载项目工具…",
+    "loadingResults": "正在加载结果…",
     "skipToMainContent": "跳至主要内容",
     "eyebrow": "本地实验计划员",
     "title": "A/B 实验研究设计器",
@@ -7,7 +13,8 @@
     "helpLink": "理论",
     "language": {
       "label": "语言",
-      "ariaLabel": "Language preference",
+      "ariaLabel": "选择语言",
+      "loadFailed": "无法加载所选语言，请重试。",
       "options": {
         "en": "英语",
         "ru": "俄语",
@@ -24,12 +31,12 @@
       "buttonAria": {
         "light": "浅色主题",
         "dark": "深色主题",
-        "system": "系统主题"
+        "system": "跟随系统主题"
       },
       "options": {
-        "light": "光",
-        "dark": "黑暗的",
-        "system": "汽车"
+        "light": "浅色",
+        "dark": "深色",
+        "system": "跟随系统"
       }
     },
     "preferences": {
@@ -45,6 +52,7 @@
         "tokenLabel": "API 密钥（仅限会话，从未保存）",
         "info": "您的密钥保留在浏览器会话存储中，并在您关闭此选项卡时被清除。",
         "useLocal": "使用本地代替",
+        "storageFailed": "无法更新此标签页的提供商设置。已暂停远程建议。请检查浏览器存储设置后重试。",
         "tokenRequiredFallback": "需要令牌 - 回到本地建议"
       }
     }
@@ -67,6 +75,10 @@
     }
   },
   "wizardReview": {
+    "harmIncrease": "上升有害",
+    "harmDecrease": "下降有害",
+    "binaryGuardrail": "{{name}}（二元指标，基准值 {{rate}}%，{{harm}}，容忍度 {{margin}}%）",
+    "continuousGuardrail": "{{name}}（连续指标，均值 {{mean}}，标准差 {{std}}，{{harm}}，容忍度 {{margin}}%）",
     "title": "审核输入",
     "savedProjectTitle": "查看已保存的项目",
     "newDraftTitle": "审查新草案",
@@ -173,6 +185,7 @@
         "long_test_possible": "可进行长时间测试",
         "holdout_fraction": "保留组比例",
         "mutually_exclusive_experiments": "互斥实验数量",
+        "n_looks": "计划分析次数（含最终分析）",
         "analysis_mode": "分析框架",
         "desired_precision": "目标精度",
         "credibility": "可信度水平"
@@ -242,7 +255,8 @@
     },
     "interimAnalyses": {
       "title": "中期分析",
-      "tooltip": "您计划在实验期间检查结果的次数。 1 保持标准固定水平测试。 2-5 启用具有早期停止边界的 O'Brien-Fleming 组顺序监控。",
+      "tooltip": "总次数包含最终分析。选择 1 表示仅在实验结束时分析，选择 2 至 20 表示使用 O’Brien–Fleming 停止界值进行序贯监测。",
+      "total": "{{total}} 次（含最终分析）",
       "options": {
         "1": "1 - 固定范围（无中期分析）",
         "2": "2 - 一场临时赛+决赛",
@@ -298,29 +312,52 @@
       "updateProject": "更新项目"
     },
     "validation": {
+      "invalidDraftFormat": "JSON 的结构或数据类型与实验格式不符。",
+      "invalidDraftJson": "草稿文件中存在 JSON 语法错误。",
       "projectNameRequired": "项目名称为必填项。",
       "changeDescriptionRequired": "需要更改说明。",
-      "trafficSplitPositive": "流量分割必须至少包含两个正权重。",
+      "trafficSplitPositive": "流量分配必须至少包含两个权重，且权重必须为正整数。",
       "trafficSplitLength": "流量分割长度必须与变体计数相匹配。",
-      "expectedDailyTrafficPositive": "预计每日流量必须大于 0。",
+      "expectedDailyTrafficPositive": "预计每日流量必须为正整数。",
       "audienceShareRange": "测试中的受众份额必须介于 0 和 1 之间。",
       "variantsCountRange": "变体计数必须是 2 到 10 之间的整数。",
       "primaryMetricRequired": "主要指标名称是必需的。",
       "binaryBaselineRange": "二进制基线值必须介于 0 和 1 之间。",
       "continuousBaselinePositive": "连续基线值必须大于 0。",
+      "ratioBaselinePositive": "比率指标的基线值必须大于 0。",
+      "countBaselinePositive": "计数指标的基线值必须大于 0。",
+      "exposurePerUserPositive": "每用户曝光量必须大于 0。",
       "mdePositive": "MDE % 必须大于 0。",
       "alphaRange": "Alpha 必须介于 0 和 1 之间。",
       "powerRange": "功率必须介于 0 和 1 之间。",
       "continuousStdPositive": "连续指标需要正的标准差。",
+      "ratioStdPositive": "比率指标的标准差必须大于 0。",
+      "numeratorName": "请输入分子指标名称，最多 100 个字符。",
+      "denominatorName": "请输入分母指标名称，最多 100 个字符。",
+      "distinctRatioMetrics": "分子和分母应使用不同的指标。",
+      "tostMarginPositive": "请输入大于 0 的 TOST 等效界值。",
+      "plannedTestMismatch": "请选择此指标支持的分析方法。",
+      "clusterSizeMin": "平均聚类大小不得小于 1。",
+      "iccRange": "组内相关系数 (ICC) 必须在 0 到 1 之间（含两端）。",
+      "mutuallyExclusiveMax": "互斥实验数量不能超过 100。",
       "cupedStdPositive": "CUPED 预实验标准差必须为正。",
       "cupedCorrelationRange": "CUPED 相关性必须介于 -1 和 1 之间。",
-      "desiredPrecisionPositive": "在贝叶斯模式下，所需精度必须大于 0。",
+      "desiredPrecisionPositive": "所需精度必须大于 0。",
+      "analysisMode": "请选择频率学派分析或贝叶斯分析。",
+      "lookCount": "请选择 1 至 20 次分析，包含最终分析。",
+      "sequentialAlpha": "序贯分析要求每次比较的 α 至少为 0.0001。",
+      "sequentialPowerMax": "序贯分析的统计功效不能超过 0.999999。",
+      "sequentialPowerMin": "序贯分析的统计功效必须大于每次比较的 α 的一半。",
       "credibilityRange": "可信度必须在 0.5 到 1 之间。",
       "guardrailsMax": "Guardrail 指标不能超过 3 项。",
       "guardrailNameRequired": "Guardrail 指标名称是必需的。",
+      "guardrailNameLength": "护栏指标名称不能超过 100 个字符。",
+      "guardrailMargin": "护栏指标的容忍度不得小于 0。",
+      "guardrailDirection": "请选择护栏指标的恶化方向。",
       "guardrailBinaryBaselineRange": "二进制护栏需要 0 到 100 之间的基线百分比。",
       "guardrailContinuousFields": "连续护栏需要基线均值和正标准差。",
       "guardrailMetricType": "护栏度量类型必须是二进制或连续。",
+      "primaryMetricType": "主要指标的类型必须为二元、连续、比率或计数。",
       "metricType": "度量类型必须是二进制或连续。",
       "holdoutFractionRange": "保留组比例必须介于 0 和 1 之间。",
       "mutuallyExclusiveMin": "互斥实验数量必须是不小于 1 的整数。"
@@ -340,6 +377,9 @@
       "import_project": "从工作区备份恢复"
     },
     "demos": {
+      "openFailed": "无法打开此演示项目。",
+      "showMore": "显示更多演示项目",
+      "unavailable": "无法加载演示项目。",
       "heading": "浏览在线演示项目",
       "subtitle": "预置实验附带已保存的分析——打开任意一个查看完整报告。",
       "analyzed": "已保存分析",
@@ -422,7 +462,7 @@
         "duration": "持续时间：{{value}} 天",
         "warnings": "警告：{{value}}",
         "powerCurvesTitle": "功率曲线",
-        "powerCurvesSubtitle": "每条线显示项目配置功率下 MDE 点上每个变体的样本大小。",
+        "powerCurvesSubtitle": "每条曲线显示在项目设定的统计功效下，不同最小可检测效应（MDE）所需的样本量。",
         "sensitivityTitle": "灵敏度网格",
         "sensitivitySubtitle": "MDE 和功率组合的每个项目持续时间矩阵，按无期中分析（固定样本量）计算。",
         "sensitivityUnavailable": "敏感性数据不可用。",
@@ -519,21 +559,24 @@
       "intervalHalfWidth": "间隔半宽。"
     },
     "sequentialDesign": {
+      "incomplete": "本次分析的提前停止界值数据不完整。",
       "unavailable": "当前分析未配置顺序边界。",
       "title": "组序贯设计（O'Brien-Fleming）",
       "adjustedSampleSize": "调整后的样本量：",
       "perVariant": "每个变体",
       "maximumLabel": "序贯设计最大值",
       "fixedHorizonCompanion": "按无期中分析（固定样本量）计算；上方的计划为序贯设计的最大值。",
-      "moreThanFixedHorizon": "超过固定的地平线",
+      "moreThanFixedHorizon": "比固定样本量设计多 {{percent}}",
       "columns": {
-        "look": "看",
-        "infoFraction": "信息分数",
-        "cumulativeAlphaSpent": "暨。 α消耗",
-        "zBoundary": "Z 边界",
-        "stopIf": "如果 |Z| 则停止≥"
+        "look": "分析序号",
+        "infoFraction": "信息比例",
+        "cumulativeAlphaSpent": "累计消耗的 α",
+        "lowerBoundary": "Z 下界",
+        "upperBoundary": "Z 上界"
       },
-      "footer": "如果观察到的绝对 Z 统计量跨越边界，请尽早停止任何计划的查看。否则继续下一步分析。"
+      "cumulativeSample": "累计样本量",
+      "chartLabel": "O’Brien-Fleming 序贯界值（{{looks}}）",
+      "footer": "在计划的期中分析时，如果观测到的 Z 值低于下界或高于上界，请提前停止试验。"
     },
     "srmCheck": {
       "title": "流量是否按计划分配？",
@@ -742,7 +785,7 @@
       "cards": {
         "perVariant": "每个变体",
         "sampleSizePerVariant": "样本量/变体",
-        "powerMeta": "{{power}}电源",
+        "powerMeta": "统计功效 {{power}}",
         "bonferroni": "邦费罗尼",
         "totalSample": "样本总数",
         "totalSampleSubtitle": "总样本量",
@@ -785,7 +828,11 @@
       },
       "sampleSizeBreakdown": {
         "title": "样本量细分",
-        "description": "每个变体的示例要求与配置的流量分配一起显示。"
+        "description": "显示各变体的流量占比。近似人数按这些比例分配计划总样本量。",
+        "average": "每个变体的平均人数",
+        "variant": "变体 {{index}}",
+        "share": "流量占比 {{share}}",
+        "users": "{{value}} 人"
       },
       "calculationSummary": {
         "title": "计算总结",
@@ -794,6 +841,7 @@
         "mdePct": "MDE %",
         "mdeAbsolute": "MDE绝对",
         "alpha": "阿尔法",
+        "adjustedAlpha": "校正后的 α",
         "power": "力量"
       },
       "assumptions": {
@@ -818,15 +866,14 @@
       }
     },
     "panel": {
-      "sensitivityUnavailableHistorical": "历史快照不支持敏感性分析。",
+      "sensitivityUnavailableHistorical": "本次运行保存的数据不足，无法进行敏感性分析。",
       "sensitivityUnavailableCurrentDraft": "当前草案无法进行敏感性分析。",
       "sensitivityUnavailable": "无法进行敏感性分析。",
       "sensitivityUnavailableForConfiguration": "此配置无法进行敏感性分析。",
       "backendReadOnly": "后端以只读模式运行。",
       "runAnalysisBeforeExportingReport": "在导出报告之前运行分析。",
-      "saveProjectBeforePdf": "在导出 PDF. 之前保存项目并保留分析快照",
+      "saveSnapshotBeforeExport": "请先保存本次分析的快照，再导出 PDF、CSV 或 Excel 文件。",
       "runAnalysisBeforeExportingProjectData": "在导出项目数据之前运行分析。",
-      "saveProjectBeforeProjectData": "导出 CSV 或 Excel 数据之前保存项目。",
       "runAnalysisBeforeStandaloneExport": "在导出完整报告之前运行分析。",
       "standaloneExportFailed": "完整报告导出失败。",
       "savedSnapshot": "保存的快照",
@@ -877,19 +924,13 @@
         "manual": "手动的",
         "execution": "执行"
       },
-      "variantsCount_one": "{{count}} 变体",
-      "variantsCount_other": "{{count}} 变体",
-      "cellsCount_one": "{{count}}电池",
-      "cellsCount_other": "{{count}} 细胞",
-      "looksCount_one": "{{count}} 外观",
-      "looksCount_other": "{{count}} 外观",
-      "warningsCount_one": "{{count}} 警告",
-      "warningsCount_other": "{{count}} 警告",
-      "metricsCount_one": "{{count}} 公制",
-      "metricsCount_other": "{{count}} 指标",
-      "itemsCount_one": "{{count}} 项目",
-      "itemsCount_other": "{{count}} 项目",
-      "credibilityInterval": "{{percent}}%区间",
+      "variantsCount": "{{count}} 个变体",
+      "cellsCount": "{{count}} 个单元格",
+      "looksCount": "{{count}} 次分析",
+      "warningsCount": "{{count}} 条警告",
+      "metricsCount": "{{count}} 个指标",
+      "itemsCount": "{{count}} 项",
+      "credibilityInterval": "{{percent}}区间",
       "noAnalysisYet": "还没有分析。完成向导并首先运行确定性后端流程。",
       "stages": {
         "tocLabel": "结果板块",
@@ -965,6 +1006,11 @@
       "srmOk": "均衡",
       "srmDetected": "失衡",
       "srmInsufficient": "数据不足",
+      "srmExplanation": {
+        "ok": "流量分配符合计划。",
+        "srm_detected": "流量分配偏离计划（p < 0.001）。请先检查分组和事件记录，再判断结果是否可信。",
+        "insufficient_data": "曝光次数不足，暂时无法检查流量分配。"
+      },
       "comparisonTitle": "{{treatment}} 对比 {{control}}",
       "comparisonPending": "数据尚不足以进行检验。",
       "armExposures": "{{exposed}} 次曝光 · {{converted}} 次转化",
@@ -1330,8 +1376,14 @@
     "title": "图表不可用",
     "description": "渲染失败。原始数据如下所示，以供检查。"
   },
+  "backendAccess": {
+    "checking": "正在检查写入权限。可以继续编辑草稿。",
+    "unavailable": "服务器不可用。状态检查和诊断恢复之前，写入操作仍将停用。",
+    "unconfirmed": "尚未确认服务器访问权限。请刷新诊断或输入当前浏览器会话的 API 令牌。",
+    "readOnly": "当前会话为只读模式。仍可使用计算工具、运行分析和导出报告。保存、导入工作区和更改项目需要具备写入权限的令牌。"
+  },
   "toastSystem": {
-    "dismissAriaLabel": "解雇吐司",
+    "dismissAriaLabel": "关闭通知",
     "close": "关闭"
   },
   "chartExport": {
@@ -1342,7 +1394,9 @@
     "png": "PNG",
     "errors": {
       "imageRenderFailed": "图表图像渲染失败。",
-      "canvasUnavailable": "Canvas 2D 上下文不可用。"
+      "canvasUnavailable": "Canvas 2D 上下文不可用。",
+      "chartUnavailable": "图表暂不可下载。",
+      "downloadFailed": "无法下载图表。请重试。"
     }
   },
   "inlineConfirmButton": {
@@ -1361,6 +1415,11 @@
       "importedDraftFrom": "从 {{fileName}} 导入草稿。保存以创建新的本地项目记录。",
       "restoredBrowserDraft": "恢复未保存的浏览器草稿。",
       "templateLoaded": "模板 {{templateName}} 已加载到向导中。",
+      "draftStorageUnavailable": "浏览器无法读取草稿，已关闭自动保存。请在离开此页面前导出更改。",
+      "draftWriteFailed": "浏览器无法保存草稿。请在离开此页面前导出更改。",
+      "draftCorrupt": "已保存的草稿包含无效的 JSON，无法恢复。请导入备份或重新开始。",
+      "retryAt": "请求过多。请在 {{time}} 重试。",
+      "serviceRetryAt": "服务暂时不可用。请在 {{time}} 重试。",
       "draftNotSavedStorageFull": "草稿未保存 - 浏览器存储空间已满。",
       "analysisCompletedGeneric": "分析已完成。下方展示了确定性结果和可选的 AI 建议。",
       "analysisCompletedUnsavedDraft": "已针对草稿更改完成分析。请保存项目以持久化此分析快照。",
@@ -1520,7 +1579,8 @@
     "common": {
       "notRecordedYet": "尚未记录",
       "unknownMetric": "未知指标",
-      "daysShort": "{{value}}d"
+      "refreshFailed": "刷新失败。当前显示的是上次加载的数据。",
+      "daysShort": "{{value}} 天"
     },
     "tabs": {
       "projects": "项目",
@@ -1554,7 +1614,13 @@
       "save": "保存令牌",
       "clear": "清除令牌",
       "configured": "令牌已配置",
-      "notStored": "没有存储令牌"
+      "notStored": "没有存储令牌",
+      "checking": "正在向服务器验证令牌…",
+      "unconfirmed": "令牌已保存在本次浏览器会话中。服务器尚未确认访问权限。",
+      "open": "服务器允许公开访问，无需会话令牌。",
+      "writer": "令牌已验证。本次会话具有写入权限。",
+      "readOnly": "令牌已验证。本次会话仅有读取权限。",
+      "cleared": "已清除本次浏览器会话中的令牌。"
     },
     "adminToken": {
       "title": "API 密钥管理令牌",
@@ -1568,6 +1634,12 @@
       "disabled": "管理员访问权限已禁用"
     },
     "workspaceBackup": {
+      "paused": "导入已暂停。",
+      "resume": "继续导入",
+      "cancel": "取消导入",
+      "validationUnconfirmed": "无法确认备份验证结果。未导入任何数据。",
+      "importUnconfirmed": "无法确认导入结果。请先检查项目列表再重试，以免重复导入。",
+      "accessChanged": "工作区导入已停止。请检查写入权限并重新选择文件。",
       "title": "工作区备份",
       "systemDescription": "导出或导入完整的 SQLite 工作区，包括保存的项目、历史记录、导出和修订。",
       "projectsDescription": "将整个工作区保存为文件，或从备份中恢复。",
@@ -1727,8 +1799,7 @@
       "summary": "显示 {{analysisTotal}} 分析运行的 {{analysisVisible}} 和 {{exportTotal}} 导出事件的 {{exportVisible}}。",
       "closeOpenedSnapshot": "关闭打开的快照",
       "analysisRunsTitle": "分析运行",
-      "warningsCount_one": "{{count}} 警告",
-      "warningsCount_other": "{{count}} 警告",
+      "warningsCount": "{{count}} 条警告",
       "aiAdvice": "人工智能建议",
       "opened": "已开通",
       "openSnapshot": "打开快照",
@@ -1833,6 +1904,8 @@
       "verifyingAdminToken": "正在验证 API 密钥管理的管理员令牌...",
       "adminTokenAccepted": "在此浏览器会话中接受用于 API 密钥管理的管理令牌。",
       "adminTokenVerificationFailed": "管理员令牌验证失败。",
+      "apiTokenStorageFailed": "无法更新当前浏览器会话的 API 令牌。",
+      "adminTokenStorageFailed": "无法更新当前浏览器会话的管理员令牌。",
       "adminTokenCleared": "从此浏览器会话中清除了管理令牌。"
     },
     "slackApp": {
@@ -1856,6 +1929,9 @@
     "error": "预览不可用",
     "sampleSizeTitle": "每个变体的样本量",
     "usersPerVariant": "用户 / 变体",
+    "averageUsersPerVariant": "平均每个变体的用户数",
+    "sampleSize": "样本量",
+    "users": "用户",
     "durationTitle": "预计时长",
     "durationMeta": "基于当前流量",
     "cupedTitle": "CUPED 样本量",

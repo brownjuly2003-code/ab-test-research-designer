@@ -48,6 +48,69 @@ def test_rate_ratio_accounts_for_unequal_exposure() -> None:
     assert result["rate_ratio"] == pytest.approx(0.5)
 
 
+@pytest.mark.parametrize("control_exposure,treatment_exposure", [(1.0, 1e20), (1e20, 1.0)])
+def test_exact_tail_with_extremely_unequal_exposures(control_exposure: float, treatment_exposure: float) -> None:
+    result = poisson_rate_test(1, control_exposure, 1, treatment_exposure)
+    assert result is not None
+    # Two events, one in the rare arm: only one and two rare-arm events are as unlikely.
+    rare_share = 1 / (1 + 10**20)
+    assert result["p_value"] == pytest.approx(rare_share * (2 - rare_share), rel=1e-13, abs=0)
+
+
+def test_rare_exposure_share_retains_a_representable_tail() -> None:
+    result = poisson_rate_test(1, 1e-125, 99, 1e198)
+    assert result is not None
+    # P(at least one rare event) = 100 * 10^-323 up to terms below binary64 range.
+    assert result["p_value"] == 1e-321
+
+
+@pytest.mark.parametrize("exposure", [1e-200, 1e308])
+def test_rescaling_exposure_preserves_poisson_inference(exposure: float) -> None:
+    result = poisson_rate_test(10, exposure, 25, exposure)
+    assert result is not None
+    expected_p = 2 * sum(math.comb(35, k) for k in range(11)) / 2**35
+    assert result["p_value"] == pytest.approx(expected_p, rel=1e-13)
+    assert result["rate_ratio"] == pytest.approx(2.5)
+    assert result["rate_difference"] * exposure == pytest.approx(15)
+    half_width = 1.959963984540054 * math.sqrt(35)
+    assert result["ci_lower"] * exposure == pytest.approx(15 - half_width)
+    assert result["ci_upper"] * exposure == pytest.approx(15 + half_width)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_proportional_decimal_exposures_have_no_rate_change(swap: bool) -> None:
+    # 1 / 0.07 and 3 / 0.21 are both exactly 100/7 events per exposure.
+    control, treatment = (1, 0.07), (3, 0.21)
+    if swap:
+        control, treatment = treatment, control
+    result = poisson_rate_test(*control, *treatment)
+    assert result is not None
+    assert result["control_rate"] == result["treatment_rate"] == 100 / 7
+    assert result["rate_difference"] == result["relative_effect"] == 0
+    assert result["rate_ratio"] == 1
+    assert result["ci_lower"] == -result["ci_upper"]
+
+
+@pytest.mark.parametrize("exponent", [-200, 0, 199])
+def test_close_exposures_keep_rate_difference_before_division(exponent: int) -> None:
+    # The control and treatment rates can round to the same float. The difference is
+    # (3 * 1.1 - 3.3000000000000003) / (1.1 * 3.3000000000000003) before scaling.
+    scale = 10.0**exponent
+    control = float(f"1.1e{exponent}")
+    treatment = float(f"3.3000000000000003e{exponent}")
+    result = poisson_rate_test(1, control, 3, treatment)
+    assert result is not None
+    assert result["rate_difference"] * scale == pytest.approx(-3e-16 / 3.63, rel=1e-14, abs=0)
+    assert result["relative_effect"] == pytest.approx(-3e-14 / 3.3, rel=1e-14, abs=0)
+    assert result["rate_ratio"] == math.nextafter(1.0, 0.0)
+
+
+def test_count_power_retains_both_tails_at_small_alpha() -> None:
+    result = poisson_rate_test(10, 100, 10, 100, alpha=1e-18)
+    assert result is not None
+    assert result["power_achieved"] == pytest.approx(1e-18, rel=1e-12, abs=0)
+
+
 def test_rate_ratio_undefined_when_control_has_no_events() -> None:
     result = poisson_rate_test(0, 100, 7, 100)
     assert result is not None
@@ -75,6 +138,13 @@ def test_equal_rates_not_significant() -> None:
     assert result["rate_ratio"] == pytest.approx(1.0)
     assert result["is_significant"] is False
     assert result["p_value"] > 0.5
+
+
+@pytest.mark.parametrize("events_per_arm", [1, 500_000])
+def test_exact_tail_includes_all_outcomes_at_the_mode(events_per_arm: int) -> None:
+    result = poisson_rate_test(events_per_arm, 1, events_per_arm, 1)
+    assert result is not None
+    assert result["p_value"] == 1.0
 
 
 def test_p_value_monotone_in_separation() -> None:
@@ -210,6 +280,44 @@ def test_sizing_event_budget_is_rate_scale_invariant() -> None:
     high = calculate_poisson_rate_sample_size(0.30, 20.0, 0.05, 0.80)
     assert low["expected_total_events"] == high["expected_total_events"]
     assert low["sample_size_per_variant"] > high["sample_size_per_variant"]
+
+
+@pytest.mark.parametrize(("mde_pct", "events"), [(1e-9, 3.13955189377103e23), (1e-14, 3.139551893739635e33)])
+def test_sizing_preserves_small_rate_changes(mde_pct: float, events: float) -> None:
+    # Conditional binomial planning formula evaluated with 100-digit decimal arithmetic.
+    plan = calculate_poisson_rate_sample_size(0.30, mde_pct, 0.05, 0.80)
+    assert plan["expected_total_events"] == pytest.approx(events, rel=2e-15)
+    assert plan["sample_size_per_variant"] == pytest.approx(events / (0.30 * (2 + mde_pct / 100)), rel=2e-15)
+
+
+def test_sizing_preserves_user_count_when_sum_of_rates_overflows() -> None:
+    plan = calculate_poisson_rate_sample_size(1e308, 20.0, 0.05, 0.80, exposure_per_user=1e-308)
+    assert plan["expected_total_events"] == 948
+    assert plan["required_exposure_per_variant"] == pytest.approx(948 / 2.2 / 1e308, rel=1e-15, abs=0)
+    assert plan["sample_size_per_variant"] == 431
+
+
+def test_sizing_keeps_a_user_when_exposure_ratio_underflows() -> None:
+    plan = calculate_poisson_rate_sample_size(1e200, 20.0, 0.05, 0.80, exposure_per_user=1e200)
+    assert plan["sample_size_per_variant"] == 1
+
+
+@pytest.mark.parametrize(("mde_pct", "power"), [(1e-13, 0.025), (20.0, 0.001)])
+def test_sizing_requires_at_least_one_event_at_low_power(mde_pct: float, power: float) -> None:
+    plan = calculate_poisson_rate_sample_size(1.0, mde_pct, 0.05, power)
+    assert plan["expected_total_events"] == 1
+    assert plan["sample_size_per_variant"] == 1
+
+
+@pytest.mark.parametrize(("baseline", "mde_pct", "exposure"), [
+    (0.30, 1e-160, 1.0),  # event count
+    (1e-308, 20.0, 1.0),  # exposure per variant
+    (0.30, 20.0, 1e-306),  # users per variant
+    (1e308, 200.0, 1.0),  # absolute MDE
+])
+def test_sizing_rejects_unrepresentable_plans(baseline: float, mde_pct: float, exposure: float) -> None:
+    with pytest.raises(ValueError, match="finite"):
+        calculate_poisson_rate_sample_size(baseline, mde_pct, 0.05, 0.80, exposure_per_user=exposure)
 
 
 def test_sizing_mde_monotonicity() -> None:

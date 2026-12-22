@@ -9,8 +9,8 @@ Hard budgets are raw (uncompressed) bytes of dist/assets/*.js:
 - entry chunk (index-*.js): 512 000 bytes
 - all chunks together:    1 150 000 bytes
 
-Reporting (non-failing) includes per-chunk raw sizes and total gzip size so
-reviews can see headroom and transfer weight without raising the hard ceiling.
+Reporting (non-failing) includes per-chunk sizes, total gzip size, and the raw
+and gzip sizes of initial JS files declared by index.html.
 Raising ENTRY_CHUNK_BUDGET_BYTES or TOTAL_JS_BUDGET_BYTES requires an ADR under
 docs/adr/ — never as a side effect of landing a feature (see CONTRIBUTING).
 """
@@ -19,9 +19,13 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import posixpath
+import subprocess
 import sys
 import tempfile
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_DIST_ASSETS = ROOT_DIR / "app" / "frontend" / "dist" / "assets"
@@ -75,9 +79,62 @@ def report_chunks(assets_dir: Path) -> tuple[int, int, list[tuple[str, int, int]
     return total_raw, total_gzip, rows
 
 
+class InitialScriptParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.urls: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        url = None
+        if tag == "script" and (attributes.get("type") or "").strip().lower() == "module":
+            url = attributes.get("src")
+        if tag == "link" and "modulepreload" in (attributes.get("rel") or "").lower().split():
+            url = attributes.get("href")
+        if url:
+            self.urls.append(url.strip())
+
+
+def report_initial_js(assets_dir: Path, rows: list[tuple[str, int, int]]) -> str:
+    """Match Vite's initial modules to the chunks already measured by report_chunks."""
+    parser = InitialScriptParser()
+    try:
+        parser.feed((assets_dir.parent / "index.html").read_text(encoding="utf-8"))
+        parser.close()
+    except (OSError, UnicodeError):
+        return "initial JS unavailable: cannot read index.html"
+
+    files: set[str] = set()
+    for url in parser.urls:
+        if url.startswith("//") or "\\" in url:
+            continue
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            continue
+        if parts.scheme or parts.netloc:
+            continue
+        path = posixpath.normpath("/" + unquote(parts.path)).lstrip("/")
+        if path.endswith((".js", ".mjs")):
+            files.add(path)
+
+    if not files:
+        return "initial JS unavailable: no local modules in index.html"
+    # Never open paths taken from markup or compress a chunk a second time.
+    sizes = {f"{assets_dir.name}/{name}": (raw, gz) for name, raw, gz in rows}
+    missing = files - sizes.keys()
+    if missing:
+        return f"initial JS unavailable: missing {min(missing)} from the bundle"
+    total_raw = sum(sizes[path][0] for path in files)
+    total_gzip = sum(sizes[path][1] for path in files)
+    return f"initial JS: {total_raw:,} raw / {total_gzip:,} gzip bytes across {len(files)} file(s)"
+
+
 def self_test() -> int:
     with tempfile.TemporaryDirectory() as raw_dir:
-        assets = Path(raw_dir)
+        dist = Path(raw_dir)
+        assets = dist / "assets"
+        assets.mkdir()
 
         (assets / "index-abc.js").write_bytes(b"x" * 1024)
         (assets / "vendor-def.js").write_bytes(b"x" * 1024)
@@ -101,6 +158,44 @@ def self_test() -> int:
         total_raw, total_gzip, rows = report_chunks(assets)
         if total_raw <= 0 or total_gzip <= 0 or not rows:
             print("[bundle-budget] self-test FAILED: per-chunk/gzip report empty", file=sys.stderr)
+            return 1
+
+        entry = assets / "index-abc.js"
+        vendor = assets / "vendor-def.js"
+        vendor.write_bytes(b"y" * 2048)
+        (assets / "lazy.js").write_bytes(b"z" * 4096)
+        index = dist / "index.html"
+        index.write_text(
+            '<script type="module" crossorigin src="/assets/index-abc.js"></script>\n'
+            '<link rel="modulepreload" crossorigin href="./assets/vendor-def.js">\n'
+            '<link rel="modulepreload" href="/assets/vendor-def.js?cache=1">\n'
+            '<link rel="modulepreload" href="//example.com/assets/lazy.js">\n'
+            '<script type="module" src="https://example.com/assets/lazy.js"></script>\n'
+            '<script src="/assets/lazy.js"></script>\n'
+            '<link rel="preload" href="/assets/lazy.js">\n'
+            '<link rel="modulepreload" href="/assets/style.css">\n',
+            encoding="utf-8",
+        )
+        command = [sys.executable, str(Path(__file__).resolve()), "--assets-dir", str(assets)]
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", check=False)
+        expected = (
+            f"[bundle-budget] initial JS: 3,072 raw / {_gzip_size(entry) + _gzip_size(vendor):,} gzip bytes "
+            "across 2 file(s)"
+        )
+        if result.returncode or expected not in result.stdout.splitlines():
+            print("[bundle-budget] self-test FAILED: incorrect initial JS totals", file=sys.stderr)
+            return 1
+
+        vendor.unlink()
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", check=False)
+        expected = "[bundle-budget] initial JS unavailable: missing assets/vendor-def.js from the bundle"
+        if result.returncode or expected not in result.stdout.splitlines() or "initial JS:" in result.stdout:
+            print("[bundle-budget] self-test FAILED: missing initial JS was not reported", file=sys.stderr)
+            return 1
+
+        index.write_text('<script src="/theme-init.js"></script>', encoding="utf-8")
+        if not report_initial_js(assets, report_chunks(assets)[2]).startswith("initial JS unavailable"):
+            print("[bundle-budget] self-test FAILED: missing module declarations reported as zero", file=sys.stderr)
             return 1
 
     print("[bundle-budget] self-test passed")
@@ -141,6 +236,7 @@ def main() -> int:
     for name, raw, gz in rows:
         marker = " entry" if name.startswith("index-") else ""
         print(f"  {name}: {raw:,} / {gz:,}{marker}")
+    print(f"[bundle-budget] {report_initial_js(assets_dir, rows)}")
 
     if headroom_pct < HEADROOM_WARN_FRACTION * 100:
         print(

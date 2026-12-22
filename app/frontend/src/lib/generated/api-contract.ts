@@ -195,6 +195,7 @@ export type CalculationResponse = {
   clusters_per_variant?: number | null;
   bayesian_sample_size_per_variant?: number | null;
   bayesian_credibility?: number | null;
+  bayesian_desired_precision?: number | null;
   bayesian_note?: string | null;
   sequential_boundaries?: { [key: string]: unknown; }[] | null;
   sequential_inflation_factor?: number | null;
@@ -236,6 +237,7 @@ export type CalculationsSection = {
   total_sample_size: number;
   estimated_duration_days: number;
   assumptions: string[];
+  planned_test?: string | null;
   design_effect?: number | null;
   clusters_per_variant?: number | null;
 };
@@ -264,6 +266,7 @@ export type CategoricalResultsResponse = {
 
 export type ComparisonExportRequest = {
   project_ids: string[];
+  analysis_run_ids?: { [key: string]: string; };
   format: "pdf" | "markdown";
 };
 
@@ -271,6 +274,13 @@ export type ComparisonRangeSummary = {
   min: number;
   max: number;
   median: number;
+};
+
+export type ComparisonSensitivity = {
+  cells: SensitivityCell[];
+  current_mde?: number | null;
+  current_power?: number | null;
+  sample_size_basis?: "per_variant" | "average" | "unknown";
 };
 
 export type ConstraintsConfig = {
@@ -843,6 +853,7 @@ export type LiveGuardrailComparison = {
   effect?: number | null;
   harm?: number | null;
   harm_lower_bound?: number | null;
+  alpha?: number | null;
   margin?: number | null;
   p_value?: number | null;
   is_breached?: boolean | null;
@@ -953,6 +964,7 @@ export type LiveStratifiedComparison = {
   treatment_index: number;
   status: string;
   effect?: number | null;
+  alpha?: number | null;
   standard_error?: number | null;
   test_statistic?: number | null;
   p_value?: number | null;
@@ -1038,6 +1050,7 @@ export type MonteCarloSimulationResponse = {
 
 export type MultiProjectComparisonRequest = {
   project_ids: string[];
+  analysis_run_ids?: { [key: string]: string; };
 };
 
 export type MultiProjectComparisonResponse = {
@@ -1296,7 +1309,7 @@ export type ProjectComparisonItem = {
   executive_summary: string;
   warning_severity: string;
   recommendation_highlights: string[];
-  sensitivity?: SensitivityResponse | null;
+  sensitivity?: ComparisonSensitivity | null;
   observed_results?: ResultsResponse | DescriptiveTrimmedResult | null;
 };
 
@@ -1512,10 +1525,18 @@ export type SensitivityCell = {
 };
 
 export type SensitivityRequest = {
-  metric_type: "binary" | "continuous" | "ratio";
+  metric_type: "binary" | "continuous" | "ratio" | "count";
   baseline_rate?: number | null;
   baseline_mean?: number | null;
   std_dev?: number | null;
+  exposure_per_user?: number | null;
+  planned_test?: string | null;
+  equivalence_margin_pct?: number | null;
+  randomization_unit?: string | null;
+  avg_cluster_size?: number | null;
+  icc?: number | null;
+  holdout_fraction?: number | null;
+  mutually_exclusive_experiments?: number | null;
   variants?: number;
   alpha?: number;
   daily_traffic?: number;
@@ -1549,6 +1570,7 @@ export type StandaloneExportRequest = {
   project_name: string;
   hypothesis?: string | null;
   calculation: { [key: string]: unknown; };
+  report_calculations?: CalculationsSection | null;
   design: { [key: string]: unknown; };
   ai_advice?: { [key: string]: unknown; } | null;
   sensitivity?: { [key: string]: unknown; } | null;

@@ -4,6 +4,7 @@ import type {
   OmnibusResultsRequest, OmnibusResultsResponse,
   PairedResultsRequest, PairedResultsResponse, SrmCheckRequest, SrmCheckResponse, SurvivalArm, SurvivalResultsRequest, SurvivalResultsResponse
 } from "../../lib/generated/api-contract";
+import { isPlanningMetricType } from "../../lib/metricCapabilities";
 import { LEGACY_RESULTS_LINEAGE_DISCLOSURE, type ResultsAnalysisResponse } from "../../lib/types";
 
 type Fields = Record<string, unknown>;
@@ -22,6 +23,10 @@ function isInUnitInterval(value: unknown): value is number {
 
 function isOptionalProbability(value: unknown): boolean {
   return value == null || isInUnitInterval(value);
+}
+
+function isOptionalOpenProbability(value: unknown): boolean {
+  return value == null || (typeof value === "number" && value > 0 && value < 1);
 }
 
 function hasLegacyLineage(value: unknown): boolean {
@@ -177,22 +182,28 @@ export function isMultipleTestingResult(value: unknown, request: Required<Multip
       : largestRejected < smallestRetained && Math.abs(value.critical_value - largestRejected) <= legacyMultipleTestingTolerance(value.critical_value));
 }
 
+export const SRM_THRESHOLD = 0.001;
+
 export function isSrmCheckResult(value: unknown, request: SrmCheckRequest): value is SrmCheckResponse {
   if (!isRecord(value) || !isNonnegativeNumber(value.chi_square) || !isInUnitInterval(value.p_value)
     || typeof value.is_srm !== "boolean" || typeof value.verdict !== "string") return false;
-  // The API decides before rounding the reported p-value to six decimal places.
-  if (value.p_value !== 0.001 && value.is_srm !== (value.p_value < 0.001)) return false;
+  // Legacy responses could round p to the threshold after deciding.
+  if (value.p_value !== SRM_THRESHOLD && value.is_srm !== (value.p_value < SRM_THRESHOLD)) return false;
 
   const { observed_counts, expected_counts } = value;
   if (!Array.isArray(observed_counts) || observed_counts.length !== request.observed_counts.length
     || !observed_counts.every((count, index) => count === request.observed_counts[index])
-    || !Array.isArray(expected_counts) || expected_counts.length !== request.expected_fractions.length) return false;
+    || !Array.isArray(expected_counts) || expected_counts.length !== request.expected_fractions.length
+    || !expected_counts.every(isNonnegativeNumber)) return false;
 
   const total = request.observed_counts.reduce((sum, count) => sum + count, 0);
-  // Expected counts are rounded to one decimal. Allow for floating-point addition on large totals.
-  const tolerance = 0.05 + Number.EPSILON * total * observed_counts.length;
-  return expected_counts.every((count, index) => isNonnegativeNumber(count)
-    && Math.abs(count - request.expected_fractions[index] * total) <= tolerance);
+  const fractionTotal = request.expected_fractions.reduce((sum, fraction) => sum + fraction, 0);
+  const legacyTolerance = expected_counts.every(count => count === Number(count.toFixed(1))) ? 0.05 : 0;
+  return expected_counts.every((count, index) => {
+    const expected = (request.expected_fractions[index] / fractionTotal) * total;
+    const roundingTolerance = Number.EPSILON * expected * observed_counts.length * 2;
+    return Math.abs(count - expected) <= roundingTolerance + legacyTolerance;
+  });
 }
 
 function matchesSurvivalCurve(curve: unknown, arm: SurvivalArm): boolean {
@@ -297,36 +308,55 @@ export function isPairedAnalysis(
   return n_zero_differences == null;
 }
 
-function hasDecisionReasons(value: unknown): boolean {
+function hasDecisionReasons(value: unknown): value is Fields[] | undefined {
   if (value === undefined) return true;
   return Array.isArray(value) && value.every((reason) => {
     if (!isRecord(reason) || typeof reason.code !== "string") return false;
     const params = reason.params;
     return params === undefined || (isRecord(params) && isOptionalProbability(params.probability)
       && isOptionalProbability(params.probability_threshold)
+      && isOptionalProbability(params.information_fraction)
+      && (params.arm == null || isIntegerAtLeast(params.arm, 1))
+      && (params.floor == null || isIntegerAtLeast(params.floor, 1))
+      && (params.metric == null || typeof params.metric === "string")
       && (reason.code !== "guardrail_breach" || params.arms == null || (Array.isArray(params.arms)
-        && params.arms.every(arm => Number.isSafeInteger(arm) && arm > 0)))
-      && hasOptionalNumbers(params, ["effect_relative", "effect_absolute", "p_value", "information_fraction", "mwe", "ci_lower", "ci_upper"]));
+        && params.arms.every(arm => isIntegerAtLeast(arm, 1))))
+      && hasOptionalNumbers(params, ["effect_relative", "effect_absolute", "p_value", "mwe", "ci_lower", "ci_upper"]));
   });
 }
 
+function hasDecisionPolicy(policy: unknown): boolean {
+  if (policy == null) return true;
+  if (!isRecord(policy)) return false;
+  const { version, metric_type, mwe_source, require_practical_evidence, minimum_worthwhile_effect } = policy;
+  // Earlier reports can omit policy fields. An enabled gate needs a usable threshold.
+  return (version === undefined || typeof version === "string")
+    && (mwe_source === undefined || typeof mwe_source === "string")
+    && (metric_type == null || (typeof metric_type === "string" && isPlanningMetricType(metric_type)))
+    && isOptionalOpenProbability(policy.planned_power)
+    && (require_practical_evidence === undefined || typeof require_practical_evidence === "boolean")
+    && (minimum_worthwhile_effect == null ? !require_practical_evidence
+      : isFiniteNumber(minimum_worthwhile_effect) && (!require_practical_evidence || minimum_worthwhile_effect > 0));
+}
+
 export function hasDecisionFields(data: Fields): boolean {
-  const { verdict, confidence, decision_status } = data;
+  const { verdict, confidence, decision_status, blockers } = data;
   return (verdict === "ship" || verdict === "no_ship" || verdict === "keep_running")
     && (confidence === "high" || confidence === "medium" || confidence === "low")
     && (decision_status === undefined || decision_status === "evaluable" || decision_status === "not_evaluable")
-    && hasDecisionReasons(data.reasons) && hasDecisionReasons(data.blockers)
-    && (data.policy == null || (isRecord(data.policy)
-      && hasOptionalNumbers(data.policy, ["minimum_worthwhile_effect", "planned_power"])));
+    && (decision_status !== "not_evaluable" || verdict !== "ship")
+    && hasDecisionReasons(data.reasons) && hasDecisionReasons(blockers)
+    && (!blockers?.length || verdict === "no_ship")
+    && hasDecisionPolicy(data.policy);
 }
 
 function hasArmCounts(arm: Fields): boolean {
-  return Number.isInteger(arm.exposed_users) && Number.isInteger(arm.converted_users)
-    && hasOptionalNumbers(arm, ["conversion_rate", "mean", "std"]);
+  return isIntegerAtLeast(arm.exposed_users, 0) && isIntegerAtLeast(arm.converted_users, 0)
+    && isOptionalProbability(arm.conversion_rate) && hasOptionalNumbers(arm, ["mean", "std"]);
 }
 
-function hasPrimaryArm(arm: unknown): boolean {
-  return isRecord(arm) && Number.isInteger(arm.variation_index) && hasArmCounts(arm) && hasOptionalNumbers(arm, ["ratio"]);
+function hasPrimaryArm(arm: unknown, index: number): boolean {
+  return isRecord(arm) && arm.variation_index === index && hasArmCounts(arm) && hasOptionalNumbers(arm, ["ratio"]);
 }
 
 function hasAnytimeResult(value: unknown): boolean {
@@ -344,14 +374,14 @@ function hasPerLookAction(value: unknown): boolean {
 }
 
 function hasAnalysis(value: unknown): boolean {
-  return isRecord(value) && typeof value.is_significant === "boolean"
-    && [value.observed_effect, value.ci_lower, value.ci_upper, value.p_value].every(Number.isFinite);
+  return isRecord(value) && typeof value.is_significant === "boolean" && isInUnitInterval(value.p_value)
+    && [value.observed_effect, value.ci_lower, value.ci_upper].every(Number.isFinite);
 }
 
 function hasLiveComparison(value: unknown): boolean {
-  if (!isRecord(value) || typeof value.status !== "string" || !Number.isInteger(value.treatment_index)) return false;
+  if (!isRecord(value) || !hasComparisonHeader(value)) return false;
   const { analysis, sequential_significant: crossed } = value;
-  return hasPrimaryArm(value.control) && hasPrimaryArm(value.treatment)
+  return hasPrimaryArm(value.control, 0) && hasPrimaryArm(value.treatment, value.treatment_index)
     && isOptionalProbability(value.probability_treatment_beats_control)
     && (analysis == null || hasAnalysis(analysis))
     && (crossed == null || typeof crossed === "boolean")
@@ -362,12 +392,20 @@ function hasBlockHeader(value: unknown): value is Fields {
   return isRecord(value) && typeof value.status === "string" && typeof value.note === "string";
 }
 
+function hasSequentialFields(value: unknown): boolean {
+  if (!hasBlockHeader(value)) return false;
+  const planned = value.planned_sample_size_per_variant;
+  return (planned == null || (typeof planned === "number" && Number.isInteger(planned) && planned > 0))
+    && isOptionalProbability(value.information_fraction)
+    && (value.current_boundary_z == null || Number.isFinite(value.current_boundary_z));
+}
+
 function hasRecordList(value: unknown, check: (item: Fields) => boolean): boolean {
   return value == null || (Array.isArray(value) && value.every(item => isRecord(item) && check(item)));
 }
 
-function hasAdjustedComparisonHeader(value: Fields): boolean {
-  return Number.isInteger(value.treatment_index) && (value.status === "ok" || value.status === "insufficient_data")
+function hasComparisonHeader(value: Fields): value is Fields & { treatment_index: number } {
+  return isIntegerAtLeast(value.treatment_index, 1) && (value.status === "ok" || value.status === "insufficient_data")
     && (value.note == null || typeof value.note === "string");
 }
 
@@ -381,15 +419,15 @@ function hasCupedFields(block: unknown): boolean {
   if (block.status !== "available") return true;
   return hasOptionalNumbers(block, ["theta", "variance_reduction_pct", "num_covariates", "covariate_users_total", "exposed_users_total"])
     && hasRecordList(block.covariates, covariate => typeof covariate.name === "string" && Number.isFinite(covariate.theta))
-    && hasRecordList(block.comparisons, comparison => hasAdjustedComparisonHeader(comparison)
+    && hasRecordList(block.comparisons, comparison => hasComparisonHeader(comparison)
       && hasCupedArm(comparison.control) && hasCupedArm(comparison.treatment)
       && (comparison.status === "insufficient_data" || hasAnalysis(comparison.analysis)));
 }
 
 function hasStratifiedComparison(value: Fields): boolean {
-  if (!hasAdjustedComparisonHeader(value)) return false;
+  if (!hasComparisonHeader(value)) return false;
   if (value.status === "insufficient_data") return true;
-  return typeof value.is_significant === "boolean"
+  return typeof value.is_significant === "boolean" && isOptionalOpenProbability(value.alpha)
     && [value.effect, value.ci_lower, value.ci_upper, value.p_value].every(Number.isFinite)
     && hasOptionalNumbers(value, ["variance_reduction_pct", "num_strata"])
     && hasRecordList(value.strata, stratum => typeof stratum.stratum === "string"
@@ -427,6 +465,7 @@ function hasGuardrailComparison(value: Fields): boolean {
   if (value.is_breached != null && value.is_breached !== (value.status === "breached")) return false;
   if (value.status === "insufficient_data") return value.note == null || typeof value.note === "string";
   return typeof value.status === "string" && guardrailOutcomes.includes(value.status)
+    && isOptionalOpenProbability(value.alpha) && hasOptionalNumbers(value, ["margin"])
     && [value.harm, value.harm_lower_bound, value.p_value].every(Number.isFinite);
 }
 
@@ -456,15 +495,19 @@ function hasHoldoutFields(block: unknown): boolean {
 }
 
 export function hasLiveStatsFields(data: Fields): boolean {
-  if (typeof data.metric_type !== "string" || typeof data.primary_metric_name !== "string"
-    || !Number.isInteger(data.exposures_total) || !Number.isInteger(data.conversions_total)
-    || !isRecord(data.srm) || typeof data.srm.status !== "string"
+  const { srm, disclaimer } = data;
+  if (typeof data.metric_type !== "string" || !isPlanningMetricType(data.metric_type) || typeof data.primary_metric_name !== "string"
+    || !isIntegerAtLeast(data.exposures_total, 0) || !isIntegerAtLeast(data.conversions_total, 0)
+    || (disclaimer !== undefined && typeof disclaimer !== "string")
+    || !isRecord(srm) || (srm.status !== "ok" && srm.status !== "srm_detected" && srm.status !== "insufficient_data")
+    || (srm.is_srm !== undefined && srm.is_srm !== (srm.status === "srm_detected"))
     || !Array.isArray(data.comparisons) || !data.comparisons.every(hasLiveComparison)) {
     return false;
   }
   // With zero exposures the card shows totals only. Older reads can omit the analysis blocks.
   return data.exposures_total === 0 || (
-    hasBlockHeader(data.sequential) && hasCupedFields(data.cuped) && hasStratifiedFields(data.stratified)
+    typeof srm.verdict === "string" && hasSequentialFields(data.sequential)
+    && hasCupedFields(data.cuped) && hasStratifiedFields(data.stratified)
     && hasGuardrailFields(data.guardrail) && hasHoldoutFields(data.holdout)
   );
 }

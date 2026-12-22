@@ -5,6 +5,7 @@ from typing import Any
 
 from app.backend.app.i18n import translate
 from app.backend.app.stats import stratification
+from app.backend.app.stats.binary import binomial_difference_variance
 
 
 def _stratum_arm_estimate(metric_type: str, arm: dict[str, Any]) -> tuple[float, float] | None:
@@ -21,6 +22,27 @@ def _stratum_arm_estimate(metric_type: str, arm: dict[str, Any]) -> tuple[float,
         n,
         value_centered_ss=arm.get("value_centered_ss"),
     )
+
+
+def _stratum_difference(
+    metric_type: str, control: dict[str, Any], treatment: dict[str, Any]
+) -> dict[str, float] | None:
+    if metric_type == "binary":
+        control_n = int(control["exposed_users"])
+        treatment_n = int(treatment["exposed_users"])
+        if min(control_n, treatment_n) < 2:
+            return None
+        delta, variance = binomial_difference_variance(
+            int(treatment["converted_users"]), treatment_n,
+            int(control["converted_users"]), control_n,
+        )
+        return {"delta": delta, "variance": variance}
+
+    control_estimate = _stratum_arm_estimate(metric_type, control)
+    treatment_estimate = _stratum_arm_estimate(metric_type, treatment)
+    if control_estimate is None or treatment_estimate is None:
+        return None
+    return stratification.stratum_difference(control_estimate, treatment_estimate)
 
 
 def _empty_stratum_arm() -> dict[str, Any]:
@@ -69,16 +91,12 @@ def _stratified_comparison(
         treatment = by_index.get(treatment_index)
         control_n = int(control["exposed_users"]) if control else 0
         treatment_n = int(treatment["exposed_users"]) if treatment else 0
-        if control is not None:
-            control_parts.append(control)
-        if treatment is not None:
-            treatment_parts.append(treatment)
         delta: float | None = None
         if control is not None and treatment is not None:
-            control_estimate = _stratum_arm_estimate(metric_type, control)
-            treatment_estimate = _stratum_arm_estimate(metric_type, treatment)
-            if control_estimate is not None and treatment_estimate is not None:
-                difference = stratification.stratum_difference(control_estimate, treatment_estimate)
+            difference = _stratum_difference(metric_type, control, treatment)
+            if difference is not None:
+                control_parts.append(control)
+                treatment_parts.append(treatment)
                 delta = difference["delta"]
                 combine_input.append(
                     {
@@ -93,7 +111,7 @@ def _stratified_comparison(
                 "users": control_n + treatment_n,
                 "control_users": control_n,
                 "treatment_users": treatment_n,
-                "effect": round(delta, 6) if delta is not None else None,
+                "effect": delta,
             }
         )
 
@@ -119,8 +137,7 @@ def _stratified_comparison(
 
     pooled_control = _pool_stratum_arms(control_parts)
     pooled_treatment = _pool_stratum_arms(treatment_parts)
-    # Variance reduction vs the naive estimate that ignores strata, over the *same* covered users
-    # (pool every stratum into one control/treatment arm) — an apples-to-apples comparison.
+    # Compare the stratified and naive estimates over the same contributing strata.
     variance_reduction: float | None = None
     pooled_control_estimate = _stratum_arm_estimate(metric_type, pooled_control)
     pooled_treatment_estimate = _stratum_arm_estimate(metric_type, pooled_treatment)
@@ -133,13 +150,14 @@ def _stratified_comparison(
     return {
         "treatment_index": treatment_index,
         "status": "ok",
-        "effect": round(combined["effect"], 6),
-        "standard_error": round(combined["standard_error"], 6),
-        "test_statistic": round(combined["test_statistic"], 6),
-        "p_value": round(combined["p_value"], 6),
-        "ci_lower": round(combined["ci_lower"], 6),
-        "ci_upper": round(combined["ci_upper"], 6),
-        "ci_level": round(combined["ci_level"], 6),
+        "effect": combined["effect"],
+        "standard_error": combined["standard_error"],
+        "test_statistic": combined["test_statistic"],
+        "p_value": combined["p_value"],
+        "ci_lower": combined["ci_lower"],
+        "ci_upper": combined["ci_upper"],
+        "ci_level": combined["ci_level"],
+        "alpha": alpha,
         "is_significant": combined["is_significant"],
         "variance_reduction_pct": (
             round(variance_reduction, 4) if variance_reduction is not None else None

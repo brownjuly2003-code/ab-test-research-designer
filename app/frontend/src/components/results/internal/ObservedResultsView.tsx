@@ -1,18 +1,19 @@
-import { type Dispatch, type SetStateAction, Suspense, lazy } from "react";
+import { type Dispatch, type SetStateAction, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 import { LEGACY_RESULTS_LINEAGE_REFERENCES } from "../../../lib/experiment";
-import type { ResultsAnalysisResponse, SavedProject } from "../../../lib/experiment";
+import type { ResultsAnalysisResponse, ResultsRequestPayload, SavedProject } from "../../../lib/experiment";
 import type { ProjectAnalysisRun } from "../../../lib/experiment";
 import type { ActualResultsState, BinaryResultsForm, ContinuousResultsForm, CountResultsForm, ObservedBaseMetricType, ObservedMetricType, ObservedTestSelection } from "../observedResultsShared";
 import { formatObservedValue, observedEffectUsesPercentagePoints, observedFormKind, observedTestButtons, observedTestHintKey } from "../observedResultsShared";
-import { formatPValue, formatStat } from "../../../lib/formatNumber";
+import { formatNonzeroFixed, formatObservedConfidencePercent, formatPValue, formatPValueAtAlpha, formatRatio, formatStat } from "../../../lib/formatNumber";
 import ChartErrorBoundary from "../../ChartErrorBoundary";
 import ForestPlot from "../../ForestPlot";
 import Icon from "../../Icon";
+import { lazyPanel } from "../../PanelRecovery";
 
 // The guided "which test should I use?" helper is an optional, collapsed-by-default aid; lazy-loading
 // it keeps the main bundle under the 500 kB budget (same pattern as the other lazy result sections).
-const TestChooser = lazy(() => import("./TestChooser"));
+const TestChooser = lazyPanel(() => import("./TestChooser"));
 
 type FieldConfig<Key extends string> = {
   id: string;
@@ -39,6 +40,7 @@ type ObservedResultsViewProps = {
   selectedHistoryRun: ProjectAnalysisRun | null;
   canSaveObservedResults: boolean;
   resultsAnalysis: ResultsAnalysisResponse | null;
+  resultsRequest: ResultsRequestPayload | null;
   resultsLoading: boolean;
   resultsSaving: boolean;
   resultsError: string;
@@ -62,6 +64,7 @@ export default function ObservedResultsView({
   selectedHistoryRun,
   canSaveObservedResults,
   resultsAnalysis,
+  resultsRequest,
   resultsLoading,
   resultsSaving,
   resultsError,
@@ -75,31 +78,31 @@ export default function ObservedResultsView({
     { id: "results-control-users", label: t("results.observedResults.fields.controlUsers"), key: "control_users", min: "2", step: "1", inputMode: "numeric" },
     { id: "results-treatment-conversions", label: t("results.observedResults.fields.treatmentConversions"), key: "treatment_conversions", min: "0", step: "1", inputMode: "numeric" },
     { id: "results-treatment-users", label: t("results.observedResults.fields.treatmentUsers"), key: "treatment_users", min: "2", step: "1", inputMode: "numeric" },
-    { id: "results-alpha-binary", label: t("results.observedResults.fields.alpha"), key: "alpha", min: "0.001", max: "0.1", step: "0.001" }
+    { id: "results-alpha-binary", label: t("results.observedResults.fields.alpha"), key: "alpha", min: "0.001", max: "0.1", step: "any" }
   ] as const;
   const continuousFields: FieldConfig<keyof ContinuousResultsForm>[] = [
     { id: "results-control-mean", label: t("results.observedResults.fields.controlMean"), key: "control_mean", step: "any" },
-    { id: "results-control-std", label: t("results.observedResults.fields.controlStdDev"), key: "control_std", min: "0.0001", step: "any" },
+    { id: "results-control-std", label: t("results.observedResults.fields.controlStdDev"), key: "control_std", min: String(Number.MIN_VALUE), step: "any" },
     { id: "results-control-n", label: t("results.observedResults.fields.controlN"), key: "control_n", min: "2", step: "1", inputMode: "numeric" },
     { id: "results-treatment-mean", label: t("results.observedResults.fields.treatmentMean"), key: "treatment_mean", step: "any" },
-    { id: "results-treatment-std", label: t("results.observedResults.fields.treatmentStdDev"), key: "treatment_std", min: "0.0001", step: "any" },
+    { id: "results-treatment-std", label: t("results.observedResults.fields.treatmentStdDev"), key: "treatment_std", min: String(Number.MIN_VALUE), step: "any" },
     { id: "results-treatment-n", label: t("results.observedResults.fields.treatmentN"), key: "treatment_n", min: "2", step: "1", inputMode: "numeric" },
-    { id: "results-alpha-continuous", label: t("results.observedResults.fields.alpha"), key: "alpha", min: "0.001", max: "0.1", step: "0.001" }
+    { id: "results-alpha-continuous", label: t("results.observedResults.fields.alpha"), key: "alpha", min: "0.001", max: "0.1", step: "any" }
   ] as const;
 
   // The TOST equivalence test reuses the continuous summary fields and adds the equivalence margin
   // (the tolerated mean difference, ±margin).
   const equivalenceFields: FieldConfig<keyof ContinuousResultsForm>[] = [
     ...continuousFields,
-    { id: "results-equivalence-margin", label: t("results.observedResults.fields.equivalenceMargin"), key: "equivalence_margin", min: "0.0001", step: "any" }
+    { id: "results-equivalence-margin", label: t("results.observedResults.fields.equivalenceMargin"), key: "equivalence_margin", min: String(Number.MIN_VALUE), step: "any" }
   ];
 
   const countFields: FieldConfig<keyof CountResultsForm>[] = [
     { id: "results-control-events", label: t("results.observedResults.fields.controlEvents"), key: "control_events", min: "0", step: "1", inputMode: "numeric" },
-    { id: "results-control-exposure", label: t("results.observedResults.fields.controlExposure"), key: "control_exposure", min: "0.0001", step: "any" },
+    { id: "results-control-exposure", label: t("results.observedResults.fields.controlExposure"), key: "control_exposure", min: String(Number.MIN_VALUE), step: "any" },
     { id: "results-treatment-events", label: t("results.observedResults.fields.treatmentEvents"), key: "treatment_events", min: "0", step: "1", inputMode: "numeric" },
-    { id: "results-treatment-exposure", label: t("results.observedResults.fields.treatmentExposure"), key: "treatment_exposure", min: "0.0001", step: "any" },
-    { id: "results-alpha-count", label: t("results.observedResults.fields.alpha"), key: "alpha", min: "0.001", max: "0.1", step: "0.001" }
+    { id: "results-treatment-exposure", label: t("results.observedResults.fields.treatmentExposure"), key: "treatment_exposure", min: String(Number.MIN_VALUE), step: "any" },
+    { id: "results-alpha-count", label: t("results.observedResults.fields.alpha"), key: "alpha", min: "0.001", max: "0.1", step: "any" }
   ] as const;
 
   function renderFieldInputs<Key extends keyof BinaryResultsForm | keyof ContinuousResultsForm | keyof CountResultsForm>(
@@ -144,9 +147,43 @@ export default function ObservedResultsView({
   const testTypeHint = t(observedTestHintKey(baseMetricType, observedTest));
   const formKind = observedFormKind(analysisMetricType);
   const binaryResult = resultsAnalysis && observedEffectUsesPercentagePoints(resultsAnalysis.metric_type);
+  const exactBinaryResult = binaryResult && resultsAnalysis.metric_type !== "binary";
+  const controlRate = resultsAnalysis?.control_rate;
+  const treatmentRate = resultsAnalysis?.treatment_rate;
+  let rateDigits = 3;
+  if (controlRate != null && treatmentRate != null && controlRate !== treatmentRate) {
+    while (rateDigits < 17 && formatStat(controlRate, rateDigits) === formatStat(treatmentRate, rateDigits)) {
+      rateDigits++;
+    }
+  }
+  // Use the completed request even while the next table or test is being edited.
+  const submittedForm = resultsRequest && observedFormKind(resultsRequest.metric_type);
+  const inputKind = submittedForm === "equivalence" ? "continuous" : submittedForm;
+  const alpha = inputKind ? resultsRequest?.[inputKind]?.alpha ?? 0.05 : undefined;
+  const resultsAlpha = typeof alpha === "number" && alpha >= 0.001 && alpha <= 0.1 ? alpha : undefined;
+  const margin = submittedForm === "equivalence" ? resultsRequest?.continuous?.equivalence_margin : undefined;
+  const equivalenceMargin = typeof margin === "number" && Number.isFinite(margin) && margin > 0 ? margin : undefined;
+  const counts = resultsRequest?.binary;
+  // A zero denominator with a positive numerator is an infinite control/treatment odds ratio.
+  const infiniteOdds = counts && counts.control_conversions > 0 && counts.treatment_conversions < counts.treatment_users
+    && (counts.control_conversions === counts.control_users || counts.treatment_conversions === 0);
+  // The numeric statistic uses zero as a placeholder when the control rate is zero.
+  const undefinedRateRatio = resultsAnalysis?.metric_type === "count" && resultsRequest?.count?.control_events === 0;
+  const statistic = undefinedRateRatio ? null : resultsAnalysis?.test_statistic;
+  const formatEffectSize = exactBinaryResult || resultsAnalysis?.metric_type === "count" ? formatRatio : formatStat;
   const lower = resultsAnalysis?.ci_lower;
   const upper = resultsAnalysis?.ci_upper;
   const hasInterval = lower != null && upper != null;
+  const effectFormatOptions = { withUnit: true, equivalenceMargin };
+  const ciLabel = resultsAnalysis && t("results.observedResults.cards.ciLabel", {
+    percent: (exactBinaryResult || submittedForm === "ranked") && resultsAlpha !== undefined
+      ? formatObservedConfidencePercent(resultsAlpha) : formatStat(resultsAnalysis.ci_level * 100, 15)
+  });
+  const pValue = resultsAnalysis?.p_value;
+  const significant = resultsAnalysis?.is_significant;
+  const pValueLabel = pValue != null && significant != null && resultsAlpha !== undefined
+    ? formatPValueAtAlpha(pValue, resultsAlpha, significant)
+    : formatPValue(pValue);
 
   return (
     <div className="card">
@@ -173,7 +210,7 @@ export default function ObservedResultsView({
           </div>
           <p className="muted" style={{ marginTop: "var(--space-2)" }}>{testTypeHint}</p>
           {baseMetricType === "binary" || baseMetricType === "continuous" ? (
-            <Suspense fallback={null}>
+            <Suspense fallback={<p className="muted" role="status">{t("app.loadingResults")}</p>}>
               <TestChooser baseMetricType={baseMetricType} onSelectTest={onSelectTest} />
             </Suspense>
           ) : null}
@@ -194,18 +231,18 @@ export default function ObservedResultsView({
           <div style={{ display: "grid", gap: "var(--space-3)", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))" }}>
             <div className="field" style={{ maxWidth: "200px" }}>
               <label htmlFor="results-alpha-ranked">{t("results.observedResults.fields.alpha")}</label>
-              <input id="results-alpha-ranked" type="number" min="0.001" max="0.1" step="0.001" value={actualResults.ranked.alpha} onChange={(event) => updateRanked("alpha", event.target.value)} />
+              <input id="results-alpha-ranked" type="number" min="0.001" max="0.1" step="any" value={actualResults.ranked.alpha} onChange={(event) => updateRanked("alpha", event.target.value)} />
             </div>
             {analysisMetricType === "quantile" ? (
               <div className="field" style={{ maxWidth: "200px" }}>
                 <label htmlFor="results-quantile-ranked">{t("results.observedResults.fields.quantile")}</label>
-                <input id="results-quantile-ranked" type="number" min="0.01" max="0.99" step="0.01" value={actualResults.ranked.quantile} onChange={(event) => updateRanked("quantile", event.target.value)} />
+                <input id="results-quantile-ranked" type="number" min="0" max="1" step="any" value={actualResults.ranked.quantile} onChange={(event) => updateRanked("quantile", event.target.value)} />
               </div>
             ) : null}
             {analysisMetricType === "trimmed_t" ? (
               <div className="field" style={{ maxWidth: "200px" }}>
                 <label htmlFor="results-trim-ranked">{t("results.observedResults.fields.trim")}</label>
-                <input id="results-trim-ranked" type="number" min="0" max="0.49" step="0.05" value={actualResults.ranked.trim} onChange={(event) => updateRanked("trim", event.target.value)} />
+                <input id="results-trim-ranked" type="number" min="0" max="0.5" step="any" value={actualResults.ranked.trim} onChange={(event) => updateRanked("trim", event.target.value)} />
               </div>
             ) : null}
           </div>
@@ -258,26 +295,45 @@ export default function ObservedResultsView({
             </div>
           </section>
           <div style={{ display: "grid", gap: "var(--space-3)", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))" }}>
-            <div className="card"><strong>{t("results.observedResults.cards.effect")}</strong><div style={{ marginTop: "8px" }}>{formatObservedValue(resultsAnalysis.observed_effect, resultsAnalysis.metric_type, { signed: true, withUnit: true })}</div></div>
+            <div className="card"><strong>{t("results.observedResults.cards.effect")}</strong><div style={{ marginTop: "8px" }}>{formatObservedValue(resultsAnalysis.observed_effect, resultsAnalysis.metric_type, { ...effectFormatOptions, signed: true })}</div></div>
             <div className="card">
-              <strong>{t("results.observedResults.cards.ciLabel", { percent: Math.round(resultsAnalysis.ci_level * 100) })}</strong>
+              <strong>{ciLabel}</strong>
               <div style={{ marginTop: "8px" }}>{hasInterval
-                ? `[${formatObservedValue(lower, resultsAnalysis.metric_type, { withUnit: true })}, ${formatObservedValue(upper, resultsAnalysis.metric_type, { withUnit: true })}]`
+                ? `[${formatObservedValue(lower, resultsAnalysis.metric_type, effectFormatOptions)}, ${formatObservedValue(upper, resultsAnalysis.metric_type, effectFormatOptions)}]`
                 : "—"}</div>
             </div>
-            <div className="card"><strong>{t("results.observedResults.cards.pValue")}</strong><div style={{ marginTop: "8px" }}>{formatPValue(resultsAnalysis.p_value)}</div></div>
-            <div className="card"><strong>{t("results.observedResults.cards.testStatistic")}</strong><div style={{ marginTop: "8px" }}>{resultsAnalysis.test_statistic == null ? "—" : formatStat(resultsAnalysis.test_statistic)}</div></div>
-            <div className="card"><strong>{t("results.observedResults.cards.relativeChange")}</strong><div style={{ marginTop: "8px" }}>{resultsAnalysis.observed_effect_relative == null ? "n/a" : `${resultsAnalysis.observed_effect_relative.toFixed(2)}%`}</div></div>
-            <div className="card"><strong>{t("results.observedResults.cards.powerAchieved")}</strong><div style={{ marginTop: "8px" }}>{resultsAnalysis.power_achieved == null ? "—" : formatStat(resultsAnalysis.power_achieved)}</div></div>
-            {resultsAnalysis.effect_size != null ? (
-              <div className="card"><strong>{resultsAnalysis.effect_size_label ?? t("results.observedResults.cards.effectSize")}</strong><div style={{ marginTop: "8px" }}>{formatStat(resultsAnalysis.effect_size)}</div>{resultsAnalysis.effect_size_ci_lower != null ? (<div style={{ marginTop: "4px", fontSize: "0.85em", opacity: 0.75 }}>{t("results.observedResults.cards.ciLabel", { percent: Math.round(resultsAnalysis.ci_level * 100) })}: [{formatStat(resultsAnalysis.effect_size_ci_lower)}, {resultsAnalysis.effect_size_ci_upper != null ? formatStat(resultsAnalysis.effect_size_ci_upper) : "∞"}]</div>) : null}</div>
+            <div className="card"><strong>{t("results.observedResults.cards.pValue")}</strong><div style={{ marginTop: "8px" }}>{pValueLabel}</div></div>
+            {!exactBinaryResult && <div className="card"><strong>{t("results.observedResults.cards.testStatistic")}</strong><div style={{ marginTop: "8px" }}>{statistic == null ? "—" : formatEffectSize(statistic)}</div></div>}
+            <div className="card"><strong>{t("results.observedResults.cards.relativeChange")}</strong><div style={{ marginTop: "8px" }}>{resultsAnalysis.observed_effect_relative == null ? "n/a" : `${formatNonzeroFixed(resultsAnalysis.observed_effect_relative, 2)}%`}</div></div>
+            <div className="card"><strong>{t("results.observedResults.cards.powerAchieved")}</strong><div style={{ marginTop: "8px" }}>{resultsAnalysis.power_achieved == null ? "—" : formatRatio(resultsAnalysis.power_achieved)}</div></div>
+            {resultsAnalysis.effect_size != null || exactBinaryResult || (undefinedRateRatio && resultsAnalysis.effect_size_label) ? (
+              <div className="card">
+                <strong>{resultsAnalysis.effect_size_label ?? t("results.observedResults.cards.effectSize")}</strong>
+                <div style={{ marginTop: "8px" }}>{resultsAnalysis.effect_size != null
+                  ? formatEffectSize(resultsAnalysis.effect_size) : infiniteOdds ? "∞" : "—"}</div>
+                {resultsAnalysis.effect_size_ci_lower != null && (
+                  <div style={{ marginTop: "4px", fontSize: "0.85em", opacity: 0.75 }}>
+                    {ciLabel}: [{formatEffectSize(resultsAnalysis.effect_size_ci_lower)}, {resultsAnalysis.effect_size_ci_upper != null ? formatEffectSize(resultsAnalysis.effect_size_ci_upper) : "∞"}]
+                  </div>
+                )}
+              </div>
             ) : null}
           </div>
           <div className="two-col">
             {hasInterval && (
-              <div className="card"><h3>{t("results.observedResults.cards.forestPlot")}</h3><ChartErrorBoundary data={resultsAnalysis}><ForestPlot effect={resultsAnalysis.observed_effect} ciLower={lower} ciUpper={upper} metricType={binaryResult ? "binary" : "continuous"} /></ChartErrorBoundary></div>
+              <div className="card"><h3>{t("results.observedResults.cards.forestPlot")}</h3><ChartErrorBoundary data={resultsAnalysis}><ForestPlot effect={resultsAnalysis.observed_effect} ciLower={lower} ciUpper={upper} metricType={binaryResult ? "binary" : "continuous"} equivalenceMargin={equivalenceMargin} /></ChartErrorBoundary></div>
             )}
-            <div className="card"><h3>{t("results.observedResults.cards.observedSummary")}</h3><ul className="list">{binaryResult ? <><li>{t("results.observedResults.cards.controlRate")}: {resultsAnalysis.control_rate != null ? formatStat(resultsAnalysis.control_rate) : "-"}%</li><li>{t("results.observedResults.cards.treatmentRate")}: {resultsAnalysis.treatment_rate != null ? formatStat(resultsAnalysis.treatment_rate) : "-"}%</li></> : null}{resultsAnalysis.is_significant != null && <li>{t("results.observedResults.cards.significant")}: {resultsAnalysis.is_significant ? t("results.observedResults.yes") : t("results.observedResults.no")}</li>}<li>{t("results.observedResults.cards.verdict")}: {resultsAnalysis.verdict}</li></ul></div>
+            <div className="card">
+              <h3>{t("results.observedResults.cards.observedSummary")}</h3>
+              <ul className="list">
+                {binaryResult && <>
+                  <li>{t("results.observedResults.cards.controlRate")}: {controlRate != null ? formatStat(controlRate, rateDigits) : "-"}%</li>
+                  <li>{t("results.observedResults.cards.treatmentRate")}: {treatmentRate != null ? formatStat(treatmentRate, rateDigits) : "-"}%</li>
+                </>}
+                {resultsAnalysis.is_significant != null && <li>{t("results.observedResults.cards.significant")}: {resultsAnalysis.is_significant ? t("results.observedResults.yes") : t("results.observedResults.no")}</li>}
+                <li>{t("results.observedResults.cards.verdict")}: {resultsAnalysis.verdict}</li>
+              </ul>
+            </div>
           </div>
         </div>
       ) : null}

@@ -23,20 +23,20 @@ editUrl: "https://github.com/brownjuly2003-code/ab-test-research-designer/edit/m
 - or run `python scripts/verify_all.py` on platforms where the batch wrapper is not the preferred entrypoint
 - run `cd app/frontend && npm.cmd run test:unit`; this suite includes `src/test/a11y-*.test.tsx` as the frontend accessibility gate
 - confirm the a11y gate still targets WCAG 2.1 AA with `0 critical / 0 serious` axe violations across wizard, results, sidebar, and modal states
-- run `cmd /c scripts\verify_all.cmd --with-docker` when deployment packaging or auth/runtime config changed
+- run `cmd /c scripts\verify_all.cmd --with-docker` with a local Docker context when deployment packaging or auth/runtime config changed
+- to keep the isolated verification stack for debugging, run `python scripts/verify_docker_compose.py --preserve` and use the printed cleanup command when finished. See the [runbook](/ab-test-research-designer/guides/runbook/#full-verification).
 - ensure backend benchmark passes:
   - `python scripts/benchmark_backend.py --payload binary --assert-ms 100`
 - ensure workspace backup roundtrip passes:
   - `python scripts/verify_workspace_backup.py --fixture`
   - if signed workspace imports are enabled, rerun with `AB_WORKSPACE_SIGNING_KEY` set
-- if Docker-related code changed, run:
+- if Docker-related code changed, also check the deployment configuration on a separate test stack.
   - export the exact source commit as `GIT_SHA` (for example, `export GIT_SHA="$(git rev-parse --verify 'HEAD^{commit}')"`)
   - `docker compose build`
   - `docker compose up -d`
   - `curl http://127.0.0.1:8008/readyz`
   - if auth is enabled, verify read-only token gets `200` on `GET /api/v1/diagnostics`, `200` on stateless `POST /api/v1/calculate`, and `403` on a mutating route such as `POST /api/v1/templates`
   - verify burst requests to `/api/v1/diagnostics` return `429` only after the configured threshold, with `Retry-After`
-  - use `python scripts/verify_docker_compose.py --preserve` when you need the same verification without automatic `down -v`
 
 ## External acceptance gates
 

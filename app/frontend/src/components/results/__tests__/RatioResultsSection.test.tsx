@@ -82,6 +82,43 @@ describe("RatioResultsSection", () => {
     }
   });
 
+  it.each([
+    {
+      name: "small effects",
+      response: {
+        observed_effect: 3.0000000000000004e-9, ci_lower: 1.2108058575167215e-9, ci_upper: 4.789194142483279e-9,
+        observed_effect_relative: 120.00000000000003, test_statistic: 3.286335345030997, power_achieved: 0.9076361945462423
+      },
+      cards: ["3e-9 95% CI: [1.21081e-9, 4.78919e-9]", "120%", "3.28634", "0.907636"]
+    },
+    {
+      name: "a narrow interval and power below one",
+      response: {
+        observed_effect: 1000000000.25, ci_lower: 1000000000.1, ci_upper: 1000000000.4,
+        observed_effect_relative: 1.23456789e-8, test_statistic: 9.123456789, power_achieved: 0.9999999998
+      },
+      cards: ["1000000000.25 95% CI: [1000000000.1, 1000000000.4]", "1.23457e-8%", "9.12346", "0.9999999998"]
+    }
+  ])("displays $name compactly while retaining meaningful differences", async ({ response, cards }) => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      metric_type: "ratio", ci_level: 0.95, p_value: 0.001, is_significant: true,
+      verdict: "Statistically significant uplift", interpretation: "Positive ratio difference", ...response
+    })));
+    const view = await renderIntoDocument(<RatioResultsSection />);
+    try {
+      const fields = view.container.querySelectorAll("textarea");
+      const values = ["1e-9 2e-9 3e-9 4e-9", "1 1 1 1", "4e-9 5e-9 6e-9 7e-9", "1 1 1 1"];
+      for (const [index, value] of values.entries()) await changeValue(fields[index], value);
+      await click(findButton(view.container, "Run ratio test"));
+      const labels = Array.from(view.container.querySelectorAll(".card > strong"));
+      expect(["Ratio difference", "Relative effect", "z-statistic", "Achieved power"].map(label =>
+        labels.find(element => element.textContent === label)?.nextElementSibling?.textContent
+      )).toEqual(cards);
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it("rejects numerator and denominator lists with missing values at different positions", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({}, { status: 422 }));
     const onChange = vi.fn();

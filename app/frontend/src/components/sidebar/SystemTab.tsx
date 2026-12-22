@@ -1,5 +1,7 @@
 import { useTranslation } from "react-i18next";
 
+import { useRetryMessage } from "../../hooks/useRetryMessage";
+import { messageText } from "../../hooks/useToast";
 import { useProjectStore } from "../../stores/projectStore";
 import Icon from "../Icon";
 import InlineConfirmButton from "../InlineConfirmButton";
@@ -11,6 +13,7 @@ import type { AdminToken } from "./useAdminToken";
 import type { AuditLog } from "./useAuditLog";
 import { useProjectStats } from "./useProjectStats";
 import { useSidebarActions } from "./useSidebarActions";
+import WorkspaceBackup from "./WorkspaceBackup";
 
 type SystemTabProps = {
   auditLog: AuditLog;
@@ -27,19 +30,22 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
     backendDiagnostics,
     healthError,
     diagnosticsError,
+    healthRetry,
+    diagnosticsRetry,
     savedProjects: allSavedProjects,
     activeSavedProjects: savedProjects,
     activeProjectId,
     deletingProjectId,
-    importingWorkspace,
-    exportingWorkspace,
     hasUnsavedChanges,
     canMutateBackend,
+    isReadOnlySession,
     backendMutationMessage,
     apiTokenDraft,
     apiTokenConfigured,
     apiTokenStatus
   } = useProjectStore();
+  const healthWait = useRetryMessage(healthRetry);
+  const diagnosticsWait = useRetryMessage(diagnosticsRetry);
   const {
     onRefreshHealth,
     onRefreshDiagnostics,
@@ -73,7 +79,7 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
               </p>
             </div>
           </div>
-          <button className="btn ghost" disabled={loadingHealth} onClick={onRefreshHealth}>
+          <button className="btn ghost" disabled={loadingHealth || !!healthWait} onClick={onRefreshHealth}>
             {loadingHealth ? t("sidebarPanel.backendStatus.checking") : t("sidebarPanel.backendStatus.refresh")}
           </button>
         </div>
@@ -93,7 +99,7 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
             </ul>
           </>
         ) : healthError ? (
-          <div className="status">{t("sidebarPanel.backendStatus.unavailable")} {healthError}</div>
+          <div className="status" role="status">{t("sidebarPanel.backendStatus.unavailable")} {healthWait || healthError}</div>
         ) : (
           <p className="muted">{t("sidebarPanel.backendStatus.notLoaded")}</p>
         )}
@@ -135,7 +141,7 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
               : t("sidebarPanel.apiSessionToken.notStored")}
           </span>
         </div>
-        {apiTokenStatus ? <div className="status">{apiTokenStatus}</div> : null}
+        {apiTokenStatus ? <div className="status">{messageText(apiTokenStatus)}</div> : null}
       </div>
 
       <LlmProviderSettings />
@@ -183,24 +189,11 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
         {adminToken.status ? <div className="status">{adminToken.status}</div> : null}
       </div>
 
-      <div className="card">
-        <div className="section-heading">
-          <div>
-            <h3>{t("sidebarPanel.workspaceBackup.title")}</h3>
-            <p className={`muted ${styles["compact-text"]}`}>
-              {t("sidebarPanel.workspaceBackup.systemDescription")}
-            </p>
-          </div>
-        </div>
-        <div className="actions">
-          <button className="btn ghost" disabled={exportingWorkspace} onClick={onExportWorkspace}>
-            {exportingWorkspace ? t("sidebarPanel.workspaceBackup.exporting") : t("sidebarPanel.workspaceBackup.export")}
-          </button>
-          <button className="btn secondary" disabled={!canMutateBackend || importingWorkspace} onClick={onImportWorkspace}>
-            {importingWorkspace ? t("sidebarPanel.workspaceBackup.importing") : t("sidebarPanel.workspaceBackup.import")}
-          </button>
-        </div>
-      </div>
+      <WorkspaceBackup
+        description={t("sidebarPanel.workspaceBackup.systemDescription")}
+        onImport={onImportWorkspace}
+        onExport={onExportWorkspace}
+      />
 
       {savedProjects.length > 0 ? (
         <div className="card">
@@ -238,7 +231,7 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
               {t("sidebarPanel.diagnostics.description")}
             </p>
           </div>
-          <button className="btn ghost" disabled={loadingDiagnostics} onClick={onRefreshDiagnostics}>
+          <button className="btn ghost" disabled={loadingDiagnostics || !!diagnosticsWait} onClick={onRefreshDiagnostics}>
             {loadingDiagnostics ? t("sidebarPanel.diagnostics.refreshing") : t("sidebarPanel.diagnostics.refresh")}
           </button>
         </div>
@@ -410,7 +403,7 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
             </ul>
           </>
         ) : diagnosticsError ? (
-          <div className="status">{t("sidebarPanel.diagnostics.unavailable")} {diagnosticsError}</div>
+          <div className="status" role="status">{t("sidebarPanel.diagnostics.unavailable")} {diagnosticsWait || diagnosticsError}</div>
         ) : (
           <p className="muted">{t("sidebarPanel.diagnostics.notLoaded")}</p>
         )}
@@ -430,7 +423,7 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
           <span className="pill">{t("sidebarPanel.workspaceStatus.withSnapshotsCount", { count: projectsWithSnapshots })}</span>
           {hasUnsavedChanges ? <span className="pill">{t("sidebarPanel.workspaceStatus.draftChanged")}</span> : null}
           {backendDiagnostics?.storage.write_probe_ok ? <span className="pill">{t("sidebarPanel.workspaceStatus.sqliteWritable")}</span> : null}
-          {!canMutateBackend ? <span className="pill">{t("sidebarPanel.workspaceStatus.readOnlyApi")}</span> : null}
+          {isReadOnlySession ? <span className="pill">{t("sidebarPanel.workspaceStatus.readOnlyApi")}</span> : null}
         </div>
         <ul className="list">
           <li>
@@ -470,7 +463,7 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
         {!canMutateBackend ? (
           <div className="callout">
             <Icon name="info" className="icon icon-inline" />
-            <span>{backendMutationMessage}</span>
+            <span>{messageText(backendMutationMessage)}</span>
           </div>
         ) : null}
       </div>

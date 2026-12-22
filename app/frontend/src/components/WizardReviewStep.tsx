@@ -1,38 +1,11 @@
 import type { RefObject } from "react";
 
-import { t } from "../i18n";
-import { getReviewSections, type FullPayload, type ReviewItem } from "../lib/experiment";
+import i18n, { t } from "../i18n";
+import { getReviewSections, type FullPayload, type GuardrailMetricDraft, type ReviewItem } from "../lib/experiment";
 import Spinner from "./Spinner";
+import WizardBackendNotice from "./WizardBackendNotice";
+import { translateValidationIssue } from "./wizardValidation";
 import styles from "./WizardDraftStep.module.css";
-
-const reviewValidationIssueKeys: Record<string, string> = {
-  "Project name is required.": "wizardDraft.validation.projectNameRequired",
-  "Change description is required.": "wizardDraft.validation.changeDescriptionRequired",
-  "Traffic split must contain at least two positive weights.": "wizardDraft.validation.trafficSplitPositive",
-  "Traffic split length must match variants count.": "wizardDraft.validation.trafficSplitLength",
-  "Expected daily traffic must be greater than 0.": "wizardDraft.validation.expectedDailyTrafficPositive",
-  "Audience share in test must be between 0 and 1.": "wizardDraft.validation.audienceShareRange",
-  "Variants count must be an integer between 2 and 10.": "wizardDraft.validation.variantsCountRange",
-  "Primary metric name is required.": "wizardDraft.validation.primaryMetricRequired",
-  "Binary baseline value must be between 0 and 1.": "wizardDraft.validation.binaryBaselineRange",
-  "Continuous baseline value must be greater than 0.": "wizardDraft.validation.continuousBaselinePositive",
-  "MDE % must be greater than 0.": "wizardDraft.validation.mdePositive",
-  "Alpha must be between 0 and 1.": "wizardDraft.validation.alphaRange",
-  "Power must be between 0 and 1.": "wizardDraft.validation.powerRange",
-  "Continuous metrics require a positive std dev.": "wizardDraft.validation.continuousStdPositive",
-  "CUPED pre-experiment std dev must be positive.": "wizardDraft.validation.cupedStdPositive",
-  "CUPED correlation must be between -1 and 1.": "wizardDraft.validation.cupedCorrelationRange",
-  "Desired precision must be greater than 0 in Bayesian mode.": "wizardDraft.validation.desiredPrecisionPositive",
-  "Credibility must be between 0.5 and 1.": "wizardDraft.validation.credibilityRange",
-  "Holdout fraction must be between 0 and 1.": "wizardDraft.validation.holdoutFractionRange",
-  "Mutually exclusive experiments must be an integer of at least 1.": "wizardDraft.validation.mutuallyExclusiveMin",
-  "Guardrail metrics cannot exceed 3 items.": "wizardDraft.validation.guardrailsMax",
-  "Guardrail metric names are required.": "wizardDraft.validation.guardrailNameRequired",
-  "Binary guardrails require a baseline % between 0 and 100.": "wizardDraft.validation.guardrailBinaryBaselineRange",
-  "Continuous guardrails require baseline mean and positive std dev.": "wizardDraft.validation.guardrailContinuousFields",
-  "Guardrail metric type must be either binary or continuous.": "wizardDraft.validation.guardrailMetricType",
-  "Metric type must be either binary or continuous.": "wizardDraft.validation.metricType"
-};
 
 // analysis_mode has no field.options in field-config.ts (its Draft-step UI is a bespoke radio
 // pair, not the generic <select>), so its stored value needs its own translation lookup instead
@@ -41,6 +14,28 @@ const ANALYSIS_MODE_VALUE_KEYS: Record<string, string> = {
   frequentist: "wizardDraft.analysisFramework.frequentist",
   bayesian: "wizardDraft.analysisFramework.bayesian"
 };
+
+function describeGuardrails(metrics: GuardrailMetricDraft[]): string {
+  const locale = i18n.resolvedLanguage;
+  const numbers = new Intl.NumberFormat(locale === "ar" ? "ar-u-nu-latn" : locale, { maximumSignificantDigits: 17 });
+  const number = (value: number | "" | undefined) => typeof value === "number" ? numbers.format(value) : "—";
+  return metrics.map(metric => {
+    const { name, metric_type: type, direction = "increase_is_bad", non_inferiority_margin_pct: margin } = metric;
+    const harm = direction === "increase_is_bad" ? t("wizardReview.harmIncrease")
+      : direction === "decrease_is_bad" ? t("wizardReview.harmDecrease") : direction;
+    // The service treats an omitted margin as zero tolerance.
+    const details = { harm, margin: number(margin === "" || margin == null ? 0 : margin) };
+    if (type === "binary") {
+      return t("wizardReview.binaryGuardrail", { name, ...details, rate: number(metric.baseline_rate) });
+    }
+    if (type === "continuous") {
+      return t("wizardReview.continuousGuardrail", {
+        name, ...details, mean: number(metric.baseline_mean), std: number(metric.std_dev)
+      });
+    }
+    return `${name ?? "—"} (${type || "—"})`;
+  }).join(" · ");
+}
 
 function translateReviewValue(item: ReviewItem): string {
   if (typeof item.rawValue === "boolean") {
@@ -109,13 +104,10 @@ export default function WizardReviewStep({
     items: section.items.map((item) => ({
       ...item,
       label: t(`wizardDraft.fields.${item.section}.${item.key}`, { defaultValue: item.label }),
-      value: translateReviewValue(item)
+      value: item.key === "guardrail_metrics" ? describeGuardrails(form.metrics.guardrail_metrics) : translateReviewValue(item)
     }))
   }));
-  const translatedValidationErrors = validationErrors.map((issue) => {
-    const key = reviewValidationIssueKeys[issue];
-    return key ? t(key) : issue;
-  });
+  const translatedValidationErrors = validationErrors.map(translateValidationIssue);
 
   return (
     <div className={`${styles.section} ${styles["step-content"]}`}>
@@ -138,11 +130,7 @@ export default function WizardReviewStep({
           </ul>
         </div>
       ) : null}
-      {!canUseCompute ? (
-        <div className="callout">
-          <span>{backendMutationMessage}</span>
-        </div>
-      ) : null}
+      {!canUseCompute ? <WizardBackendNotice message={backendMutationMessage} /> : null}
       <div className="two-col">
         {reviewSections.map((section) => (
           <div key={section.title} className="card">

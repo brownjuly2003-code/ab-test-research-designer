@@ -17,12 +17,16 @@ export interface WizardState {
 
 const onboardingStorageKey = "ab-test:onboarding-seen";
 
-function readOnboardingSeen(): boolean {
+function readOnboardingSeen(fallback = false): boolean {
   if (typeof window === "undefined") {
     return false;
   }
 
-  return window.localStorage.getItem(onboardingStorageKey) === "true";
+  try {
+    return window.localStorage.getItem(onboardingStorageKey) === "true";
+  } catch {
+    return fallback;
+  }
 }
 
 function persistOnboardingState(showOnboarding: boolean) {
@@ -60,10 +64,10 @@ export const useWizardStore = create<WizardState>((set) => ({
     persistOnboardingState(false);
     set((state) => ({ step, showOnboarding: false, maxVisitedStep: Math.max(state.maxVisitedStep, step) }));
   },
-  hydrateWizard: () => set({
+  hydrateWizard: () => set((state) => ({
     step: 0,
     maxVisitedStep: 0,
     importingDraft: false,
-    showOnboarding: !readOnboardingSeen()
-  })
+    showOnboarding: !readOnboardingSeen(!state.showOnboarding)
+  }))
 }));

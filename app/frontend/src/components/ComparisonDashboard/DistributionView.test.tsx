@@ -87,6 +87,35 @@ describe("DistributionView", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each(["analysis_run_id", "updated_at"] as const)("discards pending simulations when %s changes on the same projects", async (field) => {
+    let completePrevious!: (result: typeof monteCarloComparisonResponse) => void;
+    vi.mocked(compareMultipleProjectsRequest).mockReturnValueOnce(new Promise((resolve) => { completePrevious = resolve; }));
+    const original = buildMultiProjectComparison();
+    const revised = buildMultiProjectComparison();
+    revised.projects[0][field] = field === "analysis_run_id" ? "new-run" : "2026-03-08T10:00:00Z";
+    vi.mocked(compareMultipleProjectsRequest).mockResolvedValueOnce(revised);
+
+    const view = await renderIntoDocument(<ComparisonDashboard comparison={original} onClose={vi.fn()} />);
+    try {
+      const toggleSelector = '[data-testid="comparison-distribution-toggle"]';
+      const toggle = view.container.querySelector<HTMLButtonElement>(toggleSelector)!;
+      await click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+      await view.rerender(<ComparisonDashboard comparison={revised} onClose={vi.fn()} />);
+      completePrevious(monteCarloComparisonResponse);
+      await flushEffects();
+
+      const revisedToggle = view.container.querySelector<HTMLButtonElement>(toggleSelector)!;
+      expect(revisedToggle.getAttribute("aria-expanded")).toBe("false");
+      expect(view.container.querySelector('[data-testid="comparison-distribution-probability-value-p-1"]')).toBeNull();
+      await click(revisedToggle);
+      expect(compareMultipleProjectsRequest).toHaveBeenCalledTimes(2);
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it("loads Monte-Carlo data when the disclosure is opened", async () => {
     vi.mocked(compareMultipleProjectsRequest).mockResolvedValueOnce(
       monteCarloComparisonResponse as never
@@ -108,7 +137,11 @@ describe("DistributionView", () => {
 
       expect(compareMultipleProjectsRequest).toHaveBeenCalledWith(
         ["p-1", "p-2", "p-3"],
-        { includeMonteCarlo: true, monteCarloSimulations: 10000 }
+        {
+          includeMonteCarlo: true,
+          monteCarloSimulations: 10000,
+          analysisRunIds: { "p-1": "run-1", "p-2": "run-2", "p-3": "run-3" }
+        }
       );
     } finally {
       await view.unmount();

@@ -31,11 +31,16 @@ may be negative. This module is stdlib-only and holds pure functions; assembling
 statistics and the response shape lives in the service layer.
 """
 
-from math import isfinite, sqrt
+from math import erfc, fsum, isfinite, sqrt
 from statistics import NormalDist
 from typing import Any
 
-from app.backend.app.stats.binary import standard_normal_sf
+from app.backend.app.stats.binary import (
+    binomial_rate_variance,
+    two_sided_normal_critical,
+    two_sided_normal_power,
+)
+from app.backend.app.stats.intervals import symmetric_test_interval
 
 _STANDARD_NORMAL = NormalDist()
 
@@ -52,8 +57,7 @@ def binary_point_variance(conversions: int, n: int) -> tuple[float, float] | Non
     """
     if n < 1:
         return None
-    rate = conversions / n
-    return rate, rate * (1.0 - rate) / n
+    return conversions / n, binomial_rate_variance(conversions, n)
 
 
 def continuous_point_variance(
@@ -121,32 +125,34 @@ def combine_strata(strata: list[dict[str, Any]], alpha: float = 0.05) -> dict[st
     if not usable or total <= 0:
         return None
 
-    effect = 0.0
-    variance = 0.0
-    for stratum in usable:
-        weight = int(stratum["n"]) / total
-        effect += weight * float(stratum["delta"])
-        variance += weight * weight * float(stratum["variance"])
+    weights = [int(stratum["n"]) / total for stratum in usable]
+    effect = fsum(weight * float(s["delta"]) for weight, s in zip(weights, usable, strict=True))
+    variance = fsum(weight * weight * float(s["variance"]) for weight, s in zip(weights, usable, strict=True))
     if variance <= 0:
         return None
 
     standard_error = sqrt(variance)
     test_statistic = effect / standard_error
-    p_value = 2.0 * standard_normal_sf(abs(test_statistic))
-    z_critical = _STANDARD_NORMAL.inv_cdf(1.0 - alpha / 2.0)
-    # Achieved power of the two-sided z-test at the observed effect (same form as the binary /
-    # continuous / ratio estimators): P(reject | observed |z|) = Φ(|z|−z_crit) + Φ(−z_crit−|z|).
-    power_achieved = _STANDARD_NORMAL.cdf(abs(test_statistic) - z_critical) + _STANDARD_NORMAL.cdf(
-        -z_critical - abs(test_statistic)
-    )
+    abs_z = abs(test_statistic)
+    p_value = erfc(abs_z / sqrt(2))
+    z_critical = two_sided_normal_critical(alpha)
+    if effect == 0:
+        ci_upper = z_critical * standard_error
+        ci_lower = -ci_upper
+        power_achieved = alpha
+    else:
+        ci_lower, ci_upper = symmetric_test_interval(
+            effect, standard_error, z_critical, p_value, alpha, _STANDARD_NORMAL.pdf
+        )
+        power_achieved = two_sided_normal_power(abs_z, z_critical)
     return {
         "effect": effect,
         "variance": variance,
         "standard_error": standard_error,
         "test_statistic": test_statistic,
         "p_value": _bounded_probability(p_value),
-        "ci_lower": effect - z_critical * standard_error,
-        "ci_upper": effect + z_critical * standard_error,
+        "ci_lower": ci_lower,
+        "ci_upper": ci_upper,
         "ci_level": 1.0 - alpha,
         "is_significant": p_value < alpha,
         "power_achieved": _bounded_probability(power_achieved),

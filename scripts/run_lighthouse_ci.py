@@ -48,17 +48,8 @@ def terminate_process(process: subprocess.Popen[str]) -> None:
             process.send_signal(signal.CTRL_BREAK_EVENT)
             process.wait(timeout=10)
             return
-        except (subprocess.TimeoutExpired, ValueError):
+        except (subprocess.TimeoutExpired, ValueError, OSError):
             pass
-
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        process.wait(timeout=10)
-        return
 
     process.terminate()
     try:
@@ -68,9 +59,14 @@ def terminate_process(process: subprocess.Popen[str]) -> None:
         process.wait(timeout=10)
 
 
-def choose_port() -> int:
+def choose_port(requested: int) -> int:
+    # A /health probe on an occupied port could reach an unrelated application
+    # before Uvicorn has had a chance to report its bind error.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
-        candidate.bind((BACKEND_HOST, 0))
+        try:
+            candidate.bind((BACKEND_HOST, requested))
+        except (OSError, OverflowError) as error:
+            raise SystemExit(f"Cannot bind to {BACKEND_HOST}:{requested}. Use --port 0 to select a free port.") from error
         return int(candidate.getsockname()[1])
 
 
@@ -92,23 +88,16 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
-    port = choose_port() if args.port == 0 else args.port
-    dist_dir = Path(args.dist_dir)
-    if not dist_dir.is_absolute():
-        dist_dir = ROOT_DIR / dist_dir
-    dist_dir = dist_dir.resolve()
-
-    if not (dist_dir / "index.html").exists():
-        raise RuntimeError(f"Frontend dist is missing: {dist_dir}")
-
-    temp_dir = Path(tempfile.mkdtemp(prefix="ab-test-lighthouse-"))
-    backend_env = os.environ.copy()
+def child_environments(port: int, dist_dir: Path, temp_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
+    # LHCI also reads nested options such as LHCI_UPLOAD__TARGET from the
+    # environment. Keep the local report target and the temporary DB isolated.
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith(("AB_", "LHCI_"))}
+    backend_env = env.copy()
     backend_env.update(
         {
             "AB_ENV": "lighthouse",
             "AB_DB_PATH": str(temp_dir / "projects.sqlite3"),
+            "AB_ARTIFACT_ROOT": str(temp_dir / "artifacts"),
             "AB_HOST": BACKEND_HOST,
             "AB_PORT": str(port),
             "AB_SERVE_FRONTEND_DIST": "true",
@@ -118,43 +107,59 @@ def main() -> int:
         }
     )
 
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    backend_process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "app.backend.app.main:app",
-            "--host",
-            BACKEND_HOST,
-            "--port",
-            str(port),
-        ],
-        cwd=ROOT_DIR,
-        env=backend_env,
-        creationflags=creationflags,
-    )
+    env["LHCI_URL"] = f"http://{BACKEND_HOST}:{port}/"
+    return backend_env, env
 
-    try:
-        base_url = f"http://{BACKEND_HOST}:{port}/"
-        wait_for_http(f"{base_url}health", timeout_seconds=30, process=backend_process)
-        lhci_env = os.environ.copy()
-        lhci_env["LHCI_URL"] = base_url
-        completed = subprocess.run(
+
+def main() -> int:
+    args = parse_args()
+    port = choose_port(args.port)
+    dist_dir = (ROOT_DIR / args.dist_dir).resolve()
+
+    if not (dist_dir / "index.html").is_file():
+        raise RuntimeError(f"Frontend dist is missing: {dist_dir}")
+
+    with tempfile.TemporaryDirectory(prefix="ab-test-lighthouse-") as temp_dir:
+        backend_env, lhci_env = child_environments(port, dist_dir, Path(temp_dir))
+        base_url = lhci_env["LHCI_URL"]
+        backend_process = subprocess.Popen(
             [
-                NPX_EXECUTABLE,
-                "--yes",
-                f"@lhci/cli@{LHCI_VERSION}",
-                "autorun",
-                f"--collect.url={base_url}",
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "app.backend.app.main:app",
+                "--host",
+                BACKEND_HOST,
+                "--port",
+                str(port),
+                "--workers",
+                "1",
             ],
             cwd=ROOT_DIR,
-            env=lhci_env,
-            check=False,
+            env=backend_env,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )
-        return completed.returncode
-    finally:
-        terminate_process(backend_process)
+
+        try:
+            wait_for_http(f"{base_url}health", timeout_seconds=30, process=backend_process)
+            completed = subprocess.run(
+                [
+                    NPX_EXECUTABLE,
+                    "--yes",
+                    f"@lhci/cli@{LHCI_VERSION}",
+                    "autorun",
+                    f"--collect.url={base_url}",
+                    "--failOnUploadFailure",
+                ],
+                cwd=ROOT_DIR,
+                env=lhci_env,
+                check=False,
+            )
+            return completed.returncode
+        except FileNotFoundError as error:
+            raise SystemExit("Lighthouse CI requires npx. Install Node.js with npm and check your PATH.") from error
+        finally:
+            terminate_process(backend_process)
 
 
 if __name__ == "__main__":

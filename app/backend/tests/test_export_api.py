@@ -2,6 +2,8 @@ import base64
 import re
 import sys
 import xml.etree.ElementTree as ET
+from email.message import Message
+from html import escape
 from pathlib import Path
 
 import pytest
@@ -98,7 +100,7 @@ def _report_payload() -> dict:
     return build_experiment_report(payload, calculation_result)
 
 
-def _standalone_payload() -> dict:
+def _standalone_payload(**calculation_overrides: object) -> dict:
     report = _report_payload()
     calculation_result = calculate_experiment_metrics(
         {
@@ -114,6 +116,7 @@ def _standalone_payload() -> dict:
             "seasonality_present": True,
             "active_campaigns_present": False,
             "long_test_possible": True,
+            **calculation_overrides,
         }
     )
     return {
@@ -542,6 +545,202 @@ def test_export_html_endpoint_returns_html_document() -> None:
     assert "Executive Summary" in content
 
 
+@pytest.mark.parametrize("endpoint", ["markdown", "html"])
+@pytest.mark.parametrize("language", ["en", "ru", "de", "es", "fr", "zh", "ar"])
+def test_report_exports_show_generated_guardrail_estimates(endpoint: str, language: Language) -> None:
+    payload = _report_payload()
+    response = TestClient(create_app()).post(
+        f"/api/v1/export/{endpoint}", json=payload, headers={"Accept-Language": language},
+    )
+
+    assert response.status_code == 200
+    content = response.json()["content"]
+    binary, continuous = payload["guardrail_metrics"]
+    percentage_points = translate("report.guardrails.percentage_points", language=language)
+    assert "report.guardrails." not in content
+    assert translate("report.guardrails.baseline", language=language) in content
+    assert translate("export.project.detectable_mde", language=language) in content
+    assert "2.4%" in content
+    assert f"{binary['detectable_mde_pp']} {percentage_points}" in content
+    if endpoint == "markdown":
+        assert f"| Refund value | continuous | 18 | {continuous['detectable_mde_absolute']} |" in content
+    else:
+        assert (
+            "<td>Refund value</td><td>continuous</td><td>18</td>"
+            f"<td>{continuous['detectable_mde_absolute']}</td>"
+        ) in content
+    for item in (binary, continuous):
+        assert escape(item["note"]) in content
+
+
+@pytest.mark.parametrize("endpoint", ["markdown", "html"])
+def test_report_exports_preserve_zero_and_escape_guardrail_details(endpoint: str) -> None:
+    payload = _report_payload()
+    binary, continuous = payload["guardrail_metrics"]
+    binary.update(name="*Error* | <b>", baseline=0, detectable_mde_pp=0, note="<script>|x\nnext")
+    continuous.update(detectable_mde_absolute=0)
+    payload["metrics_plan"]["guardrail"][0] = binary["name"]
+    response = TestClient(create_app()).post(f"/api/v1/export/{endpoint}", json=payload)
+
+    assert response.status_code == 200
+    content = response.json()["content"]
+    if endpoint == "markdown":
+        assert r"| \*Error\* \| &lt;b&gt; | binary | 0% | 0 pp | &lt;script&gt;\|x next |" in content
+        assert "| Refund value | continuous | 18 | 0 |" in content
+    else:
+        assert "<tr><td>*Error* | &lt;b&gt;</td><td>binary</td><td>0%</td><td>0 pp</td>" in content
+        assert "<td>&lt;script&gt;|x\nnext</td></tr>" in content
+        assert "<tr><td>Refund value</td><td>continuous</td><td>18</td><td>0</td>" in content
+    assert "<script>" not in content
+    assert "<b>" not in content
+
+
+@pytest.mark.parametrize("endpoint", ["markdown", "html"])
+def test_report_exports_keep_historical_guardrail_names(endpoint: str) -> None:
+    payload = _report_payload()
+    payload.pop("guardrail_metrics")
+    response = TestClient(create_app()).post(f"/api/v1/export/{endpoint}", json=payload)
+
+    assert response.status_code == 200
+    content = response.json()["content"]
+    assert "Payment error rate" in content
+    assert "Detectable MDE" not in content
+
+
+@pytest.mark.parametrize("endpoint", ["markdown", "html"])
+def test_report_exports_keep_guardrail_notes_without_a_detectable_mde(endpoint: str) -> None:
+    payload = _report_payload()
+    payload["guardrail_metrics"][0].update(detectable_mde_pp=None, note="Estimate unavailable")
+    response = TestClient(create_app()).post(f"/api/v1/export/{endpoint}", json=payload)
+
+    assert response.status_code == 200
+    content = response.json()["content"]
+    if endpoint == "markdown":
+        assert "| 2.4% | — | Estimate unavailable |" in content
+    else:
+        assert "<td>2.4%</td><td>—</td><td>Estimate unavailable</td>" in content
+
+
+@pytest.mark.parametrize(("weights", "method", "cluster", "legacy", "heading"), [
+    ([4, 1], "z_test", False, False, "Average n per variant"),
+    ([4, 1], "z_test", False, True, "Planned sample n"),
+    ([4, 1], "fisher_exact", False, False, None),
+    ([4, 1], "z_test", True, False, None),
+    ([1, 1], "z_test", False, False, None),
+])
+def test_text_exports_identify_what_the_planned_sample_measures(
+    weights: list[int], method: str, cluster: bool, legacy: bool, heading: str | None,
+) -> None:
+    client = TestClient(create_app())
+    project = _comparison_project_payload("Sample sizes")
+    project["setup"]["traffic_split"] = weights
+    cluster_params = {"randomization_unit": "cluster", "avg_cluster_size": 20, "icc": 0.1} if cluster else {}
+    project["setup"].update(cluster_params)
+    metrics = {"baseline_value": 0.25, "mde_pct": 50, "planned_test": method}
+    project["metrics"].update(metrics)
+    response = client.post("/api/v1/design", json=project)
+    assert response.status_code == 200, response.text
+    report = response.json()
+    standalone = _standalone_payload(traffic_split=weights, **metrics, **cluster_params)
+    standalone["design"] = report["experiment_design"]
+    if legacy:
+        report["calculations"].pop("planned_test", None)
+        standalone["calculation"]["calculation_summary"].pop("planned_test")
+    size = report["calculations"]["sample_size_per_variant"]
+
+    for endpoint, payload in (("markdown", report), ("html", report), ("html-standalone", standalone)):
+        response = client.post(f"/api/v1/export/{endpoint}", json=payload)
+        assert response.status_code == 200
+        if endpoint == "markdown":
+            assert f"- {heading or 'Sample size per variant'}: {size}\n" in response.json()["content"]
+        elif endpoint == "html":
+            assert f'<div class="summary-label">{heading or "Users / variant"}</div>' in response.json()["content"]
+        else:
+            assert f'{size:,}</div><div class="metric-label">{heading or "Users / variant"}</div>' in response.text
+            assert f'>{heading or "Sample size / variant"}</text>' in response.text
+
+
+def test_unequal_sequential_report_distinguishes_planned_and_fixed_total_samples() -> None:
+    client = TestClient(create_app())
+    project = _comparison_project_payload("Sequential allocation")
+    project["setup"]["traffic_split"] = [4, 1]
+    project["constraints"]["n_looks"] = 3
+    response = client.post("/api/v1/design", json=project)
+    assert response.status_code == 200, response.text
+    report = response.json()
+    standalone = _standalone_payload(traffic_split=[4, 1], n_looks=3)
+    standalone["design"] = report["experiment_design"]
+    calculation = standalone["calculation"]
+    fixed_total = calculation["results"]["total_sample_size"]
+    assert f"{calculation['sequential_total_sample_size']} users in total" in report["executive_summary"]
+    assert any(f"{fixed_total:,} users in total" in note for note in report["calculations"]["assumptions"])
+    response = client.post("/api/v1/export/html-standalone", json=standalone)
+    assert response.status_code == 200
+    assert f"{fixed_total:,} users in total" in response.text
+
+
+@pytest.mark.parametrize("endpoint", ["markdown", "html", "html-standalone"])
+@pytest.mark.parametrize(("weights", "variant_count", "expected"), [
+    ([4, 1], 2, "80% / 20%"),
+    ([1, 2, 3], 3, "16.67% / 33.33% / 50%"),
+    ([1, 31], 2, "3.13% / 96.88%"),
+    ([99_999, 1], 2, "99.999% / 0.001%"),
+    ([1, 30_000], 2, "0.0033% / 99.9967%"),
+    ([4], 2, "—"),
+    ([], 2, "—"),
+    ([0, 1], 2, "—"),
+])
+def test_report_exports_display_traffic_weights_as_percentages(
+    endpoint: str, weights: list[int], variant_count: int, expected: str,
+) -> None:
+    standalone = endpoint == "html-standalone"
+    payload = _standalone_payload() if standalone else _report_payload()
+    design = payload["design" if standalone else "experiment_design"]
+    design["traffic_split"] = weights
+    if variant_count == 3:
+        design["variants"].append({"name": "C", "description": "Third variant"})
+
+    response = TestClient(create_app()).post(f"/api/v1/export/{endpoint}", json=payload)
+
+    assert response.status_code == 200
+    content = response.text if standalone else response.json()["content"]
+    if endpoint == "markdown":
+        assert f"- Traffic split: {expected}\n" in content
+    else:
+        assert f"<th>Traffic split</th><td>{expected}</td>" in content
+
+
+@pytest.mark.parametrize("legacy_weights", [None, "4, 1", [4, None], [4, "<script>"]])
+def test_standalone_export_leaves_unreadable_traffic_weights_unspecified(legacy_weights: object) -> None:
+    payload = _standalone_payload()
+    if legacy_weights is None:
+        payload["design"].pop("traffic_split")
+    else:
+        payload["design"]["traffic_split"] = legacy_weights
+
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload)
+
+    assert response.status_code == 200
+    assert "<th>Traffic split</th><td>—</td>" in response.text
+
+
+@pytest.mark.parametrize(("weights", "expected"), [
+    ([2, 0.5], "80% / 20%"),
+    ([1e308, 1e308], "50% / 50%"),
+    ([1e308, 1], ">99.99% / 1e-306%"),
+])
+def test_standalone_export_normalizes_finite_json_numeric_weights(
+    weights: list[float], expected: str,
+) -> None:
+    payload = _standalone_payload()
+    payload["design"]["traffic_split"] = weights
+
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload)
+
+    assert response.status_code == 200
+    assert f"<th>Traffic split</th><td>{escape(expected)}</td>" in response.text
+
+
 @pytest.mark.parametrize("endpoint", ["html", "html-standalone"])
 @pytest.mark.parametrize(("header", "language", "direction"), [
     ("ar-EG", "ar", "rtl"),
@@ -592,6 +791,106 @@ def test_export_html_standalone_endpoint_returns_self_contained_html_document() 
     assert "<li>Validate event quality before launch.</li>" in response.text
 
 
+def test_standalone_html_download_preserves_the_unicode_project_name() -> None:
+    payload = _standalone_payload()
+    payload["project_name"] = "Тест оплаты 50%"
+    origin = "http://127.0.0.1:5173"
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload, headers={"Origin": origin})
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == origin
+    exposed = response.headers.get("access-control-expose-headers", "")
+    assert "content-disposition" in [name.strip().lower() for name in exposed.split(",")]
+    header = Message()
+    header["Content-Disposition"] = response.headers["content-disposition"]
+    assert header.get_filename() == "Тест оплаты 50%-report.html"
+    assert payload["project_name"] in response.text
+
+
+def test_standalone_html_uses_fixed_metrics_when_an_interim_look_is_incomplete() -> None:
+    payload = _standalone_payload(n_looks=3)
+    calculation = payload["calculation"]
+    fixed = calculation["results"]
+    calculation["sequential_boundaries"][1]["info_fraction"] = None
+
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload)
+
+    assert response.status_code == 200
+    assert re.findall(r'<div class="metric-value">([^<]*)</div>', response.text)[:4] == [
+        f"{fixed['sample_size_per_variant']:,}", str(fixed["estimated_duration_days"]),
+        f"{fixed['total_sample_size']:,}", "0.05",
+    ]
+    assert "Fixed-horizon estimates are shown" in response.text
+    assert "Power Curve Approximation" in response.text
+
+
+def test_standalone_html_keeps_readable_assumptions_and_warnings_from_a_partial_calculation() -> None:
+    payload = _standalone_payload()
+    calculation = payload["calculation"]
+    calculation["assumptions"] = [None, "Traffic is stable.", {"state": "pending"}]
+    calculation["warnings"] = [
+        {},
+        {"code": "LOW_TRAFFIC", "severity": "medium", "message": "Review the daily traffic."},
+        {"code": None, "severity": ["medium"], "message": "Confirm the traffic source."},
+        {"code": "SEASONALITY_PRESENT", "severity": "medium", "message": {"state": "pending"}},
+    ]
+
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload)
+
+    assert response.status_code == 200
+    assert "<li>Traffic is stable.</li>" in response.text
+    assert '<div class="warning-medium"><strong>LOW_TRAFFIC</strong>' in response.text
+    assert "Review the daily traffic." in response.text
+    assert "Confirm the traffic source." in response.text
+    assert "SEASONALITY_PRESENT" in response.text
+    assert "<li>None</li>" not in response.text
+    assert "pending" not in response.text
+    assert "<strong>None</strong>" not in response.text
+    assert "<strong>warning</strong><div></div>" not in response.text
+
+
+def test_standalone_html_keeps_metrics_when_the_planned_test_is_unreadable() -> None:
+    payload = _standalone_payload(
+        metric_type="continuous", baseline_value=25, std_dev=10, planned_test="tost", equivalence_margin_pct=5,
+    )
+    calculation = payload["calculation"]
+    calculation["calculation_summary"]["planned_test"] = {"state": "pending"}
+
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload)
+
+    assert response.status_code == 200
+    n = calculation["results"]["sample_size_per_variant"]
+    assert f'<div class="metric-value">{n:,}</div>' in response.text
+    assert "Power Curve Approximation" not in response.text
+    assert "Sensitivity Table" in response.text
+
+
+@pytest.mark.parametrize(("metric_type", "planned_test", "has_curve"), [
+    ("binary", "tost", False),
+    ("unknown", "z_test", False),
+    (["binary"], None, False),
+    ("binary", None, True),
+    (None, "z_test", True),
+    (None, None, True),
+])
+def test_standalone_html_matches_planned_test_to_recorded_metric(
+    metric_type: str | list[str] | None, planned_test: str | None, has_curve: bool,
+) -> None:
+    payload = _standalone_payload()
+    summary = payload["calculation"]["calculation_summary"]
+    for key, value in (("metric_type", metric_type), ("planned_test", planned_test)):
+        if value is None:
+            summary.pop(key)
+        else:
+            summary[key] = value
+
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload)
+
+    assert response.status_code == 200
+    assert ("Power Curve Approximation" in response.text) == has_curve
+    assert '<div class="metric-value">0.05</div><div class="metric-label">Alpha</div>' in response.text
+
+
 @pytest.mark.parametrize(("language", "nine_days"), [
     ("en", "9d"), ("ru", "9 дн."), ("de", "9 Tg."), ("es", "9 d"),
     ("fr", "9 j"), ("zh", "9天"), ("ar", "9 ي"),
@@ -617,6 +916,72 @@ def test_standalone_export_localizes_both_charts(language: Language, nine_days: 
     assert label("duration") not in grid_text  # Rows represent MDE; duration is a cell value.
 
 
+def test_standalone_curve_recovers_the_equivalence_method_from_the_report() -> None:
+    payload = _standalone_payload(metric_type="continuous", baseline_value=45, std_dev=12, planned_test="tost", equivalence_margin_pct=5)
+    calculation = payload["calculation"]
+    report = _report_payload()["calculations"]
+    report["planned_test"] = calculation["calculation_summary"].pop("planned_test")
+    payload["report_calculations"] = report
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload)
+    assert response.status_code == 200, response.text
+    title = re.search(r"<title>0\.70 · n=([\d,]+)</title>", response.text)
+    assert title is not None
+    direct = _standalone_payload(metric_type="continuous", baseline_value=45, std_dev=12, planned_test="tost", equivalence_margin_pct=5, power=0.7)
+    assert int(title[1].replace(",", "")) == pytest.approx(direct["calculation"]["results"]["sample_size_per_variant"], abs=2)
+
+
+@pytest.mark.parametrize("power", [0.79998, 0.80002])
+def test_standalone_power_curve_marks_the_exact_configured_sample_size(power: float) -> None:
+    payload = _standalone_payload(power=power)
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload)
+
+    assert response.status_code == 200
+    curve, _ = [ET.fromstring(svg) for svg in re.findall(r"<svg\b.*?</svg>", response.text, re.DOTALL)]
+    tick = next((node for node in curve.iter("text") if node.text == str(power)), None)
+    assert tick is not None
+    assert len(list(curve.iter("circle"))) == 5
+    assert any((node.text or "").startswith("0.80 · n=") for node in curve.iter("title"))
+    sample = payload["calculation"]["results"]["sample_size_per_variant"]
+    assert any(
+        dot.get("cx") == tick.get("x") and group.findtext("text") == f"{sample:,}"
+        for group in curve.iter("g")
+        if (dot := group.find("circle")) is not None
+    )
+
+
+def test_standalone_sensitivity_grid_distinguishes_close_power_and_mde_labels() -> None:
+    payload = _standalone_payload()
+    cells = payload["sensitivity"]["cells"]
+    cells[1]["power"] = 0.8002
+    cells[2]["mde"] = 5.0000001
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload)
+
+    assert response.status_code == 200
+    _, grid = [ET.fromstring(svg) for svg in re.findall(r"<svg\b.*?</svg>", response.text, re.DOTALL)]
+    labels = {node.text for node in grid.iter("text")}
+    assert {"0.80", "0.8002", "5", "5.0000001"} <= labels
+
+
+@pytest.mark.parametrize("omit_duration", [False, True], ids=["null", "missing"])
+def test_standalone_export_preserves_sensitivity_cells_without_duration(omit_duration: bool) -> None:
+    payload = _standalone_payload()
+    cell = payload["sensitivity"]["cells"][0]
+    if omit_duration:
+        cell.pop("duration_days")
+    else:
+        cell["duration_days"] = None
+
+    response = TestClient(create_app()).post("/api/v1/export/html-standalone", json=payload)
+
+    assert response.status_code == 200
+    assert "Power Curve Approximation" in response.text
+    assert "Sensitivity Table" in response.text
+    grid = ET.fromstring(re.findall(r"<svg\b.*?</svg>", response.text, re.DOTALL)[1])
+    labels = [node.text for node in grid.iter("text")]
+    assert {"n=11,234", "n=14,456", "11d"} <= set(labels)
+    assert labels.count(translate("export.standalone.na", language="en")) == 2
+
+
 @pytest.mark.parametrize("p_value", [0.049, 0.050001, 0.000002])
 def test_standalone_html_preserves_statistical_precision(p_value: float) -> None:
     payload = _standalone_payload()
@@ -633,6 +998,53 @@ def test_standalone_html_preserves_statistical_precision(p_value: float) -> None
     ]:
         assert f'<div class="metric-value">{value}</div><div class="metric-label">{label}</div>' in response.text
     assert "<th>Confidence interval</th><td>-0.0003 to 0.0027</td>" in response.text
+
+
+@pytest.mark.parametrize(
+    ("control", "treatment", "exposure", "ratio", "ratio_text", "relative"),
+    [
+        (1, 1, 100_001, 100_000 / 100_001, "0.99999", f"{-100 / 100_001}%"),
+        (0, 36, 100_000, None, "undefined (no control events)", "—"),
+        (36, 0, 100_000, 0, "0.0000", "-100%"),
+    ],
+)
+def test_poisson_estimates_survive_project_reload_and_standalone_export(
+    control: int, treatment: int, exposure: int, ratio: float | None, ratio_text: str, relative: str,
+) -> None:
+    client = TestClient(create_app())
+    request = {"metric_type": "count", "count": {
+        "control_events": control, "control_exposure": 100_000,
+        "treatment_events": treatment, "treatment_exposure": exposure, "alpha": 0.05,
+    }}
+    calculated = client.post("/api/v1/results", json=request)
+    assert calculated.status_code == 200
+    analysis = calculated.json()
+    assert analysis["effect_size"] == ratio
+    if control == treatment:
+        assert analysis["observed_effect"] == -1 / 10_000_100_000
+    else:
+        assert 0.9999 < analysis["power_achieved"] < 1
+
+    project = _comparison_project_payload("Poisson event rates", "count")
+    project["additional_context"]["observed_results"] = {"request": request, "analysis": analysis}
+    created = client.post("/api/v1/projects", json=project)
+    assert created.status_code == 200
+    loaded = client.get(f"/api/v1/projects/{created.json()['id']}")
+    assert loaded.status_code == 200
+    saved = loaded.json()["payload"]["additional_context"]["observed_results"]
+    assert saved["request"]["count"] == request["count"]
+    assert saved["analysis"] == analysis
+
+    payload = _standalone_payload(metric_type="count")
+    payload["results"] = saved["analysis"]
+    exported = client.post("/api/v1/export/html-standalone", json=payload)
+    assert exported.status_code == 200
+    assert f"Rate ratio {ratio_text}." in exported.text
+    for label, value in [
+        ("Observed effect", analysis["observed_effect"]), ("Relative change", relative),
+        ("Power achieved", analysis["power_achieved"]),
+    ]:
+        assert f'<div class="metric-value">{value}</div><div class="metric-label">{label}</div>' in exported.text
 
 
 def test_trimmed_effect_survives_project_reload_and_standalone_export() -> None:

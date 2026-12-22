@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 import type { AnalysisResponsePayload, ProjectHistory, SavedProject, WarningItem } from "../../../lib/experiment";
 import type { SensitivityResponse } from "../../../lib/generated/api-contract";
 import { t } from "../../../i18n";
-import { formatCount } from "../../../lib/formatNumber";
-import { plannedDesignSize } from "../../../lib/plannedDesign";
+import { formatCount, formatDailyTraffic, formatReductionPercent, formatSensitivityNumber } from "../../../lib/formatNumber";
+import { plannedDesignSize, sampleSizeBasis } from "../../../lib/plannedDesign";
 import Icon from "../../Icon";
 import MetricCard from "../../MetricCard";
 import styles from "../../ResultsPanel.module.css";
@@ -21,10 +21,10 @@ type SensitivityOverviewProps = {
   backendMutationMessage: string;
   sensitivityData: SensitivityResponse | null;
   sensitivityLoading: boolean;
-  sensitivityUnavailableMessage: string;
+  sensitivityUnavailableMessage: ReactNode;
   standaloneExporting: boolean;
   standaloneExportError: string;
-  canExportPdf: boolean;
+  canExportSavedReport: boolean;
   onExportReport: (format: "markdown" | "html") => void;
   onExportPdf: () => void;
   onExportProjectData: (format: "csv" | "xlsx") => void;
@@ -56,24 +56,56 @@ export default function SensitivityOverview({
   sensitivityUnavailableMessage,
   standaloneExporting,
   standaloneExportError,
-  canExportPdf,
+  canExportSavedReport,
   onExportReport,
   onExportPdf,
   onExportProjectData,
   onExportStandalone
 }: SensitivityOverviewProps) {
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const savedReportButton = {
+    disabled: !canUseCompute || !canExportSavedReport,
+    title: canExportSavedReport ? undefined : t("results.panel.saveSnapshotBeforeExport")
+  };
   const warnings = displayedAnalysis.calculations.warnings ?? [];
   const warningSeverity = getHighestSeverity(warnings);
-  const variantsCount = displayedAnalysis.report.experiment_design?.variants.length ?? 0;
+  const design = displayedAnalysis.report.experiment_design;
+  const variantsCount = design?.variants?.length || design?.traffic_split?.length || 0;
   // With interim looks the headline cards show the sequential maximum, the same numbers as the report.
   const planned = plannedDesignSize(displayedAnalysis.calculations);
+  const { results } = displayedAnalysis.calculations;
+  const { cuped_sample_size_per_variant: adjustedSize, cuped_variance_reduction_pct: varianceReduction } = displayedAnalysis.calculations;
+  // Both CUPED cards use fixed-horizon sizes. Whole participants and cluster
+  // inflation can make their relative change differ from rho squared.
+  const originalSize = results.sample_size_per_variant;
+  const sampleSavings = adjustedSize != null && adjustedSize > 0 && adjustedSize < originalSize
+    ? (originalSize - adjustedSize) / originalSize * 100
+    : 0;
+  const dailyTraffic = results.allocated_daily_traffic ?? results.effective_daily_traffic;
+  const sizeBasis = sampleSizeBasis(
+    displayedAnalysis.calculations, design?.traffic_split, displayedAnalysis.report.calculations, variantsCount
+  );
+  const sampleSizeTitle = t({
+    average: "results.sensitivityOverview.sampleSizeBreakdown.average",
+    perVariant: "results.sensitivityOverview.cards.perVariant",
+    unknown: "livePreview.sampleSize"
+  }[sizeBasis]);
+  const sampleSizeUnit = t({
+    average: "livePreview.averageUsersPerVariant",
+    perVariant: "results.sensitivityOverview.bayesianEstimate.usersPerVariant",
+    unknown: "livePreview.users"
+  }[sizeBasis]);
   const sequentialMaximum = t("results.sequentialDesign.maximumLabel");
+  const sampleSizeSubtitle = sizeBasis === "unknown"
+    ? [sampleSizeUnit, planned.sequential ? sequentialMaximum : ""].filter(Boolean).join(" · ")
+    : planned.sequential ? sequentialMaximum : t("results.sensitivityOverview.cards.sampleSizePerVariant");
   const fixedHorizonCompanion = t("results.sequentialDesign.fixedHorizonCompanion");
   const latestRun = projectHistory?.analysis_runs[0] ?? null;
   const latestExport = projectHistory?.export_events[0] ?? null;
   const currentMde = resolveCurrentMde(displayedAnalysis);
-  const currentPower = displayedAnalysis.calculations.calculation_summary.power;
+  const summary = displayedAnalysis.calculations.calculation_summary;
+  const currentPower = summary.power;
+  const adjustedAlpha = summary.adjusted_alpha ?? summary.alpha / Math.max(1, variantsCount - 1);
 
   return (
     <>
@@ -114,15 +146,15 @@ export default function SensitivityOverview({
           <Icon name="code" className="icon icon-inline" />
           {t("results.sensitivityOverview.exportHtml")}
         </button>
-        <button className="btn ghost" disabled={!canUseCompute || !canExportPdf} onClick={() => { setExportMenuOpen(false); onExportPdf(); }}>
+        <button className="btn ghost" {...savedReportButton} onClick={() => { setExportMenuOpen(false); onExportPdf(); }}>
           <Icon name="download" className="icon icon-inline" />
           {t("results.sensitivityOverview.exportPdf")}
         </button>
-        <button className="btn ghost" disabled={!canUseCompute} onClick={() => { setExportMenuOpen(false); onExportProjectData("csv"); }}>
+        <button className="btn ghost" {...savedReportButton} onClick={() => { setExportMenuOpen(false); onExportProjectData("csv"); }}>
           <Icon name="download" className="icon icon-inline" />
           {t("results.sensitivityOverview.exportCsv")}
         </button>
-        <button className="btn ghost" disabled={!canUseCompute} onClick={() => { setExportMenuOpen(false); onExportProjectData("xlsx"); }}>
+        <button className="btn ghost" {...savedReportButton} onClick={() => { setExportMenuOpen(false); onExportProjectData("xlsx"); }}>
           <Icon name="download" className="icon icon-inline" />
           {t("results.sensitivityOverview.exportXlsx")}
         </button>
@@ -137,14 +169,14 @@ export default function SensitivityOverview({
       <div className={styles["metric-grid"]}>
         <MetricCard
           icon="activity"
-          title={t("results.sensitivityOverview.cards.perVariant")}
+          title={sampleSizeTitle}
           value={planned.sampleSizePerVariant != null ? formatCount(planned.sampleSizePerVariant) : "-"}
-          subtitle={planned.sequential ? sequentialMaximum : t("results.sensitivityOverview.cards.sampleSizePerVariant")}
+          subtitle={sampleSizeSubtitle}
           meta={t("results.sensitivityOverview.cards.powerMeta", { power: String(displayedAnalysis.calculations.calculation_summary.power ?? "-") })}
           badge={displayedAnalysis.calculations.bonferroni_note ? <span className={styles["inline-note"]}>{t("results.sensitivityOverview.cards.bonferroni")}</span> : null}
         />
         <MetricCard icon="check" title={t("results.sensitivityOverview.cards.totalSample")} value={planned.totalSampleSize != null ? formatCount(planned.totalSampleSize) : "-"} subtitle={planned.sequential ? sequentialMaximum : t("results.sensitivityOverview.cards.totalSampleSubtitle")} meta={t("results.sensitivityOverview.cards.variantsMeta", { count: variantsCount })} />
-        <MetricCard icon="clock" title={t("results.sensitivityOverview.cards.duration")} value={t("livePreview.days", { count: Number(planned.estimatedDurationDays ?? 0) })} subtitle={planned.sequential ? sequentialMaximum : t("results.sensitivityOverview.cards.durationSubtitle")} meta={t("results.sensitivityOverview.cards.perDayMeta", { traffic: displayedAnalysis.calculations.results.effective_daily_traffic != null ? formatCount(displayedAnalysis.calculations.results.effective_daily_traffic) : "-" })} />
+        <MetricCard icon="clock" title={t("results.sensitivityOverview.cards.duration")} value={t("livePreview.days", { count: Number(planned.estimatedDurationDays ?? 0) })} subtitle={planned.sequential ? sequentialMaximum : t("results.sensitivityOverview.cards.durationSubtitle")} meta={t("results.sensitivityOverview.cards.perDayMeta", { traffic: dailyTraffic != null ? formatDailyTraffic(dailyTraffic) : "-" })} />
         <MetricCard icon="warning" title={t("results.sensitivityOverview.cards.warnings")} value={String(warnings.length)} subtitle={t("results.sensitivityOverview.cards.warningsSubtitle")} meta={getWarningSeverityLabel(warnings, t)} tone={warningSeverity === "high" ? "warning" : "default"} />
         {displayedAnalysis.calculations.design_effect != null ? (
           <MetricCard
@@ -160,31 +192,37 @@ export default function SensitivityOverview({
         ) : null}
       </div>
       {displayedAnalysis.calculations.bonferroni_note ? <div className={`callout ${styles["callout-info"]}`}><Icon name="info" className="icon icon-inline" /><span>{displayedAnalysis.calculations.bonferroni_note}</span></div> : null}
-      {displayedAnalysis.calculations.bayesian_sample_size_per_variant !== null ? (
+      {displayedAnalysis.calculations.bayesian_sample_size_per_variant != null ? (
         <div className={styles["cuped-panel"]}>
           <h3>{t("results.sensitivityOverview.bayesianEstimate.title")}</h3>
           <div className={styles["cuped-comparison"]}>
-            <div className={styles["cuped-card"]}><span className={styles["cuped-label"]}>{t("results.sensitivityOverview.bayesianEstimate.frequentist")}</span><span className={styles["cuped-value"]}>{formatCount(displayedAnalysis.calculations.results.sample_size_per_variant)}</span><span className={styles["cuped-unit"]}>{t("results.sensitivityOverview.bayesianEstimate.usersPerVariant")}</span></div>
+            <div className={styles["cuped-card"]}><span className={styles["cuped-label"]}>{t("results.sensitivityOverview.bayesianEstimate.frequentist")}</span><span className={styles["cuped-value"]}>{formatCount(results.sample_size_per_variant)}</span><span className={styles["cuped-unit"]}>{sampleSizeUnit}</span></div>
             <div className={styles["cuped-arrow"]}>{"->"}</div>
-            <div className={[styles["cuped-card"], styles["cuped-card-adjusted"]].join(" ")}><span className={styles["cuped-label"]}>{t("results.sensitivityOverview.bayesianEstimate.bayesian")}{displayedAnalysis.calculations.bayesian_credibility != null ? ` (${t("results.panel.credibilityInterval", { percent: Math.round(displayedAnalysis.calculations.bayesian_credibility * 100) })})` : ""}</span><span className={styles["cuped-value"]}>{displayedAnalysis.calculations.bayesian_sample_size_per_variant != null ? formatCount(displayedAnalysis.calculations.bayesian_sample_size_per_variant) : ""}</span><span className={styles["cuped-unit"]}>{t("results.sensitivityOverview.bayesianEstimate.usersPerVariant")}</span></div>
+            <div className={[styles["cuped-card"], styles["cuped-card-adjusted"]].join(" ")}><span className={styles["cuped-label"]}>{t("results.sensitivityOverview.bayesianEstimate.bayesian")}{displayedAnalysis.calculations.bayesian_credibility != null ? ` (${t("results.panel.credibilityInterval", { percent: formatSensitivityNumber(displayedAnalysis.calculations.bayesian_credibility, "percent") })})` : ""}</span><span className={styles["cuped-value"]}>{formatCount(displayedAnalysis.calculations.bayesian_sample_size_per_variant)}</span><span className={styles["cuped-unit"]}>{t("results.sensitivityOverview.bayesianEstimate.usersPerVariant")}</span></div>
           </div>
           {displayedAnalysis.calculations.bayesian_note ? <p className="muted">{displayedAnalysis.calculations.bayesian_note}</p> : null}
           {planned.sequential ? <p className="muted">{fixedHorizonCompanion}</p> : null}
         </div>
       ) : null}
-      {displayedAnalysis.calculations.cuped_sample_size_per_variant !== null ? (
+      {displayedAnalysis.calculations.cuped_sample_size_per_variant != null ? (
         <div className={styles["cuped-panel"]}>
           <h3>{t("results.sensitivityOverview.cuped.title")}</h3>
           <div className={styles["cuped-comparison"]}>
-            <div className={styles["cuped-card"]}><span className={styles["cuped-label"]}>{t("results.sensitivityOverview.cuped.without")}</span><span className={styles["cuped-value"]}>{formatCount(displayedAnalysis.calculations.results.sample_size_per_variant)}</span><span className={styles["cuped-unit"]}>{t("results.sensitivityOverview.bayesianEstimate.usersPerVariant")}</span></div>
+            <div className={styles["cuped-card"]}><span className={styles["cuped-label"]}>{t("results.sensitivityOverview.cuped.without")}</span><span className={styles["cuped-value"]}>{formatCount(results.sample_size_per_variant)}</span><span className={styles["cuped-unit"]}>{sampleSizeUnit}</span></div>
             <div className={styles["cuped-arrow"]}>{"->"}</div>
-            <div className={[styles["cuped-card"], styles["cuped-card-adjusted"]].join(" ")}><span className={styles["cuped-label"]}>{t("results.sensitivityOverview.cuped.with")}{displayedAnalysis.calculations.cuped_variance_reduction_pct !== null ? ` (rho squared=${displayedAnalysis.calculations.cuped_variance_reduction_pct}%)` : ""}</span><span className={styles["cuped-value"]}>{displayedAnalysis.calculations.cuped_sample_size_per_variant != null ? formatCount(displayedAnalysis.calculations.cuped_sample_size_per_variant) : ""}</span><span className={styles["cuped-unit"]}>{t("results.sensitivityOverview.bayesianEstimate.usersPerVariant")}</span></div>
-            {displayedAnalysis.calculations.cuped_variance_reduction_pct !== null ? <div className={styles["cuped-savings-badge"]}>{t("results.sensitivityOverview.cuped.sampleSizeSavings", { pct: displayedAnalysis.calculations.cuped_variance_reduction_pct })}</div> : null}
+            <div className={[styles["cuped-card"], styles["cuped-card-adjusted"]].join(" ")}>
+              <span className={styles["cuped-label"]}>{t("results.sensitivityOverview.cuped.with")}{varianceReduction != null ? ` (rho squared=${formatReductionPercent(varianceReduction)}%)` : ""}</span>
+              <span className={styles["cuped-value"]}>{formatCount(displayedAnalysis.calculations.cuped_sample_size_per_variant)}</span>
+              <span className={styles["cuped-unit"]}>{sampleSizeUnit}</span>
+            </div>
+            {varianceReduction != null && sampleSavings > 0 && sampleSavings < 100 ? (
+              <div className={styles["cuped-savings-badge"]}>{t("results.sensitivityOverview.cuped.sampleSizeSavings", { pct: formatReductionPercent(sampleSavings) })}</div>
+            ) : null}
           </div>
           <p className="muted">
-            {displayedAnalysis.calculations.cuped_duration_days !== null ? t("results.sensitivityOverview.cuped.durationChange", { from: displayedAnalysis.calculations.results.estimated_duration_days, to: displayedAnalysis.calculations.cuped_duration_days }) : ""}
-            {displayedAnalysis.calculations.cuped_std !== null ? ` ${t("results.sensitivityOverview.cuped.adjustedStdDev", { value: displayedAnalysis.calculations.cuped_std })}` : ""}
-            {displayedAnalysis.calculations.cuped_theta !== null && displayedAnalysis.calculations.cuped_theta !== undefined ? ` ${t("results.sensitivityOverview.cuped.theta", { value: displayedAnalysis.calculations.cuped_theta })}` : ""}
+            {displayedAnalysis.calculations.cuped_duration_days != null ? t("results.sensitivityOverview.cuped.durationChange", { from: displayedAnalysis.calculations.results.estimated_duration_days, to: displayedAnalysis.calculations.cuped_duration_days }) : ""}
+            {displayedAnalysis.calculations.cuped_std != null ? ` ${t("results.sensitivityOverview.cuped.adjustedStdDev", { value: formatStatNumber(displayedAnalysis.calculations.cuped_std) })}` : ""}
+            {displayedAnalysis.calculations.cuped_theta != null ? ` ${t("results.sensitivityOverview.cuped.theta", { value: displayedAnalysis.calculations.cuped_theta })}` : ""}
           </p>
           {planned.sequential ? <p className="muted">{fixedHorizonCompanion}</p> : null}
         </div>
@@ -201,11 +239,31 @@ export default function SensitivityOverview({
         <div className="card">
           <h3>{t("results.sensitivityOverview.sampleSizeBreakdown.title")}</h3>
           <p className="muted">{t("results.sensitivityOverview.sampleSizeBreakdown.description")}</p>
-          <SampleSizeBar sampleSizePerVariant={planned.sampleSizePerVariant} variants={variantsCount} variantNames={displayedAnalysis.report.experiment_design?.variants.map((variant) => variant.name)} trafficSplit={displayedAnalysis.report.experiment_design?.traffic_split} />
+          <SampleSizeBar
+            totalSample={planned.totalSampleSize}
+            sampleSizePerVariant={sizeBasis === "perVariant" ? planned.sampleSizePerVariant : null}
+            projectFromSplit={sizeBasis === "average"}
+            variants={variantsCount}
+            variantNames={design?.variants?.map(variant => variant.name)}
+            trafficSplit={design?.traffic_split}
+          />
         </div>
       </div>
       <div className="two-col" style={{ marginTop: "var(--space-4)" }}>
-        <div className="card"><h3>{t("results.sensitivityOverview.calculationSummary.title")}</h3><ul className="list"><li>{t("results.sensitivityOverview.calculationSummary.metricType")}: {String(displayedAnalysis.calculations.calculation_summary.metric_type)}</li><li>{t("results.sensitivityOverview.calculationSummary.baselineValue")}: {formatStatNumber(displayedAnalysis.calculations.calculation_summary.baseline_value)}</li><li>{t("results.sensitivityOverview.calculationSummary.mdePct")}: {String(displayedAnalysis.calculations.calculation_summary.mde_pct)}</li><li>{t("results.sensitivityOverview.calculationSummary.mdeAbsolute")}: {formatStatNumber(displayedAnalysis.calculations.calculation_summary.mde_absolute)}</li><li>{t("results.sensitivityOverview.calculationSummary.alpha")}: {String(displayedAnalysis.calculations.calculation_summary.alpha)}</li><li>{t("results.sensitivityOverview.calculationSummary.power")}: {String(displayedAnalysis.calculations.calculation_summary.power)}</li></ul></div>
+        <div className="card">
+          <h3>{t("results.sensitivityOverview.calculationSummary.title")}</h3>
+          <ul className="list">
+            <li>{t("results.sensitivityOverview.calculationSummary.metricType")}: {String(summary.metric_type)}</li>
+            <li>{t("results.sensitivityOverview.calculationSummary.baselineValue")}: {formatStatNumber(summary.baseline_value)}</li>
+            <li>{t("results.sensitivityOverview.calculationSummary.mdePct")}: {String(summary.mde_pct)}</li>
+            <li>{t("results.sensitivityOverview.calculationSummary.mdeAbsolute")}: {formatStatNumber(summary.mde_absolute)}</li>
+            <li>{t("results.sensitivityOverview.calculationSummary.alpha")}: {String(summary.alpha)}</li>
+            {adjustedAlpha > 0 && adjustedAlpha < summary.alpha ? (
+              <li>{t("results.sensitivityOverview.calculationSummary.adjustedAlpha")}: {String(adjustedAlpha)}</li>
+            ) : null}
+            <li>{t("results.sensitivityOverview.calculationSummary.power")}: {String(currentPower)}</li>
+          </ul>
+        </div>
         <div className="card"><h3>{t("results.sensitivityOverview.assumptions.title")}</h3><ul className="list">{(displayedAnalysis.report.calculations?.assumptions ?? []).map((item) => <li key={String(item)}>{String(item)}</li>)}</ul></div>
       </div>
       {activeProject ? (

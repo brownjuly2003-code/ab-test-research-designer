@@ -53,6 +53,7 @@ from app.backend.app.constants import (
     DECISION_FIXED_HORIZON_READ_FRACTION,
     DECISION_INFO_FRACTION_COMPLETE,
     DECISION_SHIP_PROBABILITY,
+    DECISION_STRONG_LOSS_PROBABILITY,
     DECISION_STRONG_PROBABILITY,
 )
 from app.backend.app.services.decision_policy import (
@@ -274,7 +275,7 @@ def synthesize_decision(
     # --- No ship: every evaluable arm is a confirmed loss -------------------------------------
     if losses and not inconclusive:
         strong = sequential_complete or any(
-            loss["prob"] is not None and loss["prob"] <= 1 - DECISION_STRONG_PROBABILITY
+            loss["prob"] is not None and loss["prob"] <= DECISION_STRONG_LOSS_PROBABILITY
             for loss in losses
         )
         for loss in losses:

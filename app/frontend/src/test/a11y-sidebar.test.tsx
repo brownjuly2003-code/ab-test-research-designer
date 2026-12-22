@@ -2,6 +2,7 @@
 
 import "vitest-axe/extend-expect";
 
+import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { axe } from "vitest-axe";
 import * as matchers from "vitest-axe/matchers";
@@ -20,13 +21,13 @@ vi.mock("../lib/api", async (importOriginal) => {
 import ShortcutHelp from "../components/ShortcutHelp";
 import SidebarPanel from "../components/SidebarPanel";
 import TemplateGallery from "../components/TemplateGallery";
-import { listAuditLogRequest, listTemplatesRequest } from "../lib/api";
-import { buildApiPayload, cloneInitialState } from "../lib/experiment";
+import { listAuditLogRequest, listTemplatesRequest, useTemplateRequest } from "../lib/api";
+import { buildApiPayload, cloneInitialState, type TemplateRecord } from "../lib/experiment";
 import { useAnalysisStore } from "../stores/analysisStore";
 import { useDraftStore } from "../stores/draftStore";
 import { useProjectStore } from "../stores/projectStore";
 import { useWizardStore } from "../stores/wizardStore";
-import { click, flushEffects, renderIntoDocument } from "./dom";
+import { click, findButtonByAriaLabel, flushEffects, renderIntoDocument } from "./dom";
 
 expect.extend(matchers);
 
@@ -34,6 +35,16 @@ const initialAnalysisState = useAnalysisStore.getState();
 const initialDraftState = useDraftStore.getState();
 const initialProjectState = useProjectStore.getState();
 const initialWizardState = useWizardStore.getState();
+const checkoutTemplate: TemplateRecord = {
+  id: "checkout_conversion",
+  name: "Checkout Conversion",
+  category: "Revenue",
+  description: "Test checkout changes against conversion.",
+  built_in: true,
+  payload: buildApiPayload(cloneInitialState()),
+  tags: ["binary", "checkout"],
+  usage_count: 3
+};
 
 type AxeMatcher = {
   toHaveNoViolations: () => void;
@@ -146,18 +157,7 @@ describe("Sidebar and modal accessibility", () => {
       total: 0,
       entries: []
     });
-    vi.mocked(listTemplatesRequest).mockResolvedValue([
-      {
-        id: "checkout_conversion",
-        name: "Checkout Conversion",
-        category: "Revenue",
-        description: "Test checkout changes against conversion.",
-        built_in: true,
-        payload: buildApiPayload(cloneInitialState()),
-        tags: ["binary", "checkout"],
-        usage_count: 3
-      }
-    ]);
+    vi.mocked(listTemplatesRequest).mockResolvedValue([checkoutTemplate]);
   });
 
   afterEach(() => {
@@ -234,6 +234,56 @@ describe("Sidebar and modal accessibility", () => {
           (violation) => violation.impact === "critical" || violation.impact === "serious"
         )
       }) as unknown as AxeMatcher).toHaveNoViolations();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["shortcut help", "template gallery"])("keeps focus and uses the current Escape handler when %s rerenders", async (name) => {
+    const opener = document.body.appendChild(document.createElement("button"));
+    opener.focus();
+    const initialClose = vi.fn();
+    const latestClose = vi.fn();
+    const dialog = (onClose: () => void) => name === "shortcut help"
+      ? <ShortcutHelp onClose={onClose} />
+      : <TemplateGallery onClose={onClose} onApplyTemplate={vi.fn()} />;
+    const view = await renderIntoDocument(dialog(initialClose));
+    try {
+      const panel = view.container.querySelector<HTMLElement>('[role="dialog"]')!;
+      expect(panel.contains(document.activeElement)).toBe(true);
+      panel.focus();
+      await view.rerender(dialog(latestClose));
+      expect(document.activeElement).toBe(panel);
+      await act(async () => panel.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+      expect(latestClose).toHaveBeenCalledOnce();
+      expect(initialClose).not.toHaveBeenCalled();
+      if (name === "template gallery") expect(listTemplatesRequest).toHaveBeenCalledTimes(1);
+      await view.rerender(<></>);
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      await view.unmount();
+      opener.remove();
+    }
+  });
+
+  it("allows one template application at a time and enables the choices again on failure", async () => {
+    const second = { ...checkoutTemplate, id: "second", name: "Second template" };
+    vi.mocked(listTemplatesRequest).mockResolvedValueOnce([checkoutTemplate, second]);
+    let reject!: (reason: Error) => void;
+    vi.mocked(useTemplateRequest).mockReturnValueOnce(new Promise<TemplateRecord>((_, fail) => { reject = fail; }));
+    const onApply = vi.fn();
+    const view = await renderIntoDocument(<TemplateGallery onClose={vi.fn()} onApplyTemplate={onApply} />);
+    try {
+      const firstButton = findButtonByAriaLabel(view.container, `Use template ${checkoutTemplate.name}`);
+      const secondButton = findButtonByAriaLabel(view.container, `Use template ${second.name}`);
+      await click(firstButton);
+      expect(secondButton.disabled).toBe(true);
+      await act(async () => reject(new Error("Try again")));
+      expect(view.container.textContent).toContain("Try again");
+      expect(secondButton.disabled).toBe(false);
+      vi.mocked(useTemplateRequest).mockResolvedValueOnce(second);
+      await click(secondButton);
+      expect(onApply).toHaveBeenCalledWith(expect.anything(), second.name);
     } finally {
       await view.unmount();
     }

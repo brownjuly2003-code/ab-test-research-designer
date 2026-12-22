@@ -1,4 +1,5 @@
 import type { ResultsAnalysisResponse, ResultsRequestPayload } from "../../lib/experiment";
+import { formatNonzeroFixed } from "../../lib/formatNumber";
 
 // The observed-results form supports the two planned metric types plus alternative tests offered on
 // the same data — Mann–Whitney (non-parametric), bootstrap/permutation, quantile treatment effect,
@@ -328,11 +329,11 @@ export function observedEffectUsesPercentagePoints(metricType: ResultsAnalysisRe
 export function formatObservedValue(
   value: number,
   metricType: ResultsAnalysisResponse["metric_type"],
-  options: { signed?: boolean; withUnit?: boolean } = {}
+  options: { signed?: boolean; withUnit?: boolean; equivalenceMargin?: number } = {}
 ): string {
   const signedPrefix = options.signed && value > 0 ? "+" : "";
   const unit = options.withUnit && observedEffectUsesPercentagePoints(metricType) ? " pp" : "";
-  return `${signedPrefix}${value.toFixed(4)}${unit}`;
+  return `${signedPrefix}${formatNonzeroFixed(value, 4, options.equivalenceMargin)}${unit}`;
 }
 
 // Parse free-text raw samples into finite numbers, splitting on commas, whitespace and newlines.
@@ -410,7 +411,7 @@ export function buildActualResultsState(
         requestUsesBinaryForm ? toFieldValue(request?.binary?.treatment_conversions) : "",
       treatment_users:
         requestUsesBinaryForm ? toFieldValue(request?.binary?.treatment_users) : "",
-      alpha: requestUsesBinaryForm ? toFieldValue(request?.binary?.alpha ?? alpha) : defaultAlpha
+      alpha: requestUsesBinaryForm ? toFieldValue(request?.binary?.alpha ?? 0.05) : defaultAlpha
     },
     continuous: {
       control_mean:
@@ -425,7 +426,7 @@ export function buildActualResultsState(
         requestUsesContinuousForm ? toFieldValue(request?.continuous?.treatment_std) : "",
       treatment_n:
         requestUsesContinuousForm ? toFieldValue(request?.continuous?.treatment_n) : "",
-      alpha: requestUsesContinuousForm ? toFieldValue(request?.continuous?.alpha ?? alpha) : defaultAlpha,
+      alpha: requestUsesContinuousForm ? toFieldValue(request?.continuous?.alpha ?? 0.05) : defaultAlpha,
       equivalence_margin:
         request?.metric_type === "equivalence"
           ? toFieldValue(request?.continuous?.equivalence_margin ?? undefined)
@@ -436,7 +437,7 @@ export function buildActualResultsState(
         requestUsesRankedForm ? (request?.ranked?.control_values ?? []).join("\n") : "",
       treatment_values:
         requestUsesRankedForm ? (request?.ranked?.treatment_values ?? []).join("\n") : "",
-      alpha: requestUsesRankedForm ? toFieldValue(request?.ranked?.alpha ?? alpha) : defaultAlpha,
+      alpha: requestUsesRankedForm ? toFieldValue(request?.ranked?.alpha ?? 0.05) : defaultAlpha,
       quantile:
         request?.metric_type === "quantile" ? toFieldValue(request?.ranked?.quantile ?? 0.5) : "0.5",
       trim:
@@ -447,7 +448,7 @@ export function buildActualResultsState(
       control_exposure: request?.metric_type === "count" ? toFieldValue(request.count?.control_exposure) : "",
       treatment_events: request?.metric_type === "count" ? toFieldValue(request.count?.treatment_events) : "",
       treatment_exposure: request?.metric_type === "count" ? toFieldValue(request.count?.treatment_exposure) : "",
-      alpha: request?.metric_type === "count" ? toFieldValue(request.count?.alpha ?? alpha) : defaultAlpha
+      alpha: request?.metric_type === "count" ? toFieldValue(request.count?.alpha ?? 0.05) : defaultAlpha
     }
   };
 }

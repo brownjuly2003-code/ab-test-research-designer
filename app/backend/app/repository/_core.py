@@ -25,6 +25,12 @@ from app.backend.app.repository._schema import (
 )
 from app.backend.app.repository._utils import JsonParam, compute_payload_diff
 
+# Backups predating the last-run link resolve the latest run by date and ID.
+PROJECT_ANALYSIS_RUN_ID_SQL = """COALESCE(projects.last_analysis_run_id, (
+    SELECT id FROM analysis_runs WHERE project_id = projects.id
+    ORDER BY created_at DESC, id DESC LIMIT 1
+))"""
+
 
 class _BackendCore:
     backend_name = "sqlite"
@@ -167,7 +173,13 @@ class _BackendCore:
             "sqlite3.Row | None",
             connection.execute(
                 f"""
-            SELECT {self.project_select_columns}
+            SELECT {self.project_select_columns},
+                EXISTS (
+                    SELECT 1
+                    FROM analysis_runs AS snapshot_run
+                    WHERE snapshot_run.project_id = projects.id
+                      AND snapshot_run.id = {PROJECT_ANALYSIS_RUN_ID_SQL}
+                ) AS has_analysis_snapshot
             FROM projects
             WHERE id = ? {archived_clause}
             """,
@@ -195,10 +207,15 @@ class _BackendCore:
             "SELECT archived_at FROM projects WHERE id = ?",
             (project_id,),
         ).fetchone()
+        self._require_active_project(row)
+
+    @staticmethod
+    def _require_active_project(row: sqlite3.Row | None) -> sqlite3.Row:
         if row is None:
             raise ApiError("Project not found", error_code="project_not_found", status_code=404)
         if row["archived_at"] is not None:
             raise ApiError("Project is archived", error_code="project_archived")
+        return row
 
     def _run_write_probe(self) -> tuple[bool, str]:
         try:

@@ -1,5 +1,6 @@
 import math
 import sys
+from decimal import Decimal
 from pathlib import Path
 from statistics import NormalDist
 
@@ -20,6 +21,98 @@ from app.backend.app.stats.continuous import (
 )
 
 FINITE_FLOATS = {"allow_nan": False, "allow_infinity": False}
+
+
+def test_cuped_theta_preserves_a_representable_tiny_correlation() -> None:
+    correlation = -math.ulp(0.0)
+    assert calculate_cuped_theta(1e-5, 1e-5, correlation) == correlation
+
+
+def test_cuped_theta_rejects_overflow_before_serialization() -> None:
+    with pytest.raises(ValueError, match="CUPED theta"):
+        calculate_cuped_theta(1e308, 1e-10, 0.9)
+
+
+@pytest.mark.parametrize("variants", [2, 3])
+def test_fixed_horizon_continuous_sample_size_at_zero_drift(variants: int) -> None:
+    # At half the per-comparison alpha the two normal quantiles cancel exactly.
+    alpha = 0.05
+    result = calculate_continuous_sample_size(
+        baseline_mean=10, std_dev=5, mde_pct=5, alpha=alpha,
+        power=alpha / (variants - 1) / 2, variants_count=variants,
+    )
+    assert result["sample_size_per_variant"] == 1
+    assert result["total_sample_size"] == variants
+
+
+@pytest.mark.parametrize(("alpha", "expected"), [
+    (math.ulp(0.0), 38.48540833556734),
+    (3 * math.ulp(0.0), 38.45687080043705),
+])
+def test_detectable_effect_when_halving_small_alpha_rounds(alpha: float, expected: float) -> None:
+    # With SE=1 and power=1/2 the detectable effect is just the two-sided critical
+    # value. References are sqrt(2) * erfinv(1 - alpha) evaluated at 400 decimal places.
+    assert calculate_detectable_mde_continuous(2, 1, alpha, 0.5) == pytest.approx(expected, rel=2e-15)
+
+
+@pytest.mark.parametrize("traffic_split", [None, [90, 10]])
+def test_continuous_sample_size_is_invariant_to_large_measurement_units(
+    traffic_split: list[float] | None,
+) -> None:
+    reference = calculate_continuous_sample_size(1, 1, 5, 0.05, 0.8, traffic_split=traffic_split)
+    result = calculate_continuous_sample_size(1e308, 1e308, 5, 0.05, 0.8, traffic_split=traffic_split)
+
+    assert result["sample_size_per_variant"] == reference["sample_size_per_variant"]
+    assert result["total_sample_size"] == reference["total_sample_size"]
+    assert result["mde_absolute"] == pytest.approx(5e306)
+
+
+def test_fixed_horizon_continuous_power_below_zero_effect_threshold() -> None:
+    # Even zero effect meets this power target in the planning approximation.
+    plan = calculate_continuous_sample_size(100, 10, 1, 0.05, 0.001)
+    assert plan["sample_size_per_variant"] == 1
+    assert calculate_detectable_mde_continuous(1000, 10, 0.05, 0.001) == 0.0
+
+
+def test_continuous_sample_size_when_std_baseline_ratio_overflows() -> None:
+    # Absolute MDE is 1e157, so the standardized standard deviation is 1e151.
+    normal = NormalDist()
+    drift = normal.inv_cdf(0.975) + normal.inv_cdf(0.8)
+    result = calculate_continuous_sample_size(0.1, 1e308, 1e160, 0.05, 0.8)
+
+    assert result["sample_size_per_variant"] == pytest.approx(2 * (drift * 1e151)**2, rel=1e-14)
+
+
+@pytest.mark.parametrize("mde_pct", [1e-322, 1e-320])
+def test_continuous_sample_size_with_subnormal_relative_mde(mde_pct: float) -> None:
+    baseline_mean = 1e308
+    expected_mde = float(Decimal.from_float(baseline_mean) * Decimal.from_float(mde_pct) / 100)
+    normal = NormalDist()
+    drift = normal.inv_cdf(0.975) + normal.inv_cdf(0.8)
+    result = calculate_continuous_sample_size(baseline_mean, 1, mde_pct, 0.05, 0.8)
+
+    assert result["mde_absolute"] == pytest.approx(expected_mde, rel=1e-15, abs=0)
+    assert result["sample_size_per_variant"] == pytest.approx(2 * (drift / expected_mde)**2, rel=1e-14)
+
+
+def test_continuous_sample_size_at_maximum_finite_absolute_mde() -> None:
+    result = calculate_continuous_sample_size(1.7285510912137651e308, 1e308, 104, 0.05, 0.8)
+
+    assert result["mde_absolute"] == sys.float_info.max
+    assert result["sample_size_per_variant"] == 5
+
+
+@pytest.mark.parametrize(("baseline_mean", "mde_pct"), [(math.ulp(0.0), 1), (1e308, 200)])
+def test_continuous_sample_size_rejects_unrepresentable_absolute_mde(baseline_mean: float, mde_pct: float) -> None:
+    with pytest.raises(ValueError, match="absolute MDE must be positive and finite"):
+        calculate_continuous_sample_size(baseline_mean, 1, mde_pct, 0.05, 0.8)
+
+
+def test_continuous_detectable_mde_is_invariant_to_large_measurement_units() -> None:
+    reference = calculate_detectable_mde_continuous(90, 1, 0.05, 0.8, treatment_n=10)
+    result = calculate_detectable_mde_continuous(90, 1e308, 0.05, 0.8, treatment_n=10)
+
+    assert result == pytest.approx(reference * 1e308, rel=1e-15)
 
 
 @st.composite

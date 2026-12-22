@@ -4,13 +4,22 @@ import { act } from "react";
 import { I18nextProvider, useTranslation } from "react-i18next";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import i18n from "./i18n";
+import i18n, { SUPPORTED_LANGUAGES } from "./i18n";
+import { formatCount, formatMde } from "./lib/formatNumber";
 import { flushEffects, renderIntoDocument } from "./test/dom";
 
 function I18nProbe() {
   const { t } = useTranslation();
 
   return <div>{t("app.title")}</div>;
+}
+
+function countKeys(messages: object, prefix = ""): string[] {
+  return Object.entries(messages).flatMap(([key, value]) => {
+    const path = prefix + key;
+    if (typeof value === "object" && value !== null) return countKeys(value, path + ".");
+    return path.endsWith("_one") ? [path.slice(0, -4)] : [];
+  });
 }
 
 describe("frontend i18n", () => {
@@ -27,6 +36,22 @@ describe("frontend i18n", () => {
     expect(i18n.options.supportedLngs).toEqual(expect.arrayContaining(["en", "ru", "de", "es", "fr", "zh", "ar"]));
   });
 
+  it.each([
+    { query: "?lang=", expected: "de" },
+    { query: "?lang=it", expected: "en" }
+  ])("resolves $query against the saved preference and remembers $expected", async ({ query, expected }) => {
+    const previousUrl = window.location.href;
+    window.localStorage.setItem("ab-test:language", "de-AT");
+    window.history.replaceState(null, "", query);
+    try {
+      await i18n.changeLanguage();
+      expect(i18n.resolvedLanguage).toBe(expected);
+      expect(window.localStorage.getItem("ab-test:language")).toBe(expected);
+    } finally {
+      window.history.replaceState(null, "", previousUrl);
+    }
+  });
+
   it("loads a target locale asynchronously before switching language", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     fetchSpy.mockClear();
@@ -36,9 +61,30 @@ describe("frontend i18n", () => {
         await i18n.changeLanguage("fr");
       });
 
-      expect(fetchSpy).toHaveBeenCalledWith("/locales/fr.json");
+      expect(fetchSpy).toHaveBeenCalledWith("/locales/fr.json", { signal: expect.any(AbortSignal) });
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+
+  it("uses the new document locale for numbers as soon as a language change is announced", async () => {
+    const updates: string[][] = [];
+    const onChange = (language: string) => {
+      const { lang, dir } = document.documentElement;
+      updates.push([language, lang, dir, formatMde(0.1, "binary").replaceAll("\u200e", ""), formatCount(164748)]);
+    };
+    i18n.on("languageChanged", onChange);
+    try {
+      await i18n.changeLanguage("ar");
+      await i18n.changeLanguage("es");
+      await i18n.changeLanguage("en");
+      expect(updates).toEqual([
+        ["ar", "ar", "rtl", "0.1%", "164,748"],
+        ["es", "es", "ltr", "0,1\u00a0%", "164.748"],
+        ["en", "en", "ltr", "0.1%", "164,748"]
+      ]);
+    } finally {
+      i18n.off("languageChanged", onChange);
     }
   });
 
@@ -68,5 +114,22 @@ describe("frontend i18n", () => {
     } finally {
       await view.unmount();
     }
+  });
+
+  it.each(SUPPORTED_LANGUAGES)("keeps count labels in %s for every plural category", async locale => {
+    await i18n.changeLanguage(locale);
+    const keys = countKeys(i18n.getResourceBundle("en", "common"));
+    expect(keys).toContain("results.panel.variantsCount");
+    const fallbacks: string[] = [];
+    for (const count of [0, 1, 1.5, 2, 3, 11, 100, 1_000_000]) {
+      for (const key of keys) {
+        const { res, usedLng } = i18n.t(key, { count, visible: 42, total: count, returnDetails: true });
+        if (usedLng !== locale) fallbacks.push(`${key} (${count} → ${usedLng})`);
+        expect(res, key).toContain(String(count));
+        if (key === "sidebarPanel.auditLog.showingEntries") expect(res).toContain("42");
+        expect(res, key).not.toContain("{{");
+      }
+    }
+    expect(fallbacks).toEqual([]);
   });
 });

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { PairedResultsRequest, PairedResultsResponse } from "../../lib/generated/api-contract";
-import { formatPValue } from "../../lib/formatNumber";
+import { formatPValueAtAlpha, formatStat } from "../../lib/formatNumber";
 import Icon from "../Icon";
 import { isPairedAnalysis } from "./experimentResultValidation";
 import { parseNumericCells } from "./observedResultsShared";
@@ -18,6 +18,8 @@ export default function PairedResultsSection() {
   const [controlText, setControlText] = useState("");
   const [treatmentText, setTreatmentText] = useState("");
   const [alpha, setAlpha] = useState("0.05");
+  const parsedAlpha = Number(alpha);
+  const alphaValue = Number.isFinite(parsedAlpha) ? parsedAlpha : 0.05;
   const { analysis, loading, error, resetAnalysis, submitAnalysis } = useResultsRequest<PairedResultsResponse>(
     "/api/v1/results/paired", t("results.pairedResults.validation.analysisUnavailable"),
     { isAnalysis: value => isPairedAnalysis(value, testType) }
@@ -34,16 +36,20 @@ export default function PairedResultsSection() {
       resetAnalysis(t("results.pairedResults.validation.lengthMismatch"));
       return;
     }
-    const alphaValue = Number(alpha);
     return submitAnalysis({
       test_type: testType,
       control_values: control,
       treatment_values: treatment,
-      alpha: Number.isFinite(alphaValue) ? alphaValue : 0.05
+      alpha: alphaValue
     });
   }
 
   const isMcNemar = testType === "mcnemar";
+  const formatResultNumber = isMcNemar ? String : (value: number) => formatStat(value, 6);
+  const formatEstimate = analysis && analysis.ci_lower !== analysis.ci_upper
+    && formatResultNumber(analysis.ci_lower) === formatResultNumber(analysis.ci_upper)
+    ? String
+    : formatResultNumber;
 
   return (
     <div className="card">
@@ -93,11 +99,16 @@ export default function PairedResultsSection() {
             <div style={{ display: "grid", gap: "6px" }}><strong>{analysis.verdict}</strong><span>{analysis.interpretation}</span></div>
           </div>
           <div style={{ display: "grid", gap: "var(--space-3)", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))" }}>
-            <div className="card"><strong>{analysis.effect_label}</strong><div style={{ marginTop: "8px" }}>{analysis.effect} <span className="muted">[{analysis.ci_lower}, {analysis.ci_upper}]</span></div></div>
-            <div className="card"><strong>{t("results.pairedResults.results.pValue")}</strong><div style={{ marginTop: "8px" }}>{formatPValue(analysis.p_value)}</div></div>
-            <div className="card"><strong>{t("results.pairedResults.results.testStatistic")}</strong><div style={{ marginTop: "8px" }}>{analysis.test_statistic}</div></div>
+            <div className="card">
+              <strong>{analysis.effect_label}</strong>
+              <div style={{ marginTop: "8px" }}>{formatEstimate(analysis.effect)} <span className="muted">
+                {t("results.observedResults.cards.ciLabel", { percent: formatStat(analysis.ci_level * 100, 15) })}: [{formatEstimate(analysis.ci_lower)}, {formatEstimate(analysis.ci_upper)}]
+              </span></div>
+            </div>
+            <div className="card"><strong>{t("results.pairedResults.results.pValue")}</strong><div style={{ marginTop: "8px" }}>{formatPValueAtAlpha(analysis.p_value, alphaValue, analysis.is_significant)}</div></div>
+            <div className="card"><strong>{t("results.pairedResults.results.testStatistic")}</strong><div style={{ marginTop: "8px" }}>{formatResultNumber(analysis.test_statistic)}</div></div>
             {analysis.effect_size != null ? (
-              <div className="card"><strong>{analysis.effect_size_label}</strong><div style={{ marginTop: "8px" }}>{analysis.effect_size}</div></div>
+              <div className="card"><strong>{analysis.effect_size_label}</strong><div style={{ marginTop: "8px" }}>{formatResultNumber(analysis.effect_size)}</div></div>
             ) : null}
             <div className="card"><strong>{t("results.pairedResults.results.pairs")}</strong><div style={{ marginTop: "8px" }}>{analysis.n_pairs}</div></div>
             {analysis.n_zero_differences != null ? (

@@ -1,0 +1,7 @@
+.rawData {
+  margin-block-start: var(--space-3);
+  max-block-size: min(24rem, 50vh);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

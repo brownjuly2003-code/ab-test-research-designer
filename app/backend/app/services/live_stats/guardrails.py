@@ -5,6 +5,7 @@ from typing import Any
 
 from app.backend.app.i18n import translate
 from app.backend.app.stats import stratification
+from app.backend.app.stats.binary import binomial_difference_variance
 from app.backend.app.stats.guardrail import (
     INCREASE_IS_BAD,
     STATUS_BREACHED,
@@ -60,7 +61,7 @@ def _guardrail_arm_stat(metric_type: str, arm: dict[str, Any]) -> dict[str, Any]
     return {
         "variation_index": int(arm["variation_index"]),
         "exposed_users": int(arm["exposed_users"]),
-        "point_estimate": round(point[0], 6) if point is not None else None,
+        "point_estimate": point[0] if point is not None else None,
     }
 
 
@@ -80,7 +81,8 @@ def _guardrail_comparison(
         "effect": None,
         "harm": None,
         "harm_lower_bound": None,
-        "margin": round(margin_abs, 8),
+        "margin": margin_abs,
+        "alpha": alpha,
         "p_value": None,
         "is_breached": None,
         "note": None,
@@ -91,8 +93,14 @@ def _guardrail_comparison(
         base["status"] = "insufficient_data"
         base["note"] = translate("live_stats.guardrail.insufficient_data")
         return base
-    effect = treatment_point[0] - control_point[0]
-    variance = control_point[1] + treatment_point[1]
+    if metric_type == "binary":
+        effect, variance = binomial_difference_variance(
+            int(treatment["converted_users"]), int(treatment["exposed_users"]),
+            int(control["converted_users"]), int(control["exposed_users"]),
+        )
+    else:
+        effect = treatment_point[0] - control_point[0]
+        variance = control_point[1] + treatment_point[1]
     result = evaluate_guardrail(
         effect, variance, direction=direction, margin=margin_abs, alpha=alpha
     )
@@ -101,10 +109,10 @@ def _guardrail_comparison(
         base["note"] = translate("live_stats.guardrail.zero_variance")
         return base
     base["status"] = result["status"]
-    base["effect"] = round(effect, 6)
-    base["harm"] = round(result["harm"], 6)
-    base["harm_lower_bound"] = round(result["harm_lower_bound"], 6)
-    base["p_value"] = round(result["p_value"], 6)
+    base["effect"] = effect
+    base["harm"] = result["harm"]
+    base["harm_lower_bound"] = result["harm_lower_bound"]
+    base["p_value"] = result["p_value"]
     base["is_breached"] = result["is_breached"]
     return base
 

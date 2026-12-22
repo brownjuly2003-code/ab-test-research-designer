@@ -56,33 +56,36 @@ flowchart TD
 
 | Module | Public functions | Source |
 | --- | --- | --- |
-| `always_valid` | `_validate`, `msprt_log_likelihood_ratio`, `always_valid_p_value`, `confidence_sequence`, `evaluate_always_valid`, `default_mixture_variance` | `app/backend/app/stats/always_valid.py` |
+| `always_valid` | `msprt_log_likelihood_ratio`, `always_valid_p_value`, `confidence_sequence`, `evaluate_always_valid`, `default_mixture_variance` | `app/backend/app/stats/always_valid.py` |
 | `bayesian` | `bayesian_sample_size_binary`, `bayesian_sample_size_continuous` | `app/backend/app/stats/bayesian.py` |
-| `binary` | `normal_ppf`, `standard_normal_cdf`, `standard_normal_sf`, `wilson_score_interval`, `newcombe_difference_interval`, `calculate_detectable_mde_binary`, `calculate_binary_sample_size` | `app/backend/app/stats/binary.py` |
-| `bootstrap_permutation` | `_bounded_probability`, `_percentile`, `bootstrap_permutation_test` | `app/backend/app/stats/bootstrap_permutation.py` |
-| `chi_square_independence` | `_validate_contingency_table`, `chi_square_independence_test`, `g_test_independence` | `app/backend/app/stats/chi_square_independence.py` |
+| `binary` | `normal_ppf`, `two_sided_normal_critical`, `standard_normal_cdf`, `standard_normal_sf`, `two_sided_normal_power`, `wilson_score_interval`, `binomial_proportion_difference`, `binomial_rate_variance`, `binomial_difference_variance`, `newcombe_difference_interval`, `calculate_detectable_mde_binary`, `binary_planning_rates`, `calculate_binary_sample_size` | `app/backend/app/stats/binary.py` |
+| `bootstrap_permutation` | `bootstrap_permutation_test` | `app/backend/app/stats/bootstrap_permutation.py` |
+| `chi_square_independence` | `chi_square_independence_test`, `g_test_independence` | `app/backend/app/stats/chi_square_independence.py` |
 | `cluster` | `cluster_design_effect`, `inflate_for_cluster_design` | `app/backend/app/stats/cluster.py` |
-| `continuous` | `calculate_cuped_variance_reduction`, `calculate_cuped_theta`, `calculate_detectable_mde_continuous`, `calculate_continuous_sample_size` | `app/backend/app/stats/continuous.py` |
+| `continuous` | `calculate_cuped_variance_reduction`, `calculate_cuped_theta`, `calculate_detectable_mde_continuous`, `absolute_continuous_effect`, `calculate_continuous_sample_size` | `app/backend/app/stats/continuous.py` |
 | `cox_ph` | `cox_ph_treatment_effect` | `app/backend/app/stats/cox_ph.py` |
-| `cuped` | `dot`, `quadratic_form`, `solve_linear_system`, `_pivoted_cholesky_indices`, `solve_psd_system`, `cuped_theta`, `adjusted_variance` | `app/backend/app/stats/cuped.py` |
+| `cuped` | `dot`, `quadratic_form`, `solve_linear_system`, `solve_psd_system`, `cuped_theta`, `adjusted_variance` | `app/backend/app/stats/cuped.py` |
 | `duration` | `estimate_experiment_duration_days` | `app/backend/app/stats/duration.py` |
-| `equivalence` | `_welch_degrees_of_freedom`, `tost_equivalence_test`, `tost_power`, `calculate_tost_sample_size` | `app/backend/app/stats/equivalence.py` |
-| `fisher_exact` | `_log_binomial`, `_hypergeometric_pmf`, `fisher_exact_test`, `fisher_exact_odds_ratio_midp_ci`, `_binomial_logpmf`, `fisher_exact_power`, `_binary_z_sample_size`, `calculate_fisher_exact_sample_size` | `app/backend/app/stats/fisher_exact.py` |
-| `guardrail` | `_bounded_probability`, `harm_in_direction`, `worst_status`, `evaluate_guardrail` | `app/backend/app/stats/guardrail.py` |
-| `mann_whitney` | `_bounded_probability`, `_exact_two_sided_p`, `_pooled_rank_sum_and_ties`, `_hodges_lehmann_shift`, `mann_whitney_u_test`, `calculate_mann_whitney_sample_size` | `app/backend/app/stats/mann_whitney.py` |
-| `multiple_testing` | `_validate`, `benjamini_hochberg`, `holm_bonferroni` | `app/backend/app/stats/multiple_testing.py` |
-| `omnibus` | `_bounded_probability`, `_validate_groups`, `welch_anova_test`, `_midranks`, `kruskal_wallis_test` | `app/backend/app/stats/omnibus.py` |
-| `paired` | `_bounded_probability`, `_paired_differences`, `paired_t_test`, `_ranks_with_ties`, `_hodges_lehmann_signed`, `wilcoxon_signed_rank_test`, `_mcnemar_exact_two_sided_p`, `mcnemar_test` | `app/backend/app/stats/paired.py` |
-| `poisson_rate` | `_bounded_probability`, `_binomial_logpmf`, `poisson_rate_test`, `calculate_poisson_rate_sample_size` | `app/backend/app/stats/poisson_rate.py` |
-| `quantile_te` | `_bounded_probability`, `_quantile`, `quantile_treatment_effect_test` | `app/backend/app/stats/quantile_te.py` |
-| `ratio` | `_bounded_probability`, `ratio_sufficient_moments`, `ratio_estimate`, `compare_ratios` | `app/backend/app/stats/ratio.py` |
-| `sequential` | `_gauss_legendre_rule`, `_normal_density`, `_survival_state`, `_invert_spending_boundary`, `obrien_fleming_boundaries`, `sequential_sample_size_inflation` | `app/backend/app/stats/sequential.py` |
-| `srm` | `chi_square_srm`, `chi_square_cdf`, `chi_square_sf`, `regularized_gamma_p`, `regularized_gamma_q`, `_gamma_series`, `_gamma_continued_fraction` | `app/backend/app/stats/srm.py` |
-| `stratification` | `_bounded_probability`, `binary_point_variance`, `continuous_point_variance`, `stratum_difference`, `combine_strata`, `variance_reduction_pct` | `app/backend/app/stats/stratification.py` |
-| `student_t` | `_betacf`, `_betainc_regularized`, `t_cdf`, `t_sf`, `f_sf`, `t_ppf` | `app/backend/app/stats/student_t.py` |
-| `survival` | `_validate_arm`, `kaplan_meier_estimate`, `log_rank_test`, `weighted_k_sample_log_rank_test` | `app/backend/app/stats/survival.py` |
-| `trimmed_t` | `_bounded_probability`, `_winsorized_ssd_and_trimmed_mean`, `trimmed_means_t_test` | `app/backend/app/stats/trimmed_t.py` |
-| `unconditional_exact` | `_binomial_row`, `_sup_product_binomial`, `_fisher_one_sided_matrices`, `_boschloo_two_sided_p_value`, `_pooled_wald_z`, `_barnard_two_sided_p_value`, `barnard_exact_test`, `boschloo_exact_test` | `app/backend/app/stats/unconditional_exact.py` |
+| `equivalence` | `tost_equivalence_test`, `tost_power_quantile`, `tost_power`, `calculate_tost_sample_size` | `app/backend/app/stats/equivalence.py` |
+| `fisher_exact` | `fisher_exact_test`, `fisher_exact_odds_ratio_midp_ci`, `fisher_exact_power`, `calculate_fisher_exact_sample_size` | `app/backend/app/stats/fisher_exact.py` |
+| `guardrail` | `harm_in_direction`, `worst_status`, `evaluate_guardrail` | `app/backend/app/stats/guardrail.py` |
+| `intervals` | `standardized_bound_near_zero`, `symmetric_test_interval` | `app/backend/app/stats/intervals.py` |
+| `mann_whitney` | `mann_whitney_u_test`, `calculate_mann_whitney_sample_size` | `app/backend/app/stats/mann_whitney.py` |
+| `multiple_testing` | `benjamini_hochberg`, `holm_bonferroni` | `app/backend/app/stats/multiple_testing.py` |
+| `omnibus` | `welch_anova_test`, `kruskal_wallis_test` | `app/backend/app/stats/omnibus.py` |
+| `paired` | `paired_t_test`, `wilcoxon_signed_rank_test`, `mcnemar_test` | `app/backend/app/stats/paired.py` |
+| `poisson_rate` | `poisson_rate_test`, `calculate_poisson_rate_sample_size` | `app/backend/app/stats/poisson_rate.py` |
+| `quantile_te` | `quantile_treatment_effect_test` | `app/backend/app/stats/quantile_te.py` |
+| `ratio` | `ratio_sufficient_moments`, `ratio_estimate`, `compare_ratios`, `compare_ratio_samples` | `app/backend/app/stats/ratio.py` |
+| `resampling` | `common_integer_units`, `permutation_cutoff` | `app/backend/app/stats/resampling.py` |
+| `sequential` | `obrien_fleming_boundaries`, `sequential_sample_size_inflation` | `app/backend/app/stats/sequential.py` |
+| `srm` | `chi_square_srm`, `chi_square_cdf`, `chi_square_sf`, `regularized_gamma_p`, `regularized_gamma_q` | `app/backend/app/stats/srm.py` |
+| `stratification` | `binary_point_variance`, `continuous_point_variance`, `stratum_difference`, `combine_strata`, `variance_reduction_pct` | `app/backend/app/stats/stratification.py` |
+| `student_t` | `t_pdf`, `two_sided_t_p_value`, `t_cdf`, `t_sf`, `f_sf`, `t_ppf`, `two_sided_t_critical` | `app/backend/app/stats/student_t.py` |
+| `survival` | `kaplan_meier_estimate`, `log_rank_test`, `weighted_k_sample_log_rank_test` | `app/backend/app/stats/survival.py` |
+| `trimmed_t` | `trimmed_sample`, `trimmed_means_t_test` | `app/backend/app/stats/trimmed_t.py` |
+| `unconditional_exact` | `barnard_exact_test`, `boschloo_exact_test` | `app/backend/app/stats/unconditional_exact.py` |
+| `welch` | `welch_standard_error_df` | `app/backend/app/stats/welch.py` |
 
 </div>
 

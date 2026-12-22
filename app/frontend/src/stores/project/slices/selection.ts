@@ -1,13 +1,18 @@
 /** Selection / dirty-state / comparison-clear actions. */
+import { initialProjectComparison } from "../initialState";
 import {
   initialProjectHistoryWindow,
   initialProjectRevisionWindow,
   type ApplyStoreUpdate,
-  type ProjectStoreActions
+  type ProjectLoads,
+  type ProjectStoreActions,
+  type ProjectStoreGet
 } from "../types";
 
 export function createSelectionActions(
-  applyStoreUpdate: ApplyStoreUpdate
+  applyStoreUpdate: ApplyStoreUpdate,
+  get: ProjectStoreGet,
+  projectLoads: ProjectLoads
 ): Pick<
   ProjectStoreActions,
   "clearProjectError" | "clearComparison" | "markDraftChanged" | "resetProjectSelection"
@@ -17,22 +22,13 @@ export function createSelectionActions(
       applyStoreUpdate({ projectError: "" });
     },
     clearComparison: () => {
-      applyStoreUpdate({
-        projectComparison: null,
-        projectMultiComparison: null,
-        projectComparisonError: "",
-        loadingProjectComparison: false,
-        comparingProjectId: null
-      });
+      applyStoreUpdate({ ...initialProjectComparison });
     },
     markDraftChanged: (serializedForm) => {
       applyStoreUpdate((state) => ({
-        selectedHistoryRunId: null,
-        projectComparison: null,
-        projectMultiComparison: null,
-        projectComparisonError: "",
-        loadingProjectComparison: false,
-        comparingProjectId: null,
+        demoSnapshotRetry: null,
+        selectedHistoryRun: null,
+        ...initialProjectComparison,
         dirtyState:
           serializedForm === undefined
             ? state.dirtyState
@@ -42,7 +38,12 @@ export function createSelectionActions(
               }
       }));
     },
-    resetProjectSelection: () => {
+    resetProjectSelection: (removedProjectId) => {
+      if (removedProjectId === undefined || projectLoads.requested?.projectId === removedProjectId) {
+        projectLoads.requested = null;
+      }
+      if (removedProjectId !== undefined && get().activeProjectId !== removedProjectId) return;
+      projectLoads.selected = null;
       applyStoreUpdate({
         activeProjectId: null,
         savedProjectSnapshot: null,
@@ -51,6 +52,7 @@ export function createSelectionActions(
           savedSerializedForm: null
         },
         projectHistory: null,
+        demoSnapshotRetry: null,
         projectHistoryWindow: initialProjectHistoryWindow,
         projectHistoryError: "",
         loadingProjectHistory: false,
@@ -58,12 +60,8 @@ export function createSelectionActions(
         projectRevisionWindow: initialProjectRevisionWindow,
         projectRevisionsError: "",
         loadingProjectRevisions: false,
-        selectedHistoryRunId: null,
-        projectComparison: null,
-        projectMultiComparison: null,
-        projectComparisonError: "",
-        loadingProjectComparison: false,
-        comparingProjectId: null
+        selectedHistoryRun: null,
+        ...initialProjectComparison
       });
     },
 

@@ -13,7 +13,7 @@ from app.backend.app.stats.chi_square_independence import (
     g_test_independence,
 )
 
-from .common import _format_p_value_at_alpha
+from .common import _format_observed_value, _format_p_value_at_alpha
 
 
 def analyze_categorical_results(request: CategoricalResultsRequest) -> CategoricalResultsResponse:
@@ -32,15 +32,15 @@ def analyze_categorical_results(request: CategoricalResultsRequest) -> Categoric
     is_significant = result["is_significant"]
     return CategoricalResultsResponse(
         test_type=request.test_type,
-        chi_square=round(result["chi_square"], 4),
+        chi_square=result["chi_square"],
         degrees_of_freedom=result["degrees_of_freedom"],
         p_value=result["p_value"],
         is_significant=is_significant,
-        cramers_v=round(result["cramers_v"], 4),
+        cramers_v=result["cramers_v"],
         n_total=result["n_total"],
         num_rows=result["num_rows"],
         num_cols=result["num_cols"],
-        min_expected_count=round(result["min_expected_count"], 4),
+        min_expected_count=result["min_expected_count"],
         low_expected_warning=result["low_expected_warning"],
         verdict=translate(
             "results.categorical.verdict_associated"
@@ -60,13 +60,13 @@ def _interpretation_categorical(result: dict[str, Any], test_type: str) -> str:
     return translate(
         "results.interpretation.g_test" if test_type == "g_test" else "results.interpretation.categorical",
         {
-            "chiSquare": f"{result['chi_square']:.4f}",
+            "chiSquare": _format_observed_value(result["chi_square"]),
             "df": str(result["degrees_of_freedom"]),
             "rows": str(result["num_rows"]),
             "cols": str(result["num_cols"]),
             "n": str(result["n_total"]),
             "pValue": _format_p_value_at_alpha(result["p_value"], result["alpha"]),
-            "cramersV": f"{result['cramers_v']:.4f}",
+            "cramersV": _format_observed_value(result["cramers_v"]),
             "significance": significance_text,
         },
     )

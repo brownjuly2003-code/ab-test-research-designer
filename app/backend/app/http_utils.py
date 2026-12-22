@@ -7,6 +7,7 @@ from math import ceil
 from threading import Lock
 from time import monotonic, perf_counter
 from typing import TYPE_CHECKING, Any, Literal, cast
+from urllib.parse import quote
 
 from fastapi import Request, Response, status
 from fastapi.responses import JSONResponse
@@ -98,6 +99,12 @@ SECURITY_RESPONSE_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
 }
+
+
+def attachment_disposition(filename: str) -> str:
+    if filename.isascii() and filename.isprintable() and '"' not in filename and "\\" not in filename:
+        return f'attachment; filename="{filename}"'
+    return f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
 
 
 @dataclass(frozen=True)
@@ -299,6 +306,21 @@ def get_auth_mode(
         return "token"
     if readonly_token:
         return "readonly"
+    return "open"
+
+
+def get_effective_auth_mode(settings: "Settings", api_keys_enabled: bool) -> str:
+    """Report the mode seen by operators in readiness checks and server logs."""
+    mode = get_auth_mode(settings.api_token, settings.readonly_api_token, api_keys_enabled)
+    if mode != "open":
+        return mode
+    if settings.admin_token:
+        return "admin_only"
+    if settings.public_demo:
+        return "public_demo"
+    # Production still enforces auth if its last key disappears after startup.
+    if settings.is_production and not settings.allow_insecure_production:
+        return "closed"
     return "open"
 
 

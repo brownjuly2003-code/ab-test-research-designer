@@ -1,7 +1,8 @@
 import { t } from "../../../i18n";
 import type { SrmCheckResponse } from "../../../lib/api";
-import { formatPValue, formatStat } from "../../../lib/formatNumber";
+import { formatPValueAtAlpha, formatStat } from "../../../lib/formatNumber";
 import Icon from "../../Icon";
+import { SRM_THRESHOLD } from "../experimentResultValidation";
 
 type SrmCheckViewProps = {
   variantNames: string[];
@@ -24,6 +25,11 @@ export default function SrmCheckView({
   srmError,
   srmResult
 }: SrmCheckViewProps) {
+  const pValue = srmResult && formatPValueAtAlpha(srmResult.p_value, SRM_THRESHOLD, srmResult.is_srm, "comparison");
+  const expected = srmResult?.expected_counts.map(count =>
+    count < 1 ? formatStat(count) : Number(count.toFixed(2))
+  ).join(", ");
+
   return (
     <div className="card">
       <h3>{t("results.srmCheck.title")}</h3>
@@ -44,8 +50,8 @@ export default function SrmCheckView({
           <div style={{ display: "grid", gap: "6px" }}>
             <strong>{srmResult.is_srm ? t("results.srmCheck.detected") : t("results.srmCheck.notDetected")}</strong>
             <span>{srmResult.verdict}</span>
-            <span>{t("results.srmCheck.chiSquare", { chiSquare: formatStat(srmResult.chi_square), pValue: formatPValue(srmResult.p_value, "comparison") })}</span>
-            {srmResult.is_srm ? <span>{t("results.srmCheck.expectedObserved", { expected: srmResult.expected_counts.map((count) => Math.round(count)).join(", "), observed: srmResult.observed_counts.join(", ") })}</span> : null}
+            <span>{t("results.srmCheck.chiSquare", { chiSquare: formatStat(srmResult.chi_square), pValue })}</span>
+            {srmResult.is_srm ? <span>{t("results.srmCheck.expectedObserved", { expected, observed: srmResult.observed_counts.join(", ") })}</span> : null}
           </div>
         </div>
       ) : null}

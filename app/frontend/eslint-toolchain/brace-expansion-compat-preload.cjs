@@ -5,12 +5,12 @@
  * minimatch@3 does:  const expand = require('brace-expansion'); expand(pattern)
  * brace-expansion@5: module.exports = { expand, EXPANSION_MAX, ... }  (not callable)
  *
- * A plain npm override to 5.0.8 is audit-clean but breaks brace globs such as
+ * A plain npm override to v5 breaks brace globs such as
  * *.{ts,tsx} inside eslint-plugin-react / jsx-a11y (see jsx-eslint/eslint-plugin-react#4021).
  *
  * This preload wraps the *actual* installed brace-expansion@5 exports so that:
  *   - typeof mod === 'function'  → old minimatch@3 callable API
- *   - mod.expand(...)            → modern minimatch@10 / named export path
+ *   - mod.expand(...)            → modern minimatch named export path
  * Expansion always delegates to upstream v5 (CVE-2026-14257 / GHSA-mh99-v99m-4gvg limits).
  *
  * Load via: node -r ./brace-expansion-compat-preload.cjs ...
@@ -140,5 +140,4 @@ process.__abBraceExpansionCompatPreload = {
   active: true,
   file: path.resolve(__filename),
   expectedPackage: EXPECTED_NAME,
-  expectedSafeVersion: "5.0.8",
 };

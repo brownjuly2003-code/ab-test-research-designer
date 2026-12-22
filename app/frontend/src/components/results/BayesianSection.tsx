@@ -1,14 +1,15 @@
-import { Suspense, lazy } from "react";
+import { Suspense } from "react";
 import { useTranslation } from "react-i18next";
 
+import { formatSensitivityNumber } from "../../lib/formatNumber";
 import { useDraftStore } from "../../stores/draftStore";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { useProjectStore } from "../../stores/projectStore";
-import Skeleton from "../Skeleton";
+import { lazyPanel } from "../PanelRecovery";
+import ChartLoading from "./ChartLoading";
 import { getDisplayedAnalysis } from "./resultsShared";
-import { resolveMetricType } from "./sensitivityShared";
 
-const PosteriorPlot = lazy(() => import("../PosteriorPlot"));
+const PosteriorPlot = lazyPanel(() => import("../PosteriorPlot"));
 
 function normalQuantile(probability: number): number {
   const a = [-39.6968302866538, 220.946098424521, -275.928510446969, 138.357751867269, -30.6647980661472, 2.50662827745924];
@@ -51,8 +52,9 @@ function parsePrecisionFromNote(note: string | null | undefined): number | null 
     return null;
   }
 
-  const match = /half-width <=\s*([0-9]+(?:\.[0-9]+)?)/i.exec(note);
-  return match ? Number(match[1]) : null;
+  const match = /half-width <=\s*([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)(?=\s|$)/i.exec(note);
+  const precision = Number(match?.[1]);
+  return Number.isFinite(precision) && precision > 0 ? precision : null;
 }
 
 function clampInterval(
@@ -86,7 +88,7 @@ export default function BayesianSection() {
     return null;
   }
 
-  const metricType = resolveMetricType(displayedAnalysis.calculations.calculation_summary.metric_type);
+  const metricType = displayedAnalysis.calculations.calculation_summary.metric_type === "binary" ? "binary" : "continuous";
   const bayesianSampleSize = displayedAnalysis.calculations.bayesian_sample_size_per_variant ?? null;
   const credibility = displayedAnalysis.calculations.bayesian_credibility ?? null;
   const note = displayedAnalysis.calculations.bayesian_note ?? null;
@@ -98,7 +100,9 @@ export default function BayesianSection() {
     return null;
   }
 
-  const precisionValue = parsePrecisionFromNote(note) ?? fallbackPrecision;
+  const precisionValue = displayedAnalysis.calculations.bayesian_desired_precision
+    ?? parsePrecisionFromNote(note)
+    ?? (selectedHistoryAnalysis ? null : fallbackPrecision);
   const posteriorMean = displayedAnalysis.calculations.calculation_summary.baseline_value;
 
   if (bayesianSampleSize === null || credibility === null || precisionValue === null) {
@@ -111,7 +115,8 @@ export default function BayesianSection() {
   }
 
   const intervalHalfWidth = metricType === "binary" ? precisionValue / 100 : precisionValue;
-  const zScore = normalQuantile(1 - (1 - credibility) / 2);
+  // At the highest credibility below one, subtracting the tail from one rounds to one.
+  const zScore = -normalQuantile((1 - credibility) / 2);
   const posteriorStd = intervalHalfWidth / zScore;
   const interval = clampInterval(
     posteriorMean - intervalHalfWidth,
@@ -125,14 +130,14 @@ export default function BayesianSection() {
         <div>
           <h3>{t("results.bayesian.title")}</h3>
           <p className="muted">
-            {t("results.bayesian.targetSampleSize")} <strong>{bayesianSampleSize.toLocaleString()}</strong> {t("results.bayesian.perVariantAt")} {Math.round(credibility * 100)}%
+            {t("results.bayesian.targetSampleSize")} <strong>{bayesianSampleSize.toLocaleString()}</strong> {t("results.bayesian.perVariantAt")} {formatSensitivityNumber(credibility, "percent")}
             {" "}{t("results.bayesian.credibilityAnd")} {formatPrecision(precisionValue, metricType)} {t("results.bayesian.intervalHalfWidth")}
           </p>
         </div>
       </div>
       {note ? <p className="muted" style={{ marginTop: "12px" }}>{note}</p> : null}
       <div style={{ marginTop: "16px" }}>
-        <Suspense fallback={<Skeleton height="260px" />}>
+        <Suspense fallback={<ChartLoading height="260px" />}>
           <PosteriorPlot
             posteriorMean={posteriorMean}
             posteriorStd={posteriorStd}

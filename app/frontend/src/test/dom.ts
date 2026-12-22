@@ -108,6 +108,15 @@ export async function click(element: HTMLElement): Promise<void> {
   });
 }
 
+export async function openAccordion(container: HTMLElement, title: string): Promise<HTMLButtonElement> {
+  const toggle = Array.from(container.querySelectorAll<HTMLButtonElement>("button[aria-controls][aria-expanded]"))
+    .find(button => button.textContent?.trim().startsWith(title));
+  if (!toggle) throw new Error(`Accordion not found: ${title}`);
+  if (toggle.getAttribute("aria-expanded") === "false") await click(toggle);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  return toggle;
+}
+
 export async function changeValue(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string): Promise<void> {
   const prototype =
     element instanceof HTMLTextAreaElement

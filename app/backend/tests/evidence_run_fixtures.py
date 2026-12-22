@@ -4,13 +4,18 @@ import json
 import zipfile
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
+from app.backend.app.config import get_settings
 from app.backend.app.evidence.runs import (
     CompletedEvidenceRun,
     create_completed_evidence_run,
     create_evidence_run_artifact,
 )
+
+if TYPE_CHECKING:
+    import pytest
+    from fastapi import FastAPI
 
 _ASOS_BUNDLE = (
     Path(__file__).resolve().parent
@@ -20,6 +25,25 @@ _ASOS_BUNDLE = (
     / "bundles"
     / "d53f0e.tmk"
 )
+
+
+def create_workbench_app(
+    monkeypatch: pytest.MonkeyPatch, database_path: Path, *, admin_token: str | None = None,
+) -> FastAPI:
+    """Use the same SQLite file and local artifact tree as the persisted fixture."""
+    monkeypatch.chdir(database_path.parent)
+    monkeypatch.setenv("AB_DB_PATH", str(database_path))
+    monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
+    for name in ("AB_DATABASE_URL", "AB_ARTIFACT_ROOT", "AB_API_TOKEN", "AB_READONLY_API_TOKEN", "AB_ADMIN_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    if admin_token is not None:
+        monkeypatch.setenv("AB_ADMIN_TOKEN", admin_token)
+    get_settings.cache_clear()
+
+    # Importing main also opens its module-level app's database.
+    from app.backend.app.main import create_app
+
+    return create_app()
 
 
 @lru_cache(maxsize=8)

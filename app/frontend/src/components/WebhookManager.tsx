@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 
 import "../i18n";
@@ -34,7 +34,7 @@ export default function WebhookManager() {
   const { t } = useTranslation();
   const [subscriptions, setSubscriptions] = useState<WebhookSubscriptionRecord[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<Error | string>("");
   const [statusMessage, setStatusMessage] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -52,23 +52,40 @@ export default function WebhookManager() {
   const [scope, setScope] = useState<WebhookScope>("global");
   const [apiKeyId, setApiKeyId] = useState("");
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const mounted = useRef(false);
+  const listRequestId = useRef(0);
 
-  async function loadSubscriptions() {
-    try {
-      setLoading(true);
-      setError("");
-      const response = await listWebhooksRequest();
-      setSubscriptions(Array.isArray(response.subscriptions) ? response.subscriptions : []);
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : t("webhooks.status.loadFailed"));
-    } finally {
-      setLoading(false);
+  const loadSubscriptions = useCallback(async () => {
+    if (!mounted.current) {
+      return;
     }
-  }
+    const requestId = ++listRequestId.current;
+    setLoading(true);
+    setError("");
+    try {
+      const response = await listWebhooksRequest();
+      if (requestId === listRequestId.current) {
+        setSubscriptions(Array.isArray(response.subscriptions) ? response.subscriptions : []);
+      }
+    } catch (loadError) {
+      if (requestId === listRequestId.current) {
+        setError(loadError instanceof Error ? loadError : "webhooks.status.loadFailed");
+      }
+    } finally {
+      if (requestId === listRequestId.current) {
+        setLoading(false);
+      }
+    }
+  }, []);
 
   useEffect(() => {
+    mounted.current = true;
     void loadSubscriptions();
-  }, []);
+    return () => {
+      mounted.current = false;
+      listRequestId.current += 1;
+    };
+  }, [loadSubscriptions]);
 
   useEffect(() => {
     if (!createOpen) {
@@ -161,7 +178,7 @@ export default function WebhookManager() {
       setStatusMessage(t("webhooks.status.created"));
       await loadSubscriptions();
     } catch (createError) {
-      setError(createError instanceof Error ? createError.message : t("webhooks.status.createFailed"));
+      setError(createError instanceof Error ? createError : "webhooks.status.createFailed");
     } finally {
       setCreating(false);
     }
@@ -178,7 +195,7 @@ export default function WebhookManager() {
         })
       );
     } catch (testError) {
-      setError(testError instanceof Error ? testError.message : t("webhooks.status.testFailed"));
+      setError(testError instanceof Error ? testError : "webhooks.status.testFailed");
     } finally {
       setActionId(null);
     }
@@ -213,11 +230,13 @@ export default function WebhookManager() {
       }
       await loadSubscriptions();
     } catch (deleteError) {
-      setError(deleteError instanceof Error ? deleteError.message : t("webhooks.status.deleteFailed"));
+      setError(deleteError instanceof Error ? deleteError : "webhooks.status.deleteFailed");
     } finally {
       setActionId(null);
     }
   }
+
+  const errorMessage = error instanceof Error ? error.message : error ? t(error) : "";
 
   return (
     <>
@@ -239,7 +258,7 @@ export default function WebhookManager() {
           </button>
         </div>
         {statusMessage ? <div className="status">{statusMessage}</div> : null}
-        {error ? <div className="status">{error}</div> : null}
+        {errorMessage ? <div className="status">{errorMessage}</div> : null}
         {loading ? (
           <p className="muted">{t("webhooks.loading")}</p>
         ) : subscriptions.length > 0 ? (

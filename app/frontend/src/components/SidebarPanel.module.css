@@ -4,6 +4,28 @@
   box-shadow: inset -1px 0 0 var(--color-border), var(--shadow-md);
 }
 
+.tabs {
+  display: inline-flex;
+  gap: 8px;
+  padding: 6px;
+  border-radius: 999px;
+  background: var(--color-surface-elevated);
+  border: 1px solid var(--line);
+  align-self: flex-start;
+}
+
+.tabs button {
+  background: transparent;
+  color: var(--muted);
+  box-shadow: none;
+}
+
+.tabs button[aria-pressed="true"] {
+  background: var(--color-secondary);
+  color: #fff;
+  box-shadow: 0 6px 16px var(--color-primary-ring);
+}
+
 .status-heading {
   display: flex;
   align-items: flex-start;

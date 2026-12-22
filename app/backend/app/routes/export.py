@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
+from app.backend.app.http_utils import attachment_disposition
 from app.backend.app.schemas.api import (
     ComparisonExportRequest,
     ExperimentReport,
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
 
 
 def _sanitize_filename(value: str) -> str:
-    sanitized = re.sub(r'[<>:"/\\|?*]+', "-", value).strip().strip(".")
+    sanitized = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]+', "-", value).strip().strip(".")
     return sanitized or "ab-test-report"
 
 
@@ -66,7 +67,7 @@ def create_export_router(
             project = repository.get_project(project_id)
             if project is None:
                 raise HTTPException(status_code=404, detail="Project not found")
-            analysis_run = repository.get_comparison_run(project_id)
+            analysis_run = repository.get_comparison_run(project_id, payload.analysis_run_ids.get(project_id))
             if analysis_run is None:
                 raise HTTPException(status_code=404, detail="Project analysis snapshot not found")
             projects_with_runs.append((project, analysis_run))
@@ -87,7 +88,7 @@ def create_export_router(
         return Response(
             content=build_standalone_html(payload),
             media_type="text/html",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={"Content-Disposition": attachment_disposition(filename)},
         )
 
     return router

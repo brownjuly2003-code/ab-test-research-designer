@@ -1,5 +1,11 @@
 {
   "app": {
+    "panelLoadFailed": "No se pudo cargar esta sección. Comprueba tu conexión y vuelve a cargar la página.",
+    "exportBeforeReload": "Es posible que no se recupere el borrador de esta pestaña. Expórtalo antes de volver a cargar la página en el navegador.",
+    "copyResultsBeforeReload": "Copia los resultados sin guardar antes de volver a cargar la página. El borrador exportado no incluirá esos cambios.",
+    "reloadPage": "Volver a cargar la página",
+    "loadingProjects": "Cargando las herramientas del proyecto…",
+    "loadingResults": "Cargando los resultados…",
     "skipToMainContent": "Saltar al contenido principal",
     "eyebrow": "Planificador local de experimentos",
     "title": "Diseñador de investigación de pruebas A/B",
@@ -7,7 +13,8 @@
     "helpLink": "Teoría",
     "language": {
       "label": "Idioma",
-      "ariaLabel": "Language preference",
+      "ariaLabel": "Seleccionar idioma",
+      "loadFailed": "No se pudo cargar el idioma seleccionado. Vuelve a intentarlo.",
       "options": {
         "en": "Inglés",
         "ru": "Ruso",
@@ -24,7 +31,7 @@
       "buttonAria": {
         "light": "Tema claro",
         "dark": "Tema oscuro",
-        "system": "Tema del sistema"
+        "system": "Automático según el tema del sistema"
       },
       "options": {
         "light": "Claro",
@@ -45,6 +52,7 @@
         "tokenLabel": "API key (solo sesion, nunca se guarda)",
         "info": "Tu clave permanece en el session storage del navegador y se borra cuando cierras esta pestana.",
         "useLocal": "Usar local en su lugar",
+        "storageFailed": "No se pudo cambiar la configuración del proveedor en esta pestaña. Las sugerencias externas están en pausa. Revisa el almacenamiento del navegador e inténtalo de nuevo.",
         "tokenRequiredFallback": "Se requiere token - se usaran sugerencias locales"
       }
     }
@@ -67,6 +75,10 @@
     }
   },
   "wizardReview": {
+    "harmIncrease": "un aumento es perjudicial",
+    "harmDecrease": "una disminución es perjudicial",
+    "binaryGuardrail": "{{name}} (binaria, valor de referencia {{rate}} %, {{harm}}, tolerancia {{margin}} %)",
+    "continuousGuardrail": "{{name}} (continua, media {{mean}}, desviación estándar {{std}}, {{harm}}, tolerancia {{margin}} %)",
     "title": "Revisar las entradas",
     "savedProjectTitle": "Revisar un proyecto guardado",
     "newDraftTitle": "Revisar un nuevo borrador",
@@ -173,6 +185,7 @@
         "long_test_possible": "Prueba prolongada posible",
         "holdout_fraction": "Fracción de holdout",
         "mutually_exclusive_experiments": "Experimentos mutuamente excluyentes",
+        "n_looks": "Análisis previstos, incluido el final",
         "analysis_mode": "Marco de análisis",
         "desired_precision": "Precisión deseada",
         "credibility": "Nivel de credibilidad"
@@ -242,7 +255,8 @@
     },
     "interimAnalyses": {
       "title": "Análisis provisionales",
-      "tooltip": "Número de veces que planea comprobar los resultados durante el experimento. 1 mantiene la prueba estándar de horizonte fijo. 2-5 permite el monitoreo secuencial del grupo O'Brien-Fleming con límites de parada temprana.",
+      "tooltip": "Cuente también el análisis final. Elija 1 para un horizonte fijo o de 2 a 20 para el seguimiento secuencial con límites de parada de O’Brien y Fleming.",
+      "total": "{{total}} incluido el análisis final",
       "options": {
         "1": "1 - Horizonte fijo (sin análisis intermedios)",
         "2": "2 - Un intermedio + final",
@@ -298,29 +312,52 @@
       "updateProject": "Actualizar proyecto"
     },
     "validation": {
+      "invalidDraftFormat": "La estructura o los tipos de datos del JSON no coinciden con el formato del experimento.",
+      "invalidDraftJson": "El archivo del borrador contiene un error de sintaxis JSON.",
       "projectNameRequired": "El nombre del proyecto es obligatorio.",
       "changeDescriptionRequired": "Se requiere cambiar la descripción.",
-      "trafficSplitPositive": "La división del tráfico debe contener al menos dos pesos positivos.",
+      "trafficSplitPositive": "La división del tráfico debe contener al menos dos pesos enteros positivos.",
       "trafficSplitLength": "La longitud de la división del tráfico debe coincidir con el recuento de variantes.",
-      "expectedDailyTrafficPositive": "El tráfico diario esperado debe ser mayor que 0.",
+      "expectedDailyTrafficPositive": "El tráfico diario esperado debe ser un número entero positivo.",
       "audienceShareRange": "El porcentaje de audiencia en la prueba debe estar entre 0 y 1.",
       "variantsCountRange": "El recuento de variantes debe ser un número entero entre 2 y 10.",
       "primaryMetricRequired": "Se requiere el nombre de la métrica principal.",
       "binaryBaselineRange": "El valor de referencia binario debe estar entre 0 y 1.",
       "continuousBaselinePositive": "El valor de referencia continuo debe ser mayor que 0.",
+      "ratioBaselinePositive": "El valor de referencia de una métrica de razón debe ser mayor que 0.",
+      "countBaselinePositive": "El valor de referencia de una métrica de conteo debe ser mayor que 0.",
+      "exposurePerUserPositive": "La exposición por usuario debe ser mayor que 0.",
       "mdePositive": "MDE % debe ser mayor que 0.",
       "alphaRange": "Alfa debe estar entre 0 y 1.",
       "powerRange": "La potencia debe estar entre 0 y 1.",
       "continuousStdPositive": "Las métricas continuas requieren una desviación estándar positiva.",
+      "ratioStdPositive": "Las métricas de razón requieren una desviación estándar positiva.",
+      "numeratorName": "Escribe el nombre de la métrica del numerador (máximo 100 caracteres).",
+      "denominatorName": "Escribe el nombre de la métrica del denominador (máximo 100 caracteres).",
+      "distinctRatioMetrics": "Usa métricas distintas para el numerador y el denominador.",
+      "tostMarginPositive": "Indica un margen de equivalencia positivo para TOST.",
+      "plannedTestMismatch": "Elige un método de análisis compatible con esta métrica.",
+      "clusterSizeMin": "El tamaño medio del clúster debe ser de al menos 1.",
+      "iccRange": "El ICC debe estar entre 0 y 1, ambos incluidos.",
+      "mutuallyExclusiveMax": "Puede haber como máximo 100 experimentos mutuamente excluyentes.",
       "cupedStdPositive": "La desviación estándar previa al experimento para CUPED debe ser positiva.",
       "cupedCorrelationRange": "La correlación CUPED debe estar entre -1 y 1.",
-      "desiredPrecisionPositive": "La precisión deseada debe ser mayor que 0 en modo bayesiano.",
+      "desiredPrecisionPositive": "La precisión deseada debe ser mayor que 0.",
+      "analysisMode": "Elija un análisis frecuentista o bayesiano.",
+      "lookCount": "Elija de 1 a 20 análisis, incluido el final.",
+      "sequentialAlpha": "El análisis secuencial requiere un alfa de al menos 0,0001 por comparación.",
+      "sequentialPowerMax": "La potencia máxima para el análisis secuencial es 0,999999.",
+      "sequentialPowerMin": "En el análisis secuencial, la potencia debe superar la mitad del alfa por comparación.",
       "credibilityRange": "La credibilidad debe estar entre 0,5 y 1.",
       "guardrailsMax": "Las métricas guardrail no pueden superar 3 elementos.",
       "guardrailNameRequired": "Los nombres de las métricas guardrail son obligatorios.",
+      "guardrailNameLength": "Los nombres de las métricas de protección no pueden superar los 100 caracteres.",
+      "guardrailMargin": "La tolerancia de la métrica de protección debe ser igual o superior a 0.",
+      "guardrailDirection": "Indica en qué dirección empeora la métrica de protección.",
       "guardrailBinaryBaselineRange": "Las métricas guardrail binarias requieren un % de línea base entre 0 y 100.",
       "guardrailContinuousFields": "Las métricas guardrail continuas requieren una media de línea base y una desviación estándar positiva.",
       "guardrailMetricType": "El tipo de métrica guardrail debe ser binario o continuo.",
+      "primaryMetricType": "El tipo de la métrica principal debe ser binario, continuo, de razón o de conteo.",
       "metricType": "El tipo de métrica debe ser binario o continuo.",
       "holdoutFractionRange": "La fracción de holdout debe estar entre 0 y 1.",
       "mutuallyExclusiveMin": "Los experimentos mutuamente excluyentes deben ser un entero de al menos 1."
@@ -340,13 +377,16 @@
       "import_project": "Restaurar desde una copia de seguridad del espacio de trabajo"
     },
     "demos": {
+      "openFailed": "No se pudo abrir esta demo.",
+      "showMore": "Mostrar más demos",
+      "unavailable": "No se pudieron cargar los proyectos de demostración.",
       "heading": "Explorar proyectos de demostración",
       "subtitle": "Experimentos precargados con análisis guardados: abra uno para ver el informe completo.",
       "analyzed": "Análisis guardado",
       "open": "Abrir demo",
       "opening": "Abriendo…",
       "durationDays_one": "{{count}} día",
-      "durationDays_other": "{{count}} días"
+      "durationDays": "{{count}} días"
     },
     "facts": "10 analizadores estadísticos · 4 tipos de métricas · secuencial y bayesiano · 7 idiomas"
   },
@@ -393,13 +433,13 @@
       "empty": "Cargue una comparación de proyectos guardados desde la barra lateral de Proyectos para revisar instantáneas de la línea base y de los candidatos.",
       "loading": "Cargando panel de comparación...",
       "monteCarlo": {
-        "title": "Vista de distribuciÃ³n",
+        "title": "Vista de distribución",
         "subtitle": "Ejecute un overlay Monte-Carlo bajo demanda para comparar distribuciones de uplift y riesgo de cola.",
-        "showToggle": "Mostrar vista de distribuciÃ³n",
-        "hideToggle": "Ocultar vista de distribuciÃ³n",
+        "showToggle": "Mostrar vista de distribución",
+        "hideToggle": "Ocultar vista de distribución",
         "loading": "Ejecutando simulaciones Monte-Carlo...",
-        "loadFailed": "No se pudo cargar la vista de distribuciÃ³n.",
-        "empty": "Los datos de distribuciÃ³n no estÃ¡n disponibles para los proyectos seleccionados.",
+        "loadFailed": "No se pudo cargar la vista de distribución.",
+        "empty": "Los datos de distribución no están disponibles para los proyectos seleccionados.",
         "sliderLabel": "Probabilidad de uplift > {{threshold}}",
         "thresholdHint": "Entre los umbrales del servidor, el cliente interpola las probabilidades.",
         "probabilityValue": "{{probability}} por encima del umbral",
@@ -423,7 +463,7 @@
         "duration": "Duración: {{value}} días",
         "warnings": "Advertencias: {{value}}",
         "powerCurvesTitle": "Curvas de potencia",
-        "powerCurvesSubtitle": "Cada línea muestra tamaño de muestra por variante en MDE puntos en la potencia configurada del proyecto.",
+        "powerCurvesSubtitle": "Cada curva muestra el tamaño de muestra necesario para distintos valores de MDE con la potencia fijada en el proyecto.",
         "sensitivityTitle": "Cuadrícula de sensibilidad",
         "sensitivitySubtitle": "Matrices de duración por proyecto en MDE y combinaciones de potencia, calculadas sin análisis intermedios (horizonte fijo).",
         "sensitivityUnavailable": "Datos de sensibilidad no disponibles.",
@@ -520,21 +560,24 @@
       "intervalHalfWidth": "Semiamplitud del intervalo."
     },
     "sequentialDesign": {
+      "incomplete": "Los umbrales de detención de este análisis están incompletos.",
       "unavailable": "Los límites secuenciales no están configurados para el análisis actual.",
       "title": "Diseño secuencial grupal (O'Brien-Fleming)",
       "adjustedSampleSize": "Tamaño de muestra ajustado:",
       "perVariant": "por variante",
       "maximumLabel": "máximo secuencial",
       "fixedHorizonCompanion": "Calculado sin análisis intermedios (horizonte fijo); el plan de arriba es el máximo del diseño secuencial.",
-      "moreThanFixedHorizon": "más que con horizonte fijo",
+      "moreThanFixedHorizon": "un {{percent}} más que con horizonte fijo",
       "columns": {
-        "look": "Corte",
+        "look": "Análisis",
         "infoFraction": "Fracción de información",
-        "cumulativeAlphaSpent": "α acumulado gastado",
-        "zBoundary": "Límite Z",
-        "stopIf": "Detener si |Z| ≥"
+        "cumulativeAlphaSpent": "Gasto acumulado de α",
+        "lowerBoundary": "Límite inferior de Z",
+        "upperBoundary": "Límite superior de Z"
       },
-      "footer": "Deténgase temprano en cualquier mirada planificada si la estadística Z absoluta observada cruza el límite. De lo contrario continúe con el siguiente análisis."
+      "cumulativeSample": "Tamaño de muestra acumulado",
+      "chartLabel": "Límites de O’Brien y Fleming para {{looks}}",
+      "footer": "En un análisis intermedio previsto, detenga el experimento antes de tiempo si el valor observado de Z es inferior al límite inferior o superior al límite superior."
     },
     "srmCheck": {
       "title": "¿Se dividió el tráfico según lo previsto?",
@@ -743,7 +786,7 @@
       "cards": {
         "perVariant": "Por variante",
         "sampleSizePerVariant": "tamaño de muestra / variante",
-        "powerMeta": "{{power}} potencia",
+        "powerMeta": "Potencia {{power}}",
         "bonferroni": "Bonferroni",
         "totalSample": "Muestra total",
         "totalSampleSubtitle": "tamaño de muestra total",
@@ -786,7 +829,11 @@
       },
       "sampleSizeBreakdown": {
         "title": "Desglose del tamaño de muestra",
-        "description": "El requisito de muestra por variante se muestra junto con la asignación de tráfico configurada."
+        "description": "Se muestra la cuota de tráfico de cada variante. Los recuentos aproximados distribuyen la muestra total prevista según esas cuotas.",
+        "average": "Media por variante",
+        "variant": "Variante {{index}}",
+        "share": "{{share}} del tráfico",
+        "users": "{{value}} usuarios"
       },
       "calculationSummary": {
         "title": "Resumen de cálculo",
@@ -795,6 +842,7 @@
         "mdePct": "MDE %",
         "mdeAbsolute": "MDE absoluto",
         "alpha": "Alfa",
+        "adjustedAlpha": "Alfa ajustada",
         "power": "Potencia"
       },
       "assumptions": {
@@ -819,15 +867,14 @@
       }
     },
     "panel": {
-      "sensitivityUnavailableHistorical": "El análisis de sensibilidad no está disponible para instantáneas históricas.",
+      "sensitivityUnavailableHistorical": "Esta ejecución no tiene suficientes datos guardados para el análisis de sensibilidad.",
       "sensitivityUnavailableCurrentDraft": "El análisis de sensibilidad no está disponible para el borrador actual.",
       "sensitivityUnavailable": "Análisis de sensibilidad no disponible.",
       "sensitivityUnavailableForConfiguration": "El análisis de sensibilidad no está disponible para esta configuración.",
       "backendReadOnly": "El backend se ejecuta en modo de solo lectura.",
       "runAnalysisBeforeExportingReport": "Ejecute el análisis antes de exportar un informe.",
-      "saveProjectBeforePdf": "Guarde el proyecto y conserve una instantánea del análisis antes de exportar un PDF.",
+      "saveSnapshotBeforeExport": "Guarde una instantánea de este análisis para exportarlo en PDF, CSV o Excel.",
       "runAnalysisBeforeExportingProjectData": "Ejecute el análisis antes de exportar los datos del proyecto.",
-      "saveProjectBeforeProjectData": "Guarde el proyecto antes de exportar datos CSV o Excel.",
       "runAnalysisBeforeStandaloneExport": "Ejecute el análisis antes de exportar el informe completo.",
       "standaloneExportFailed": "Error al exportar el informe completo.",
       "savedSnapshot": "Instantánea guardada",
@@ -879,18 +926,17 @@
         "execution": "Ejecución"
       },
       "variantsCount_one": "{{count}} variante",
-      "variantsCount_other": "{{count}} variantes",
+      "variantsCount": "{{count}} variantes",
       "cellsCount_one": "{{count}} celda",
-      "cellsCount_other": "{{count}} celdas",
-      "looksCount_one": "{{count}} mirar",
-      "looksCount_other": "{{count}} parece",
+      "cellsCount": "{{count}} celdas",
+      "looksCount": "{{count}} análisis",
       "warningsCount_one": "{{count}} advertencia",
-      "warningsCount_other": "{{count}} advertencias",
+      "warningsCount": "{{count}} advertencias",
       "metricsCount_one": "{{count}} métrica",
-      "metricsCount_other": "{{count}} métricas",
+      "metricsCount": "{{count}} métricas",
       "itemsCount_one": "{{count}} elemento",
-      "itemsCount_other": "{{count}} elementos",
-      "credibilityInterval": "{{percent}}% intervalo",
+      "itemsCount": "{{count}} elementos",
+      "credibilityInterval": "{{percent}} intervalo",
       "noAnalysisYet": "Aún no hay análisis. Complete el asistente y ejecute primero el flujo de fondo determinista.",
       "stages": {
         "tocLabel": "Secciones de resultados",
@@ -966,6 +1012,11 @@
       "srmOk": "Equilibrado",
       "srmDetected": "Desajuste",
       "srmInsufficient": "Datos insuficientes",
+      "srmExplanation": {
+        "ok": "La distribución del tráfico coincide con la prevista.",
+        "srm_detected": "La distribución difiere de la prevista (p < 0,001). Revise la asignación y el registro de eventos antes de confiar en los resultados.",
+        "insufficient_data": "Aún no hay suficientes exposiciones para comprobar la distribución del tráfico."
+      },
       "comparisonTitle": "{{treatment}} vs {{control}}",
       "comparisonPending": "Aún no hay datos suficientes para una prueba.",
       "armExposures": "{{exposed}} expuestos · {{converted}} convertidos",
@@ -1325,15 +1376,21 @@
   "errorBoundary": {
     "title": "algo salió mal",
     "description": "Esta sección falló durante el renderizado. Vuelva a intentar montarlo.",
-    "retry": "Rever"
+    "retry": "Reintentar"
   },
   "chartErrorBoundary": {
     "title": "Gráfico no disponible",
     "description": "Falló el renderizado. Los datos sin procesar se muestran a continuación para su inspección."
   },
+  "backendAccess": {
+    "checking": "Comprobando el permiso de escritura. Puede seguir editando el borrador.",
+    "unavailable": "El servidor no está disponible. Las operaciones de escritura seguirán deshabilitadas hasta que vuelvan a funcionar las comprobaciones de estado y los diagnósticos.",
+    "unconfirmed": "Aún no se han confirmado los permisos de acceso al servidor. Actualice los diagnósticos o introduzca un token de API para esta sesión del navegador.",
+    "readOnly": "Esta sesión es de solo lectura. Las calculadoras, el análisis y la exportación de informes siguen disponibles. Para guardar, importar espacios de trabajo o modificar proyectos se necesita un token con permiso de escritura."
+  },
   "toastSystem": {
-    "dismissAriaLabel": "Descartar brindis",
-    "close": "Cerca"
+    "dismissAriaLabel": "Cerrar notificación",
+    "close": "Cerrar"
   },
   "chartExport": {
     "groupAriaLabel": "Opciones de exportación de gráficos",
@@ -1343,7 +1400,9 @@
     "png": "PNG",
     "errors": {
       "imageRenderFailed": "Error al renderizar la imagen del gráfico.",
-      "canvasUnavailable": "El contexto de Canvas 2D no está disponible."
+      "canvasUnavailable": "El contexto de Canvas 2D no está disponible.",
+      "chartUnavailable": "El gráfico no está disponible para descargar.",
+      "downloadFailed": "No se ha podido descargar el gráfico. Inténtalo de nuevo."
     }
   },
   "inlineConfirmButton": {
@@ -1362,6 +1421,11 @@
       "importedDraftFrom": "Borrador importado de {{fileName}}. Guárdelo para crear un nuevo registro de proyecto local.",
       "restoredBrowserDraft": "Borrador del navegador no guardado restaurado.",
       "templateLoaded": "Plantilla {{templateName}} cargada en el asistente.",
+      "draftStorageUnavailable": "El guardado automático está desactivado. El navegador no pudo leer tu borrador. Exporta los cambios antes de salir de esta página.",
+      "draftWriteFailed": "No se pudo guardar el borrador en el navegador. Exporta los cambios antes de salir de esta página.",
+      "draftCorrupt": "No se pudo recuperar el borrador porque el JSON no era válido. Importa una copia de seguridad o empieza de nuevo.",
+      "retryAt": "Demasiadas solicitudes. Vuelve a intentarlo a las {{time}}.",
+      "serviceRetryAt": "Servicio temporalmente no disponible. Vuelve a intentarlo a las {{time}}.",
       "draftNotSavedStorageFull": "Borrador no guardado: almacenamiento del navegador lleno.",
       "analysisCompletedGeneric": "Análisis completado. El resultado determinista y el consejo opcional de IA se muestran a continuación.",
       "analysisCompletedUnsavedDraft": "Análisis completado para los cambios del borrador. Guarde el proyecto para conservar este snapshot del análisis.",
@@ -1423,7 +1487,7 @@
     "close": "Cerca",
     "loading": "Cargando plantillas...",
     "usageCount_one": "{{count}} uso",
-    "usageCount_other": "{{count}} usos",
+    "usageCount": "{{count}} usos",
     "builtInTemplate": "Plantilla incorporada",
     "savedTemplate": "Plantilla guardada",
     "useTemplateAriaLabel": "Utilice la plantilla {{name}}",
@@ -1521,7 +1585,8 @@
     "common": {
       "notRecordedYet": "Aún no grabado",
       "unknownMetric": "métrica desconocida",
-      "daysShort": "{{value}}d"
+      "refreshFailed": "No se pudo actualizar. Se muestran los últimos datos cargados.",
+      "daysShort": "{{value}} d"
     },
     "tabs": {
       "projects": "Proyectos",
@@ -1535,8 +1600,8 @@
     "backendStatus": {
       "title": "Estado del servidor",
       "description": "Estado en vivo para el tiempo de ejecución FastAPI que ofrece cálculos, almacenamiento y asesoramiento opcional de IA.",
-      "checking": "De cheques...",
-      "refresh": "Actualizar el estado del backend",
+      "checking": "Comprobando…",
+      "refresh": "Comprobar la API",
       "online": "API en línea",
       "unavailable": "API no disponible.",
       "notLoaded": "Aún no se ha cargado el estado del backend.",
@@ -1555,7 +1620,13 @@
       "save": "Guardar ficha",
       "clear": "Borrar token",
       "configured": "Token configurado",
-      "notStored": "No hay token almacenado"
+      "notStored": "No hay token almacenado",
+      "checking": "Verificando el token con el servidor…",
+      "unconfirmed": "El token se guardó en esta sesión del navegador. El servidor aún no ha confirmado el acceso.",
+      "open": "El servidor está abierto. No se necesita un token de sesión.",
+      "writer": "Token aceptado. Tienes permiso de escritura en esta sesión.",
+      "readOnly": "Token aceptado. En esta sesión solo tienes permiso de lectura.",
+      "cleared": "Se eliminó el token de esta sesión del navegador."
     },
     "adminToken": {
       "title": "API token de administrador clave",
@@ -1569,6 +1640,12 @@
       "disabled": "Acceso de administrador deshabilitado"
     },
     "workspaceBackup": {
+      "paused": "Importación en pausa.",
+      "resume": "Continuar la importación",
+      "cancel": "Cancelar la importación",
+      "validationUnconfirmed": "No se pudo confirmar la validación de la copia de seguridad. No se importó nada.",
+      "importUnconfirmed": "No se pudo confirmar la importación. Revisa tus proyectos antes de volver a intentarlo para evitar duplicados.",
+      "accessChanged": "Se ha detenido la importación del espacio de trabajo. Compruebe sus permisos de escritura y vuelva a seleccionar el archivo.",
       "title": "Copia de seguridad del espacio de trabajo",
       "systemDescription": "Exporte o importe el espacio de trabajo completo de SQLite, incluidos los proyectos guardados, el historial, las exportaciones y las revisiones.",
       "projectsDescription": "Guarda todo tu espacio de trabajo en un archivo o restáuralo desde una copia de seguridad.",
@@ -1649,17 +1726,16 @@
       "title": "Tablero de estado del espacio de trabajo",
       "description": "Resumen de un vistazo de la cobertura del proyecto guardado, la profundidad de la instantánea y si el borrador actual está sincronizado.",
       "savedCount_one": "{{count}} guardado",
-      "savedCount_other": "{{count}} guardado",
-      "withSnapshotsCount_one": "{{count}} con instantáneas",
-      "withSnapshotsCount_other": "{{count}} con instantáneas",
+      "savedCount": "{{count}} guardados",
+      "withSnapshotsCount": "{{count}} con instantáneas",
       "draftChanged": "Borrador cambiado",
       "sqliteWritable": "SQLite grabable",
       "readOnlyApi": "Sólo lectura API",
       "snapshotCoverage": "{{ready}} listo | {{withoutSavedAnalysis}} sin análisis guardado",
       "exportCoverage_one": "{{count}} exportado al menos una vez",
-      "exportCoverage_other": "{{count}} exportado al menos una vez",
+      "exportCoverage": "{{count}} exportados al menos una vez",
       "revisionDepth_one": "{{count}} proyecto con más de una revisión guardada",
-      "revisionDepth_other": "{{count}} proyectos con más de una revisión guardada",
+      "revisionDepth": "{{count}} proyectos con más de una revisión guardada",
       "labels": {
         "savedProjects": "Proyectos guardados",
         "archivedProjects": "Proyectos archivados",
@@ -1685,8 +1761,7 @@
       "allProjects": "Todos los proyectos",
       "unavailable": "Registro de auditoría no disponible.",
       "loading": "Cargando registro de auditoría...",
-      "showingEntries_one": "Mostrando {{visible}} de la entrada {{total}}.",
-      "showingEntries_other": "Mostrando {{visible}} de {{total}} entradas.",
+      "showingEntries": "Entradas visibles ({{visible}} de {{total}})",
       "workspace": "Espacio de trabajo",
       "unknownActor": "desconocido",
       "noEntries": "Aún no se han registrado entradas de auditoría.",
@@ -1729,7 +1804,7 @@
       "closeOpenedSnapshot": "Cerrar instantánea abierta",
       "analysisRunsTitle": "Ejecuciones de análisis",
       "warningsCount_one": "{{count}} advertencia",
-      "warningsCount_other": "{{count}} advertencias",
+      "warningsCount": "{{count}} advertencias",
       "aiAdvice": "Consejos de IA",
       "opened": "Abierto",
       "openSnapshot": "Abrir instantánea",
@@ -1768,14 +1843,13 @@
       "loading": "Cargando...",
       "load": "Cargar proyectos guardados",
       "savedCount_one": "{{count}} guardado",
-      "savedCount_other": "{{count}} guardado",
-      "withoutSavedAnalysisCount_one": "{{count}} sin análisis guardado",
-      "withoutSavedAnalysisCount_other": "{{count}} sin análisis guardado",
+      "savedCount": "{{count}} guardados",
+      "withoutSavedAnalysisCount": "{{count}} sin análisis guardado",
       "shownExperiments_one": "{{count}} experimento mostrado.",
-      "shownExperiments_other": "Se muestran {{count}} experimentos.",
+      "shownExperiments": "Se muestran {{count}} experimentos.",
       "compareDescription": "Seleccione de 2 a 5 proyectos guardados con instantáneas para abrir el panel de comparación.",
       "selectedForComparison_one": "{{count}} seleccionado",
-      "selectedForComparison_other": "{{count}} seleccionado",
+      "selectedForComparison": "{{count}} seleccionados",
       "currentComparison": "Comparación actual: {{baseProject}} frente a {{candidateProject}}.",
       "currentDashboard": "Panel de control actual: {{count}} proyectos.",
       "comparisonUnavailable": "Comparación de proyectos no disponible.",
@@ -1783,8 +1857,8 @@
       "updatedAt": "Actualizado {{timestamp}}",
       "savedAt": "Guardado {{timestamp}}",
       "analyzedAt": "Analizado {{timestamp}}",
-      "revisionsCount_one": "Revisión {{count}}",
-      "revisionsCount_other": "Revisiones {{count}}",
+      "revisionsCount_one": "{{count}} revisión",
+      "revisionsCount": "{{count}} revisiones",
       "exportedAt": "Exportado {{timestamp}}",
       "noExportsYet": "Aún no hay exportaciones",
       "loadedInWizard": "Cargado en el asistente",
@@ -1834,6 +1908,8 @@
       "verifyingAdminToken": "Verificando el token de administrador para la gestión de claves API...",
       "adminTokenAccepted": "Token de administrador aceptado para la administración de claves API en esta sesión del navegador.",
       "adminTokenVerificationFailed": "Error en la verificación del token de administrador.",
+      "apiTokenStorageFailed": "No se pudo actualizar el token de API de esta sesión del navegador.",
+      "adminTokenStorageFailed": "No se pudo actualizar el token de administrador de esta sesión del navegador.",
       "adminTokenCleared": "Token de administrador borrado de esta sesión del navegador."
     },
     "slackApp": {
@@ -1857,6 +1933,9 @@
     "error": "Vista previa no disponible",
     "sampleSizeTitle": "Tamaño de muestra por variante",
     "usersPerVariant": "usuarios / variante",
+    "averageUsersPerVariant": "usuarios por variante en promedio",
+    "sampleSize": "Tamaño de muestra",
+    "users": "usuarios",
     "durationTitle": "Duración estimada",
     "durationMeta": "según el tráfico actual",
     "cupedTitle": "Tamaño de muestra con CUPED",
@@ -1865,7 +1944,7 @@
     "emptyHint": "Ajusta el tráfico o las métricas para ver una estimación en vivo.",
     "underOneDay": "< 1 día",
     "days_one": "{{count}} día",
-    "days_other": "{{count}} días",
+    "days": "{{count}} días",
     "allocatedTrafficTitle": "Tráfico diario asignado",
     "allocatedTrafficUnit": "usuarios / día tras el holdout",
     "clusterDesignBadge": "Efecto de diseño {{deff}} · {{clusters}} clústeres de ~{{size}} por rama"

@@ -3,12 +3,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
+import shutil
 import socket
 import subprocess
 import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import mkdtemp
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -117,7 +120,6 @@ def run_browser_smoke(
     admin_token: str,
     log_path: Path,
 ) -> None:
-    DEMO_DIR.mkdir(parents=True, exist_ok=True)
     download_dir.mkdir(parents=True, exist_ok=True)
     archive_screenshots_dir = download_dir.parent / "screenshots"
     archive_screenshots_dir.mkdir(parents=True, exist_ok=True)
@@ -136,16 +138,13 @@ def run_browser_smoke(
     def capture_success_screenshot(
         page,
         archive_name: str,
-        stable_name: str,
         *,
         full_page: bool = False,
         scroll_to_top: bool = True,
     ) -> None:
         page.wait_for_timeout(400)
         archive_target = archive_screenshots_dir / archive_name
-        stable_target = DEMO_DIR / stable_name
         write_screenshot(page, archive_target, full_page=full_page, scroll_to_top=scroll_to_top)
-        stable_target.write_bytes(archive_target.read_bytes())
 
     def has_compare_testid_contract(page) -> bool:
         try:
@@ -449,7 +448,7 @@ def run_browser_smoke(
                 data=json.dumps(
                     {
                         "name": "Slack alerts",
-                        "target_url": "https://hooks.slack.com/demo/placeholder",
+                        "target_url": "https://hooks.slack.invalid/demo/placeholder",
                         "secret": "smoke-webhook-secret",
                         "format": "slack",
                         "event_filter": ["analysis_run_created"],
@@ -523,7 +522,7 @@ def run_browser_smoke(
 
             append_smoke_log(log_path, "capturing wizard overview")
             print("[smoke] capturing wizard overview", flush=True)
-            capture_success_screenshot(page, "wizard-overview.png", "wizard-overview.png")
+            capture_success_screenshot(page, "wizard-overview.png")
 
             for _ in range(5):
                 page.get_by_role("button", name="Next").click()
@@ -531,7 +530,7 @@ def run_browser_smoke(
             page.get_by_text("Review inputs").wait_for(timeout=15000)
             append_smoke_log(log_path, "capturing review step")
             print("[smoke] capturing review step", flush=True)
-            capture_success_screenshot(page, "review-step.png", "review-step.png")
+            capture_success_screenshot(page, "review-step.png")
             append_smoke_log(log_path, "running analysis")
             print("[smoke] running analysis", flush=True)
             page.get_by_role("button", name="Run analysis").click()
@@ -552,7 +551,6 @@ def run_browser_smoke(
             print("[smoke] capturing results dashboard", flush=True)
             capture_success_screenshot(
                 page,
-                "results-dashboard.png",
                 "results-dashboard.png",
                 full_page=True,
             )
@@ -635,7 +633,6 @@ def run_browser_smoke(
             capture_success_screenshot(
                 page,
                 "comparison-dashboard.png",
-                "comparison-dashboard.png",
                 full_page=True,
             )
 
@@ -650,7 +647,6 @@ def run_browser_smoke(
             print("[smoke] capturing webhook manager", flush=True)
             capture_success_screenshot(
                 page,
-                "webhook-manager.png",
                 "webhook-manager.png",
                 scroll_to_top=False,
             )
@@ -680,6 +676,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Assume app/frontend/dist already exists and skip rebuilding the frontend.",
     )
+    parser.add_argument(
+        "--archive-only",
+        action="store_true",
+        help="Keep screenshots in the per-run archive and skip refreshing docs/demo.",
+    )
     return parser.parse_args()
 
 
@@ -692,9 +693,10 @@ def main() -> int:
     if not (FRONTEND_DIST_DIR / "index.html").exists():
         raise RuntimeError("Frontend dist is missing. Run `npm run build` in app/frontend first.")
 
-    run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-    temp_dir = ROOT_DIR / "archive" / "smoke-runs" / run_id
-    temp_dir.mkdir(parents=True, exist_ok=True)
+    runs_dir = ROOT_DIR / "archive" / "smoke-runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    run_timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    temp_dir = Path(mkdtemp(prefix=f"{run_timestamp}-", dir=runs_dir))
     temp_db_path = temp_dir / "projects.sqlite3"
     screenshot_path = temp_dir / "smoke-failure.png"
     failure_dom_path = temp_dir / "smoke-failure.html"
@@ -703,20 +705,13 @@ def main() -> int:
     download_dir.mkdir(parents=True, exist_ok=True)
     backend_port = choose_backend_port()
     backend_url = f"http://{BACKEND_HOST}:{backend_port}"
-    backend_env = os.environ.copy()
-    # Smoke always enables auth via AB_ADMIN_TOKEN (keys/webhooks bootstrap). Once any
-    # auth material is present, project routes require a write/read session — admin
-    # bearer alone is only accepted on /api/v1/keys and /api/v1/webhooks. Guarantee a
-    # write token so seed + browser smoke can call /api/v1/projects.
-    smoke_write_token = (backend_env.get("AB_API_TOKEN") or "").strip()
-    if not smoke_write_token:
-        smoke_write_token = "smoke-write-token"
-        backend_env["AB_API_TOKEN"] = smoke_write_token
-    smoke_admin_token = (
-        (backend_env.get("AB_ADMIN_TOKEN") or "").strip()
-        or smoke_write_token
-        or "smoke-admin-token"
-    )
+    backend_env = {name: value for name, value in os.environ.items() if not name.startswith("AB_")}
+    backend_env["AB_ENV"] = "smoke"
+    backend_env["AB_ARTIFACT_ROOT"] = str(temp_dir / "artifacts")
+    # Projects require write access. Keys and webhooks require separate admin access.
+    smoke_write_token = secrets.token_urlsafe(24)
+    smoke_admin_token = secrets.token_urlsafe(24)
+    backend_env["AB_API_TOKEN"] = smoke_write_token
     backend_env["AB_ADMIN_TOKEN"] = smoke_admin_token
     append_smoke_log(log_path, f"prepared run in {temp_dir}")
     append_smoke_log(log_path, f"using backend {backend_url}")
@@ -762,6 +757,11 @@ def main() -> int:
         raise
     finally:
         terminate_process(backend_process)
+
+    if not args.archive_only:
+        DEMO_DIR.mkdir(parents=True, exist_ok=True)
+        for screenshot in (temp_dir / "screenshots").glob("*.png"):
+            shutil.copyfile(screenshot, DEMO_DIR / screenshot.name)
 
     append_smoke_log(log_path, "smoke run passed")
     print(f"Smoke test passed. Downloaded report: {download_dir / 'experiment-report.md'}")

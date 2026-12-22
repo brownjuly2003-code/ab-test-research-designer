@@ -46,15 +46,12 @@ export function useSidebarActions() {
   const onLoadMoreProjectRevisions = (projectId: string) => void project.loadMoreProjectRevisions(projectId);
   const onLoadProjects = () => void project.refreshProjects();
 
-  async function onSaveApiToken() {
+  async function updateToken(clear: boolean) {
     analysis.clearFeedback();
-    await showAsyncStatus(project.saveRuntimeApiToken(), "info");
-  }
-
-  async function onClearApiToken() {
-    analysis.clearFeedback();
-    await showAsyncStatus(project.clearRuntimeApiToken(), "info");
-    analysis.clearAnalysis();
+    const message = await (clear ? project.clearRuntimeApiToken() : project.saveRuntimeApiToken());
+    if (!message) return;
+    if (clear) analysis.clearAnalysis();
+    analysis.showStatus(useProjectStore.getState().apiTokenStatus, "info");
   }
 
   function onClearHistoryRunSelection() {
@@ -115,22 +112,17 @@ export function useSidebarActions() {
       return;
     }
     analysis.clearFeedback();
-    await showAsyncStatus(project.importWorkspace(await file.text()), "success");
+    await showAsyncStatus(project.importWorkspace(file), "success");
   }
 
   async function onLoadProject(projectId: string) {
     analysis.clearFeedback();
-    const loaded = await project.loadProject(projectId);
-    if (!loaded) {
-      return;
-    }
-    draftStore.replaceDraft(hydrateLoadedPayload(loaded.payload), { markDirty: true });
-    analysis.clearAnalysis();
-    analysis.showStatus(
-      t("sidebarPanel.status.loadedProjectIntoWizard", { projectName: String(loaded.project_name) }),
-      "info"
-    );
-    openWizard();
+    await project.loadProject(projectId, (loaded) => {
+      draftStore.replaceDraft(hydrateLoadedPayload(loaded.payload), { markDirty: true });
+      analysis.clearAnalysis();
+      analysis.showLoadedProject(String(loaded.project_name));
+      openWizard();
+    });
   }
 
   async function onDeleteProject(projectId: string, projectName: string) {
@@ -195,8 +187,8 @@ export function useSidebarActions() {
     onLoadMoreExportHistory,
     onLoadMoreProjectRevisions,
     onLoadProjects,
-    onSaveApiToken,
-    onClearApiToken,
+    onSaveApiToken: () => updateToken(false),
+    onClearApiToken: () => updateToken(true),
     onClearHistoryRunSelection,
     onOpenHistoryRun,
     onLoadProjectRevision,

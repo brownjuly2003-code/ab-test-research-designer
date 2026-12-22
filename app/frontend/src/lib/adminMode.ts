@@ -15,7 +15,11 @@ export function isAdminMode(): boolean {
     // Drop the legacy persistent flag so a past `?admin=1` visit cannot keep showing
     // operator surfaces on the public demo.
     window.localStorage.removeItem(ADMIN_KEY);
+  } catch {
+    // The session can still be accessible when localStorage is blocked.
+  }
 
+  try {
     const flag = new URLSearchParams(window.location.search).get("admin");
     if (flag === "1" || flag === "true") {
       window.sessionStorage.setItem(ADMIN_KEY, "1");

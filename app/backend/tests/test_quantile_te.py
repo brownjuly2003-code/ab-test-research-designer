@@ -76,6 +76,24 @@ def test_exact_threshold_switches_to_monte_carlo() -> None:
 # --- quantile recovery -----------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("budget", [35, 30], ids=["enumerated", "sampled"])
+@pytest.mark.parametrize("quantile", [0.5, 0.9])
+def test_quantile_permutation_keeps_ties_after_unit_conversion(budget: int, quantile: float) -> None:
+    control, treatment = [1, 2, 3], [4, 5, 6, 7]
+    reference = quantile_treatment_effect_test(control, treatment, quantile, n_resamples=budget)
+    assert reference is not None
+    if reference["is_exact"] and quantile == 0.5:
+        assert reference["p_value"] == 4 / 35
+    for divisor in (100, 2**32):
+        result = quantile_treatment_effect_test(
+            [v / divisor for v in control], [v / divisor for v in treatment], quantile, n_resamples=budget,
+        )
+        assert result is not None
+        assert result["p_value"] == reference["p_value"]
+        for field in ("observed_diff", "ci_lower", "ci_upper"):
+            assert result[field] * divisor == pytest.approx(reference[field], abs=1e-14)
+
+
 def test_recovers_requested_quantile_at_p90() -> None:
     control = [float(i) for i in range(1, 101)]  # 1..100
     treatment = [float(i) + 10.0 for i in range(1, 101)]  # 11..110

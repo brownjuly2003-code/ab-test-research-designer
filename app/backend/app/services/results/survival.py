@@ -1,7 +1,6 @@
 """Time-to-event analyzers (log-rank / Fleming–Harrington / Cox PH)."""
 from __future__ import annotations
 
-from decimal import Decimal
 from typing import Any
 
 from app.backend.app.i18n import translate
@@ -17,7 +16,13 @@ from app.backend.app.stats.survival import (
     weighted_k_sample_log_rank_test,
 )
 
-from .common import _format_alpha, _format_p_value_at_alpha, _significance_text
+from .common import (
+    _confidence_percent,
+    _format_alpha,
+    _format_compared_value,
+    _format_p_value_at_alpha,
+    _significance_text,
+)
 
 
 class UndefinedSurvivalComparisonError(ValueError):
@@ -142,18 +147,6 @@ def _format_test_statistic(value: float) -> str:
     return f"{value:.4g}" if 0 < abs(value) < 0.1 else f"{value:.4f}"
 
 
-def _format_compared_value(value: float, reference: int) -> str:
-    """Keep nonzero values visible and distinguish either side of the reference."""
-    decimals = 4
-    compact = f"{value:.{decimals}f}"
-    if value != 0 and float(compact) == 0:
-        return f"{value:.4g}"
-    while value != reference and float(compact) == reference:
-        decimals += 1
-        compact = f"{value:.{decimals}f}"
-    return compact
-
-
 def _analyze_cox_survival(request: SurvivalResultsRequest) -> SurvivalResultsResponse:
     """Cox proportional-hazards branch: the treatment-effect hazard ratio with Wald inference.
 
@@ -214,12 +207,11 @@ def _analyze_cox_survival(request: SurvivalResultsRequest) -> SurvivalResultsRes
     ]
 
     is_significant = bool(result["is_significant"])
-    confidence_percent = (1 - Decimal(str(request.alpha))) * 100
     interpretation = translate(
         "results.interpretation.cox_ph",
         {
             "hazardRatio": _format_compared_value(result["hazard_ratio"], 1),
-            "ciLevel": format(confidence_percent.normalize(), "f"),
+            "ciLevel": _confidence_percent(request.alpha),
             "ciLower": _format_compared_value(result["hr_ci_lower"], 1),
             "ciUpper": _format_compared_value(result["hr_ci_upper"], 1),
             "z": _format_test_statistic(result["z_statistic"]),

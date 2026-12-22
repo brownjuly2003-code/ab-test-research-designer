@@ -44,3 +44,51 @@ test("creates and deletes a webhook subscription through the manager", async ({ 
     manager.getByTestId("webhook-subscription-row").filter({ hasText: "E2E scenario hook" })
   ).toHaveCount(0);
 });
+
+test("keeps a created API key when the initial list arrives late", async ({ page }) => {
+  test.skip(!adminBaseUrl, "admin backend not provisioned (run via scripts/run_frontend_e2e.py)");
+
+  const keyName = `E2E key ${crypto.randomUUID()}`;
+  let releaseInitial!: () => void;
+  let markInitialCaptured!: () => void;
+  const holdInitial = new Promise<void>(resolve => { releaseInitial = resolve; });
+  const initialCaptured = new Promise<void>(resolve => { markInitialCaptured = resolve; });
+  let listCount = 0;
+  await page.route("**/api/v1/keys", async route => {
+    // The first GET validates the admin token. The second loads the manager.
+    if (route.request().method() !== "GET" || ++listCount !== 2) {
+      await route.continue();
+      return;
+    }
+    const response = await route.fetch();
+    expect(response.ok()).toBe(true);
+    markInitialCaptured();
+    await holdInitial;
+    await route.fulfill({ response });
+  });
+
+  try {
+    await page.goto("/?admin=1");
+    await page.getByRole("button", { name: "System", exact: true }).click();
+    await page.locator("#api-admin-token").fill(adminToken);
+    await page.getByRole("button", { name: "Save admin token" }).click();
+    await initialCaptured;
+
+    const keyRow = page.getByRole("heading", { name: keyName, exact: true });
+    await page.getByRole("button", { name: "Create new", exact: true }).click();
+    await page.locator("#api-key-name").fill(keyName);
+    await page.getByRole("button", { name: "Create key", exact: true }).click();
+    await expect(keyRow).toBeVisible();
+
+    const delivered = page.waitForResponse(response =>
+      response.request().method() === "GET" && response.url().endsWith("/api/v1/keys"));
+    releaseInitial();
+    await (await delivered).finished();
+    await page.evaluate(() => new Promise<void>(resolve => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    }));
+    await expect(keyRow).toBeVisible({ timeout: 5_000 });
+  } finally {
+    releaseInitial();
+  }
+});

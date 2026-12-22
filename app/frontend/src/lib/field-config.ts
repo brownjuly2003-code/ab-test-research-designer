@@ -65,6 +65,18 @@ export const WIZARD_STEPS: WizardStep[] = [
   { key: "review", label: stepLabels[5] }
 ];
 
+export const plannedTestOptions = {
+  binary: [
+    { label: "z-test (default)", value: "z_test" },
+    { label: "Fisher's exact (small samples)", value: "fisher_exact" }
+  ],
+  continuous: [
+    { label: "z-test (default)", value: "z_test" },
+    { label: "Mann-Whitney (rank test)", value: "mann_whitney" },
+    { label: "Equivalence (TOST)", value: "tost" }
+  ]
+};
+
 export const sections: SectionConfig[] = [
   {
     title: "Project context",
@@ -205,21 +217,14 @@ export const sections: SectionConfig[] = [
       {
         label: "Planned analysis",
         key: "planned_test",
-        options: [
-          { label: "z-test (default)", value: "z_test" },
-          { label: "Fisher's exact (small samples)", value: "fisher_exact" }
-        ],
+        options: plannedTestOptions.binary,
         visibleWhen: (state) => state.metrics.metric_type === "binary",
         helpText: FIELD_TOOLTIPS.planned_test
       },
       {
         label: "Planned analysis",
         key: "planned_test",
-        options: [
-          { label: "z-test (default)", value: "z_test" },
-          { label: "Mann-Whitney (rank test)", value: "mann_whitney" },
-          { label: "Equivalence (TOST)", value: "tost" }
-        ],
+        options: plannedTestOptions.continuous,
         visibleWhen: (state) => state.metrics.metric_type === "continuous",
         helpText: FIELD_TOOLTIPS.planned_test
       },
@@ -259,6 +264,11 @@ export const sections: SectionConfig[] = [
         label: "Analysis framework",
         key: "analysis_mode",
         helpText: FIELD_TOOLTIPS.analysis_mode
+      },
+      {
+        label: "Planned analyses including the final analysis",
+        key: "n_looks",
+        visibleWhen: (state) => (state.constraints.n_looks ?? 1) !== 1
       },
       {
         label: "Alpha",
@@ -392,6 +402,8 @@ export function formatReviewValue(value: unknown, options?: SelectOption[]): str
           if (metricType === "binary") {
             return `${name} (binary, baseline ${String(baselineRate ?? "-")}%)`;
           }
+
+          if (metricType !== "continuous") return `${name} (${metricType || "-"})`;
 
           return (
             `${name} (continuous, mean ${String(baselineMean ?? "-")}, ` +

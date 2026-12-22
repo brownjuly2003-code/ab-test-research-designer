@@ -1,5 +1,6 @@
-import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
+
+import { useDialogFocus } from "../hooks/useDialogFocus";
 
 type ShortcutHelpProps = {
   onClose: () => void;
@@ -7,9 +8,7 @@ type ShortcutHelpProps = {
 
 export default function ShortcutHelp({ onClose }: ShortcutHelpProps) {
   const { t } = useTranslation();
-  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const { dialogRef, closeButtonRef } = useDialogFocus(onClose);
   const shortcuts = [
     ["?", t("shortcutHelp.shortcuts.openHelp")],
     ["/", t("shortcutHelp.shortcuts.focusSearch")],
@@ -20,60 +19,6 @@ export default function ShortcutHelp({ onClose }: ShortcutHelpProps) {
     ["Ctrl+Shift+D", t("shortcutHelp.shortcuts.toggleTheme")],
     ["Esc", t("shortcutHelp.shortcuts.closeDialog")],
   ] as const;
-
-  useEffect(() => {
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeButtonRef.current?.focus();
-
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-        return;
-      }
-      if (event.key !== "Tab") {
-        return;
-      }
-      const dialog = dialogRef.current;
-      if (!dialog) {
-        return;
-      }
-      const focusableElements = Array.from(
-        dialog.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-        )
-      ).filter((element) => !element.hasAttribute("hidden") && element.getAttribute("aria-hidden") !== "true");
-      if (focusableElements.length === 0) {
-        event.preventDefault();
-        dialog.focus();
-        return;
-      }
-      const firstElement = focusableElements[0];
-      const lastElement = focusableElements[focusableElements.length - 1];
-      const activeElement = document.activeElement;
-      if (!(activeElement instanceof HTMLElement) || !dialog.contains(activeElement)) {
-        event.preventDefault();
-        (event.shiftKey ? lastElement : firstElement).focus();
-        return;
-      }
-      if (!event.shiftKey && activeElement === lastElement) {
-        event.preventDefault();
-        firstElement.focus();
-      }
-      if (event.shiftKey && activeElement === firstElement) {
-        event.preventDefault();
-        lastElement.focus();
-      }
-    }
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-      if (previousFocusRef.current?.isConnected) {
-        previousFocusRef.current.focus();
-      }
-    };
-  }, []);
 
   return (
     <div

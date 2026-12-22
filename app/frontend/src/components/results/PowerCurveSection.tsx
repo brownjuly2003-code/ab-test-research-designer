@@ -1,13 +1,16 @@
-import { Suspense, lazy, useRef } from "react";
+import { Suspense, lazy, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { SensitivityResponse } from "../../lib/generated/api-contract";
+import { plannedDesignSize, sampleSizeBasis } from "../../lib/plannedDesign";
 import { useDraftStore } from "../../stores/draftStore";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { useProjectStore } from "../../stores/projectStore";
 import ChartExportMenu, { slugifyChartFilename } from "../ChartExport";
 import ChartErrorBoundary from "../ChartErrorBoundary";
 import Icon from "../Icon";
+import { PanelReloadActions } from "../PanelRecovery";
+import ChartLoading from "./ChartLoading";
 import { getDisplayedAnalysis } from "./resultsShared";
 import { resolveCurrentMde, resolveMetricType } from "./sensitivityShared";
 
@@ -16,7 +19,7 @@ const PowerCurveChart = lazy(() => import("../PowerCurveChart"));
 type PowerCurveSectionProps = {
   sensitivityData: SensitivityResponse | null;
   sensitivityLoading: boolean;
-  sensitivityUnavailableMessage: string;
+  sensitivityUnavailableMessage: ReactNode;
 };
 
 export default function PowerCurveSection({
@@ -38,7 +41,20 @@ export default function PowerCurveSection({
 
   const currentMde = resolveCurrentMde(displayedAnalysis);
   const currentPower = displayedAnalysis.calculations.calculation_summary.power;
-  const filenameBase = `${slugifyChartFilename(activeProject?.project_name || draftProjectName || "experiment")}-power-curve`;
+  const design = displayedAnalysis.report.experiment_design;
+  const sizeBasis = sampleSizeBasis(
+    displayedAnalysis.calculations,
+    design?.traffic_split,
+    displayedAnalysis.report.calculations,
+    design?.variants?.length
+  );
+  const sampleSizeUnit = t({
+    average: "livePreview.averageUsersPerVariant",
+    perVariant: "results.sensitivityOverview.bayesianEstimate.usersPerVariant",
+    unknown: "livePreview.users"
+  }[sizeBasis]);
+  const projectName = selectedHistoryAnalysis ? activeProject?.project_name : draftProjectName || activeProject?.project_name;
+  const filenameBase = `${slugifyChartFilename(projectName || "experiment")}-power-curve`;
 
   return (
     <div className="card">
@@ -51,20 +67,24 @@ export default function PowerCurveSection({
       {sensitivityLoading ? (
         <p className="muted">{t("results.powerCurve.loadingSensitivity")}</p>
       ) : sensitivityData?.cells.length ? (
-        <div ref={chartRef}>
-          <ChartExportMenu chartRef={chartRef} filenameBase={filenameBase} />
-          <div role="img" aria-label={t("results.powerCurve.chartAriaLabel")}>
-            <ChartErrorBoundary rawData={sensitivityData.cells}>
-              <Suspense fallback={<p className="muted">{t("results.powerCurve.loadingChart")}</p>}>
+        <div>
+          {plannedDesignSize(displayedAnalysis.calculations).sequential && (
+            <p className="muted">{t("results.sequentialDesign.fixedHorizonCompanion")}</p>
+          )}
+          <ChartErrorBoundary rawData={sensitivityData.cells} recovery={<PanelReloadActions />}>
+            <Suspense fallback={<ChartLoading />}>
+              <ChartExportMenu chartRef={chartRef} filenameBase={filenameBase} />
+              <div ref={chartRef} role="img" aria-label={t("results.powerCurve.chartAriaLabel")}>
                 <PowerCurveChart
                   cells={sensitivityData.cells}
                   currentMde={currentMde}
                   currentPower={currentPower}
                   metricType={resolveMetricType(displayedAnalysis.calculations.calculation_summary.metric_type)}
+                  sampleSizeUnit={sampleSizeUnit}
                 />
-              </Suspense>
-            </ChartErrorBoundary>
-          </div>
+              </div>
+            </Suspense>
+          </ChartErrorBoundary>
         </div>
       ) : (
         <div className="callout">

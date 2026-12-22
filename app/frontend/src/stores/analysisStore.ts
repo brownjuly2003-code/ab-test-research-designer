@@ -7,20 +7,29 @@ import {
   validateForm
 } from "../lib/experiment";
 import { requestAnalysis } from "../lib/api";
-import type { ToastType } from "../hooks/useToast";
+import { retryAfterDeadline, type RetryDeadline } from "../lib/api/client";
+import { messageText, type ToastMessage, type ToastType } from "../hooks/useToast";
+import { t } from "../i18n";
+
+type ResultEndpoint = "live-stats" | "decision";
 
 type AnalysisStoreState = {
   results: ResultsState;
   analysisResult: AnalysisResponsePayload | null;
+  analysisAttempted: boolean;
   isAnalyzing: boolean;
   loading: boolean;
   analysisError: string;
   error: string;
+  formatError: (() => string) | null;
   statusMessage: string;
+  formatStatus: (() => string) | null;
   statusToastType: ToastType | null;
   errorToastType: ToastType | null;
   resultsProjectId: string | null;
   resultsAnalysisRunId: string | null;
+  resultRetry: Record<ResultEndpoint, RetryDeadline | null>;
+  deferResult: (endpoint: ResultEndpoint, error: unknown) => boolean;
   validationErrors: string[];
   getPersistableAnalysis: (
     currentResult?: AnalysisResponsePayload | null
@@ -31,13 +40,17 @@ type AnalysisStoreState = {
   clearAnalysis: () => void;
   invalidateResults: () => void;
   clearFeedback: () => void;
-  showError: (message: string, type?: ToastType) => void;
-  showStatus: (message: string, type?: ToastType) => void;
+  showError: (message: ToastMessage, type?: ToastType) => void;
+  showStatus: (message: ToastMessage, type?: ToastType) => void;
+  showLoadedProject: (projectName: string) => void;
   linkResultToProject: (projectId: string | null, analysisRunId?: string | null) => void;
 };
 
 let abortController: AbortController | null = null;
 let statusTimeoutId: number | null = null;
+const emptyStatus = { statusMessage: "", formatStatus: null, statusToastType: null };
+const emptyError = { analysisError: "", error: "", formatError: null, errorToastType: null };
+const emptyFeedback = { ...emptyStatus, ...emptyError };
 
 function resolveErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
@@ -84,10 +97,7 @@ function scheduleStatusClear(message: string, type: ToastType) {
       return;
     }
 
-    useAnalysisStore.setState({
-      statusMessage: "",
-      statusToastType: null
-    });
+    useAnalysisStore.setState(emptyStatus);
     statusTimeoutId = null;
   }, 5000);
 }
@@ -95,15 +105,26 @@ function scheduleStatusClear(message: string, type: ToastType) {
 export const useAnalysisStore = create<AnalysisStoreState>((set, get) => ({
   results: {},
   analysisResult: null,
+  analysisAttempted: false,
   isAnalyzing: false,
   loading: false,
-  analysisError: "",
-  error: "",
-  statusMessage: "",
-  statusToastType: null,
-  errorToastType: null,
+  ...emptyFeedback,
   resultsProjectId: null,
   resultsAnalysisRunId: null,
+  // Both reads share a client quota across reports. A service outage only delays its own route.
+  resultRetry: { "live-stats": null, decision: null },
+  deferResult: (endpoint, error) => {
+    const deadline = retryAfterDeadline(error);
+    if (!deadline) return false;
+    const resultRetry = { ...get().resultRetry };
+    for (const target of ["live-stats", "decision"] as const) {
+      if ((deadline.status === 429 || target === endpoint) && deadline.at > (resultRetry[target]?.at ?? 0)) {
+        resultRetry[target] = deadline;
+      }
+    }
+    set({ resultRetry });
+    return true;
+  },
   validationErrors: [],
   getPersistableAnalysis: (currentResult = get().analysisResult) => {
     if (!currentResult?.calculations || !currentResult.report || !currentResult.advice) {
@@ -125,14 +146,7 @@ export const useAnalysisStore = create<AnalysisStoreState>((set, get) => ({
     const issues = get().validateDraft(form);
 
     if (issues.length > 0) {
-      clearStatusTimer();
-      set({
-        analysisError: "",
-        error: "",
-        errorToastType: null,
-        statusMessage: "",
-        statusToastType: null
-      });
+      get().clearFeedback();
       return false;
     }
 
@@ -149,13 +163,10 @@ export const useAnalysisStore = create<AnalysisStoreState>((set, get) => ({
     clearStatusTimer();
 
     set({
+      analysisAttempted: true,
       isAnalyzing: true,
       loading: true,
-      analysisError: "",
-      error: "",
-      errorToastType: null,
-      statusMessage: "",
-      statusToastType: null
+      ...emptyFeedback
     });
 
     try {
@@ -176,6 +187,7 @@ export const useAnalysisStore = create<AnalysisStoreState>((set, get) => ({
       if (!isAbortError(error) && abortController === controller) {
         const message = resolveErrorMessage(error, "Unexpected request error");
         set({
+          ...emptyError,
           analysisError: message,
           error: message
         });
@@ -198,59 +210,39 @@ export const useAnalysisStore = create<AnalysisStoreState>((set, get) => ({
     set({
       results: {},
       analysisResult: null,
+      analysisAttempted: false,
       isAnalyzing: false,
       loading: false,
-      analysisError: "",
-      error: "",
-      statusMessage: "",
-      statusToastType: null,
-      errorToastType: null,
+      ...emptyFeedback,
       resultsProjectId: null,
       resultsAnalysisRunId: null,
       validationErrors: []
     });
   },
-  invalidateResults: () => {
-    clearStatusTimer();
-    set({
-      results: {},
-      analysisResult: null,
-      analysisError: "",
-      error: "",
-      statusMessage: "",
-      statusToastType: null,
-      errorToastType: null,
-      resultsProjectId: null,
-      resultsAnalysisRunId: null,
-      validationErrors: []
-    });
-  },
+  invalidateResults: () => get().clearAnalysis(),
   clearFeedback: () => {
     clearStatusTimer();
-    set({
-      analysisError: "",
-      error: "",
-      errorToastType: null,
-      statusMessage: "",
-      statusToastType: null
-    });
+    set(emptyFeedback);
   },
-  showError: (message, type = "error") => {
+  showError: (content, type = "error") => {
     clearStatusTimer();
+    const message = messageText(content);
     set({
       analysisError: message,
       error: message,
+      formatError: typeof content === "string" ? null : content,
       errorToastType: type,
-      statusMessage: "",
-      statusToastType: null
+      ...emptyStatus
     });
   },
-  showStatus: (message, type = "info") => {
+  showLoadedProject: projectName => get().showStatus(() => t("sidebarPanel.status.loadedProjectIntoWizard", { projectName })),
+  showStatus: (content, type = "info") => {
+    // Keep the original message stable for the timer and toast identity, even when the locale changes.
+    const message = messageText(content);
     set({
-      analysisError: "",
-      error: "",
-      errorToastType: null,
+      ...emptyError,
       statusMessage: message,
+      formatStatus: typeof content === "string" ? null : content,
       statusToastType: type
     });
     scheduleStatusClear(message, type);

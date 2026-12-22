@@ -2,8 +2,8 @@
 Mann–Whitney U test (Wilcoxon rank-sum) — the distribution-free two-sample test.
 
 Where the binary / continuous / ratio estimators in this package compare *means* under a normal
-approximation, the Mann–Whitney U test compares the *whole distributions*: it asks whether one arm
-is stochastically larger than the other (``P(treatment > control) > 1/2``), using only the ranks of
+approximation, the Mann–Whitney U test asks whether observations from one arm tend to rank
+above those from the other, counting ties as half a win. It uses only the ranks of
 the pooled observations. That makes it robust to heavy tails and outliers — the regime where the
 mean-based t/z test misbehaves and exactly where real product metrics (revenue, time-on-site, AOV)
 live. Because it is rank-based, it needs the **raw per-unit values**, not the (mean, std, n) summary
@@ -17,13 +17,13 @@ distribution-free confidence interval); Hodges & Lehmann (1963). Definitions use
 
     Pool the ``N = n_c + n_t`` observations, rank them 1..N with **midranks** on ties. With ``R_t``
     the rank sum of the treatment arm,
-        U_t = R_t − n_t(n_t+1)/2 = #{(t, c) : t > c}   (ties count ½),   U_c = n_c·n_t − U_t.
+        U_t = R_t − n_t(n_t+1)/2 = #{(t, c) : t > c} + ½ #{(t, c) : t = c},   U_c = n_c·n_t − U_t.
     Under H0 (equal distributions), U_t has mean ``μ_U = n_c·n_t/2`` and, with tie groups of sizes
     ``τ_j`` (Σ τ_j = N),
         σ²_U = (n_c·n_t / 12) · [ (N + 1) − Σ(τ_j³ − τ_j) / (N(N−1)) ].
     The standardized statistic with a continuity correction toward the mean is
         z = (U_t − μ_U ∓ ½) / σ_U,   two-sided p = 2·(1 − Φ(|z|)).
-    Effect size: common-language ``CLES = U_t / (n_c·n_t) = P(treatment > control)`` and the
+    Effect size: common-language ``CLES = U_t / (n_c·n_t) = P(t > c) + ½ P(t = c)`` and the
     rank-biserial correlation ``r = 2·CLES − 1 = (U_t − U_c)/(n_c·n_t) ∈ [−1, 1]``.
     Location shift: the Hodges–Lehmann estimate is the median of the ``n_c·n_t`` pairwise differences
     ``t_j − c_i``; its distribution-free CI takes the order statistics of those differences at ranks
@@ -42,20 +42,28 @@ module is stdlib-only and holds pure functions; assembling the response shape li
 layer.
 """
 
-from math import ceil, comb, floor, isfinite, pi, sqrt
-from statistics import NormalDist, median
+from fractions import Fraction
+from heapq import merge
+from itertools import islice, repeat
+from math import ceil, comb, erfc, floor, isfinite, sqrt
+from operator import sub
 from typing import Any
 
-from app.backend.app.stats.binary import standard_normal_sf
+from app.backend.app.stats.binary import (
+    two_sided_normal_critical,
+    two_sided_normal_power,
+)
 from app.backend.app.stats.continuous import calculate_continuous_sample_size
-
-_STANDARD_NORMAL = NormalDist()
+from app.backend.app.stats.resampling import common_integer_units
 
 # Pitman asymptotic relative efficiency of the Wilcoxon-Mann-Whitney test versus the two-sample
 # t-test under a location-shift alternative with NORMAL data: 3/pi ~ 0.9549 (Lehmann,
 # "Nonparametrics: Statistical Methods Based on Ranks", 1975; Noether, JASA 1987). Dividing the
 # parametric sample size by this factor (a ~4.7% inflation) gives the rank-test plan.
-MANN_WHITNEY_ARE_NORMAL = 3.0 / pi
+# Keep extra digits of pi through the ceiling. For example, 209,259,755 * pi/3
+# is just above an integer even though the binary64 product rounds to that integer.
+_NORMAL_INFLATION = Fraction("3.14159265358979323846264338327950288419716939937510") / 3
+MANN_WHITNEY_ARE_NORMAL = float(1 / _NORMAL_INFLATION)
 
 # Hodges & Lehmann (1956): for ANY continuous shift alternative the ARE of the rank test versus t
 # is at least 0.864, so n_parametric / 0.864 bounds the required sample size from above. Reported
@@ -144,8 +152,15 @@ def _pooled_rank_sum_and_ties(
     return treatment_rank_sum, tie_sizes
 
 
+def _median_in_units(ordered: list[int], denominator: int) -> float:
+    """Round only after averaging the middle observations in their common units."""
+    left = ordered[(len(ordered) - 1) // 2]
+    right = ordered[len(ordered) // 2]
+    return (left + right) / (2 * denominator)
+
+
 def _hodges_lehmann_shift(
-    control: list[float], treatment: list[float], half_width_rank_offset: float
+    control: list[int], treatment: list[int], denominator: int, half_width_rank_offset: float
 ) -> dict[str, float]:
     """Hodges–Lehmann location shift (median of pairwise ``t − c``) and its distribution-free CI.
 
@@ -153,27 +168,30 @@ def _hodges_lehmann_shift(
     standard deviation of U scaled by the critical value). The CI endpoints are the order statistics
     of the ``M = n_c·n_t`` pairwise differences at the symmetric ranks ``⌊M/2 − C⌋`` and
     ``M + 1 − ⌊M/2 − C⌋`` — the large-sample normal approximation to the exact rank interval.
-    Materializes all ``M`` differences; callers bound ``M`` via the input length cap.
+    Both samples are sorted in ascending order in the same integer units.
     """
-    differences = sorted(
-        treatment_value - control_value
-        for treatment_value in treatment
-        for control_value in control
-    )
-    pair_count = len(differences)
-    shift = median(differences)
-
-    lower_rank = floor(pair_count / 2.0 - half_width_rank_offset)
-    if lower_rank < 1:
-        lower_rank = 1
+    pair_count = len(control) * len(treatment)
+    lower_rank = max(1, floor(pair_count / 2.0 - half_width_rank_offset))
     upper_rank = pair_count + 1 - lower_rank
-    if upper_rank > pair_count:
-        upper_rank = pair_count
-    return {
-        "shift": shift,
-        "ci_lower": differences[lower_rank - 1],
-        "ci_upper": differences[upper_rank - 1],
-    }
+    left, right = (pair_count + 1) // 2, pair_count // 2 + 1
+
+    # For fixed t, subtracting controls in descending order gives an ascending
+    # row. Merge those rows lazily so even wide integers only need one slot per row.
+    rows = (map(sub, repeat(t), reversed(control)) for t in treatment)
+    differences = merge(*rows)
+    selected: dict[int, int] = {}
+    previous = 0
+    for rank in sorted({lower_rank, left, right, upper_rank}):
+        selected[rank] = next(islice(differences, rank - previous - 1, None))
+        previous = rank
+    try:
+        return {
+            "shift": (selected[left] + selected[right]) / (2 * denominator),
+            "ci_lower": selected[lower_rank] / denominator,
+            "ci_upper": selected[upper_rank] / denominator,
+        }
+    except OverflowError as exc:
+        raise ValueError("Mann-Whitney estimate or confidence interval exceeds the finite numeric range") from exc
 
 
 def mann_whitney_u_test(
@@ -185,7 +203,7 @@ def mann_whitney_u_test(
     ``control`` / ``treatment`` are the raw observed values per arm. Returns the U statistic, the
     tie- and continuity-corrected z, the two-sided p-value (with ``method`` ∈ {"exact",
     "asymptotic"}), the common-language effect size
-    (``P(treatment > control)``) and rank-biserial correlation, the Hodges–Lehmann shift with its
+    (``P(t > c) + ½ P(t = c)``) and rank-biserial correlation, the Hodges–Lehmann shift with its
     distribution-free CI, the per-arm medians, the significance verdict and an asymptotic achieved
     power. Returns ``None`` when the test is undefined: an empty arm, or a degenerate pooled sample
     where every observation is tied (the rank variance collapses to zero — no usable signal).
@@ -227,7 +245,6 @@ def mann_whitney_u_test(
     else:
         corrected = 0.0
     test_statistic = corrected / standard_deviation_u
-    asymptotic_p = 2.0 * standard_normal_sf(abs(test_statistic))
 
     # Exact p for a small, tie-free sample (the textbook-correct value in the small-n regime); the
     # tie-corrected normal approximation otherwise. The z statistic and the Hodges–Lehmann CI below
@@ -237,21 +254,26 @@ def mann_whitney_u_test(
         p_value = _exact_two_sided_p(n_control, n_treatment, u_treatment)
         method = "exact"
     else:
-        p_value = asymptotic_p
+        p_value = erfc(abs(test_statistic) / sqrt(2))
         method = "asymptotic"
 
     common_language_effect = u_treatment / pair_count
     rank_biserial = 2.0 * common_language_effect - 1.0
 
-    z_critical = _STANDARD_NORMAL.inv_cdf(1.0 - alpha / 2.0)
+    z_critical = two_sided_normal_critical(alpha)
     nominal_std = sqrt(pair_count * (total + 1) / 12.0)
-    hodges_lehmann = _hodges_lehmann_shift(control, treatment, z_critical * nominal_std)
+    # A pairwise difference can exceed float range even when all the requested
+    # order statistics fit. Keep the differences exact until those ranks are known.
+    units, denominator = common_integer_units(control + treatment)
+    control_units = sorted(units[:n_control])
+    treatment_units = sorted(units[n_control:])
+    hodges_lehmann = _hodges_lehmann_shift(
+        control_units, treatment_units, denominator, z_critical * nominal_std
+    )
 
     # Asymptotic achieved power of the two-sided rank test at the observed standardized effect, in
     # the same form the binary / continuous / ratio / stratification estimators report.
-    power_achieved = _STANDARD_NORMAL.cdf(
-        abs(test_statistic) - z_critical
-    ) + _STANDARD_NORMAL.cdf(-z_critical - abs(test_statistic))
+    power_achieved = two_sided_normal_power(abs(test_statistic), z_critical)
 
     return {
         "u_statistic": u_treatment,
@@ -266,8 +288,8 @@ def mann_whitney_u_test(
         "ci_lower": hodges_lehmann["ci_lower"],
         "ci_upper": hodges_lehmann["ci_upper"],
         "ci_level": 1.0 - alpha,
-        "control_median": median(control),
-        "treatment_median": median(treatment),
+        "control_median": _median_in_units(control_units, denominator),
+        "treatment_median": _median_in_units(treatment_units, denominator),
         "is_significant": p_value < alpha,
         "power_achieved": _bounded_probability(power_achieved),
         "ties_present": ties_present,
@@ -306,8 +328,8 @@ def calculate_mann_whitney_sample_size(
         variants_count=variants_count,
     )
     parametric_n = parametric["sample_size_per_variant"]
-    sample_size_per_variant = ceil(parametric_n / MANN_WHITNEY_ARE_NORMAL)
-    worst_case_n = ceil(parametric_n / MANN_WHITNEY_ARE_LOWER_BOUND)
+    sample_size_per_variant = ceil(parametric_n * _NORMAL_INFLATION)
+    worst_case_n = ceil(parametric_n / Fraction(str(MANN_WHITNEY_ARE_LOWER_BOUND)))
     comparison_count = max(1, variants_count - 1)
 
     return {

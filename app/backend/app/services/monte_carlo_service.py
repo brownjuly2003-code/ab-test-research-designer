@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import math
-from statistics import NormalDist
+from decimal import Context, Decimal, localcontext
+from fractions import Fraction
 from typing import Any, cast
 
 import numpy as np
@@ -10,7 +11,8 @@ PERCENTILE_LEVELS = (5, 25, 50, 75, 95)
 THRESHOLD_LEVELS = tuple(round(value / 100, 2) for value in range(1, 11))
 EPSILON = 1e-12
 BANDIT_CURVE_POINTS = 40
-_BETA_POSTERIOR_EXACT_MAX_TERMS = 5000
+_BETA_POSTERIOR_EXACT_MAX_SHAPE = 5000
+_NORMAL_DENSITY_AT_ZERO = Decimal("0.39894228040143267793994605993438186847585863116493465766592583")
 
 
 def _as_probability(value: Any, field_name: str) -> float:
@@ -28,82 +30,186 @@ def _as_positive_int(value: Any, field_name: str) -> int:
 
 
 def _rate_to_count(rate: float, sample_size: int) -> int:
+    if sample_size >= 2**53:
+        # Above the exact integer range, even 1.0 * sample_size can lose a user.
+        return round(Fraction(rate) * sample_size)
     count = int(round(rate * sample_size))
     return max(0, min(count, sample_size))
 
 
-def _log_beta(alpha: int, beta: int) -> float:
-    return math.lgamma(alpha) + math.lgamma(beta) - math.lgamma(alpha + beta)
-
-
-def _miller_beta_greater(
+def _beta_order_probability(
     alpha_x: int,
     beta_x: int,
     alpha_y: int,
     beta_y: int,
+    *,
+    complement: bool,
 ) -> float:
-    log_term = (
-        _log_beta(alpha_y, beta_x + beta_y)
-        - math.log(beta_x)
-        - _log_beta(1, beta_x)
-        - _log_beta(alpha_y, beta_y)
-    )
-    log_terms = [log_term]
-    for index in range(1, alpha_x):
-        previous = index - 1
-        log_term += (
-            math.log(alpha_y + previous)
-            + math.log(beta_x + previous)
-            - math.log(alpha_y + previous + beta_x + beta_y)
-            - math.log(index)
+    """P(X > Y) or its opposite for independent integer-shape beta variables.
+
+    X is the alpha_x-th order statistic of size_x independent uniform draws.
+    In the pooled ordering X > Y iff fewer than alpha_x of the first
+    alpha_x + alpha_y - 1 draws belong to X. That count is hypergeometric.
+    """
+    size_x = alpha_x + beta_x - 1
+    size_y = alpha_y + beta_y - 1
+    total = size_x + size_y
+    draws = alpha_x + alpha_y - 1
+
+    # For sparse outcomes the lower tail has at most 32 terms (alpha_x <= alpha_y).
+    # Divide once so an exact cutoff such as 1/100 survives normalization.
+    if draws <= 64:
+        outcomes = math.comb(total, draws)
+        lower_count = sum(
+            math.comb(size_x, k) * math.comb(size_y, draws - k)
+            for k in range(alpha_x)
         )
-        log_terms.append(log_term)
+        return (outcomes - lower_count if complement else lower_count) / outcomes
 
-    anchor = max(log_terms)
-    return math.exp(anchor) * math.fsum(
-        math.exp(value - anchor) for value in log_terms
-    )
+    # The caller orients the comparison so alpha_x <= 5000. If the mean is
+    # at least 2*alpha_x and 6000, the lower-tail Chernoff bound exp(-mean/8)
+    # is below half the smallest float. This also bounds work on huge cohorts.
+    if draws * size_x >= max(2 * alpha_x, 6000) * total:
+        return float(complement)
+
+    # Fixed-point weights avoid rounding each ratio and then rounding both
+    # tails again. Starting at the mode makes each ratio <= 1. Keep the full
+    # binary64 range (down to 2^-1074) plus guard bits for the integer divisions.
+    mode = (draws + 1) * (size_x + 1) // (total + 2)
+    unit = 1 << 1152
+    total_weight = weight = unit
+    lower = unit if mode < alpha_x else 0
+    for k in range(mode, max(0, draws - size_y), -1):
+        weight = weight * k * (size_y - draws + k) // ((size_x - k + 1) * (draws - k + 1))
+        if not weight:
+            break
+        total_weight += weight
+        if k - 1 < alpha_x:
+            lower += weight
+    weight = unit
+    for k in range(mode, min(draws, size_x)):
+        weight = weight * (size_x - k) * (draws - k) // ((k + 1) * (size_y - draws + k + 1))
+        if not weight:
+            break
+        total_weight += weight
+        if k + 1 < alpha_x:
+            lower += weight
+    return (total_weight - lower if complement else lower) / total_weight
 
 
-def _large_shape_digamma(shape: int) -> float:
-    inverse = 1.0 / shape
-    inverse_squared = inverse * inverse
-    return (
-        math.log(shape)
-        - 0.5 * inverse
-        - inverse_squared / 12.0
-        + inverse_squared * inverse_squared / 120.0
-    )
+def _scaled_normal_tail(z: Decimal) -> Decimal:
+    """exp(z²/2) P(Z > z) for standard normal Z and nonnegative z."""
+    if z >= 8:
+        # Laplace's continued fraction for density / survival probability.
+        # Avoid cancellation and exponentials altogether in the far tail.
+        hazard = z
+        for k in range(128, 0, -1):
+            hazard = z + k / hazard
+        return _NORMAL_DENSITY_AT_ZERO / hazard
+
+    # (Phi(z) - 1/2) / phi(z) = z + z^3 / 3 + z^5 / (3*5) + ...
+    series = term = z
+    square = z * z
+    divisor = 3
+    while True:
+        term *= square / divisor
+        updated = series + term
+        if updated == series:
+            return (square / 2).exp() / 2 - _NORMAL_DENSITY_AT_ZERO * series
+        series = updated
+        divisor += 2
 
 
-def _large_shape_trigamma(shape: int) -> float:
-    inverse = 1.0 / shape
-    inverse_squared = inverse * inverse
-    return (
-        inverse
-        + 0.5 * inverse_squared
-        + inverse * inverse_squared / 6.0
-        - inverse_squared * inverse_squared * inverse / 30.0
-    )
+def _tilted_logit_tail(shift: Decimal, midpoints: tuple[Decimal, ...]) -> Decimal:
+    """E[exp(-shift * L) 1{L > 0}] under the tilted logit difference L."""
+    # Each signed shape contributes (+/-1)^r * polygamma(r-1, shape)
+    # to cumulant r. The leading log terms of the four means cancel.
+    mean = variance = Decimal(0)
+    for midpoint in midpoints:
+        inverse = 1 / abs(midpoint)
+        square = inverse * inverse
+        bias = square / 24 - 7 * square**2 / 960 + 31 * square**3 / 8064
+        mean += bias if midpoint > 0 else -bias
+        variance += inverse * (1 - square / 12 + 7 * square**2 / 240)
+
+    sigma = variance.sqrt()
+    z = shift * sigma
+    # Derivative of the cumulant generating series for L / sigma,
+    # excluding the standard normal term. Index by cumulant order.
+    derivative = [Decimal(0)] * 23
+    derivative[1] = mean / sigma
+    for midpoint in midpoints:
+        base = -1 / (midpoint * sigma)
+        power = abs(midpoint) * base * base
+        square = 1 / (midpoint * midpoint)
+        fourth = square * square
+        for r in range(3, len(derivative)):
+            power *= base
+            factor = 1 - (r - 1) * r * square / 24 + 7 * (r - 1) * r * (r + 1) * (r + 2) * fourth / 5760
+            derivative[r] += power * factor / (r - 1)
+
+    # Integrate the Gram-Charlier series on the positive half-line. With
+    # I_r = integral exp(-z*x) phi(x) H_r(x) dx, integration by parts gives
+    # I_r = phi(0) H_(r-1)(0) - z I_(r-1). Tilting keeps the integral near
+    # the mean, even when the original probability is subnormal.
+    integral = tail = _scaled_normal_tail(z)
+    previous, hermite = Decimal(0), Decimal(1)
+    coefficients = [Decimal(1)]
+    for r in range(1, 46):
+        terms = (derivative[k] * coefficients[r - k] for k in range(1, min(r + 1, len(derivative))))
+        coefficient = sum(terms, Decimal(0)) / r
+        coefficients.append(coefficient)
+        integral = _NORMAL_DENSITY_AT_ZERO * hermite - z * integral
+        tail += coefficient * integral
+        previous, hermite = hermite, -(r - 1) * previous
+    return tail
 
 
-def _logit_normal_beta_greater(
+def _log_gamma_remainder(inverse: Decimal) -> Decimal:
+    # Stirling correction to log Gamma(m + 1/2), with inverse = 1/m.
+    return -inverse / 24 + 7 * inverse**3 / 2880 - 31 * inverse**5 / 40320
+
+
+def _large_shape_beta_greater(
     alpha_x: int,
     beta_x: int,
     alpha_y: int,
     beta_y: int,
 ) -> float:
-    mean_difference = (
-        _large_shape_digamma(alpha_x)
-        - _large_shape_digamma(beta_x)
-        - _large_shape_digamma(alpha_y)
-        + _large_shape_digamma(beta_y)
-    )
-    variance = sum(
-        _large_shape_trigamma(shape)
-        for shape in (alpha_x, beta_x, alpha_y, beta_y)
-    )
-    return NormalDist().cdf(mean_difference / math.sqrt(variance))
+    # L = logit(X) - logit(Y). Tilting by exp(s L) adds s to the
+    # shapes of X's successes and Y's failures and subtracts it from
+    # the other two. Choose s to equalize the two tilted midpoint odds.
+    # Use doubled integers so a difference of one count survives.
+    a, b, c, d = 2 * alpha_x - 1, 2 * beta_x - 1, 2 * alpha_y - 1, 2 * beta_y - 1
+    gap = b * c - a * d
+    complement = gap < 0
+    total = a + b + c + d
+    # The log moment is a sum of nonpositive m*(log(1+t) - t) terms
+    # plus a Stirling correction < 0.001. For |t| >= 0.7 and m > 5000
+    # even one term puts the Chernoff bound below the binary64 range.
+    if 10 * abs(gap) >= 7 * min(a, b, c, d) * total:
+        return float(complement)
+
+    with localcontext(Context(prec=60)):
+        shift = Decimal(abs(gap)) / (2 * total)
+        signed = (-a, b, c, -d) if complement else (a, -b, -c, d)
+        midpoints = tuple(Decimal(value) / 2 for value in signed)
+        # Compute log E[exp(s L)] as four log-gamma differences. The
+        # linear shifts and the log odds of the tilted shapes cancel.
+        log_moment = Decimal(0)
+        for midpoint in midpoints:
+            t = shift / midpoint
+            if abs(t) < Decimal("1e-15"):
+                residual = t * t * (t / 3 - Decimal("0.5"))
+            else:
+                residual = (1 + t).ln() - t
+            log_moment += abs(midpoint) * residual
+            log_moment += _log_gamma_remainder(1 / abs(midpoint + shift)) - _log_gamma_remainder(1 / abs(midpoint))
+        if log_moment < -746:
+            return float(complement)
+        tilted = tuple(midpoint + shift for midpoint in midpoints)
+        probability = log_moment.exp() * _tilted_logit_tail(shift, tilted)
+        return float(1 - probability if complement else probability)
 
 
 def beta_probability_treatment_beats_control(
@@ -127,7 +233,9 @@ def beta_probability_treatment_beats_control(
     control_beta = control_sample_size - control_successes + 1
     treatment_alpha = treatment_successes + 1
     treatment_beta = treatment_sample_size - treatment_successes + 1
-    terms, complement, parameters = min(
+    if control_alpha == treatment_alpha and control_beta == treatment_beta:
+        return 0.5
+    smallest_shape, complement, parameters = min(
         (
             (
                 treatment_alpha,
@@ -152,22 +260,24 @@ def beta_probability_treatment_beats_control(
         ),
         key=lambda candidate: candidate[0],
     )
-    if terms > _BETA_POSTERIOR_EXACT_MAX_TERMS:
-        probability = _logit_normal_beta_greater(
+    if smallest_shape > _BETA_POSTERIOR_EXACT_MAX_SHAPE:
+        return _large_shape_beta_greater(
             treatment_alpha,
             treatment_beta,
             control_alpha,
             control_beta,
         )
-    else:
-        probability = _miller_beta_greater(*parameters)
-        if complement:
-            probability = 1.0 - probability
-    return min(1.0, max(0.0, probability))
+    return _beta_order_probability(*parameters, complement=complement)
 
 
 def _summarize_simulated_uplifts(uplifts: np.ndarray, *, num_simulations: int) -> dict[str, Any]:
-    percentile_values = np.percentile(uplifts, PERCENTILE_LEVELS)
+    with np.errstate(over="ignore", invalid="ignore"):
+        percentile_values = np.percentile(uplifts, PERCENTILE_LEVELS)
+    # Interpolation between opposite float limits can overflow even when the quantile is finite.
+    overflowed = ~np.isfinite(percentile_values)
+    if np.any(overflowed):
+        levels = np.asarray(PERCENTILE_LEVELS)[overflowed]
+        percentile_values[overflowed] = 2 * np.percentile(uplifts * 0.5, levels)
     return {
         "num_simulations": num_simulations,
         "percentiles": {
@@ -197,29 +307,48 @@ def simulate_uplift_distribution(
     treatment_rate = _as_probability(observed_conversion_b, "observed_conversion_b")
     control_sample_size = _as_positive_int(sample_size_a, "sample_size_a")
     treatment_sample_size = _as_positive_int(sample_size_b, "sample_size_b")
+    return _simulate_binary_counts(
+        control_conversions=_rate_to_count(control_rate, control_sample_size), control_users=control_sample_size,
+        treatment_conversions=_rate_to_count(treatment_rate, treatment_sample_size), treatment_users=treatment_sample_size,
+        fixed_baseline=None if baseline_rate == control_rate else baseline_rate,
+        num_simulations=num_simulations, seed=seed,
+    )
+
+
+def _simulate_binary_counts(
+    *, control_conversions: int, control_users: int, treatment_conversions: int, treatment_users: int,
+    fixed_baseline: float | None, num_simulations: int, seed: int | None,
+) -> dict[str, Any]:
     simulations = _as_positive_int(num_simulations, "num_simulations")
-
     rng = np.random.default_rng(seed)
-    control_conversions = _rate_to_count(control_rate, control_sample_size)
-    treatment_conversions = _rate_to_count(treatment_rate, treatment_sample_size)
-
+    high_reference = 2 * control_conversions > control_users if fixed_baseline is None else fixed_baseline > 0.5
+    # Near one, two distinct beta draws can round to the same success rate.
+    # Their failure rates have the beta law with the two shapes exchanged.
+    sample_failures = high_reference and 2 * treatment_conversions > treatment_users
+    control_events = control_users - control_conversions if sample_failures else control_conversions
+    treatment_events = treatment_users - treatment_conversions if sample_failures else treatment_conversions
     control_draws = rng.beta(
-        control_conversions + 1,
-        control_sample_size - control_conversions + 1,
+        control_events + 1,
+        control_users - control_events + 1,
         size=simulations,
     )
     treatment_draws = rng.beta(
-        treatment_conversions + 1,
-        treatment_sample_size - treatment_conversions + 1,
+        treatment_events + 1,
+        treatment_users - treatment_events + 1,
         size=simulations,
     )
 
-    if math.isclose(baseline_rate, control_rate, rel_tol=0.0, abs_tol=1e-12):
-        baseline_draws = np.maximum(control_draws, EPSILON)
+    if sample_failures:
+        reference_failures = control_draws if fixed_baseline is None else 1.0 - fixed_baseline
+        baseline = np.where(reference_failures == 1.0, EPSILON, 1.0 - reference_failures)
+        difference = reference_failures - treatment_draws
     else:
-        baseline_draws = np.maximum(float(baseline_rate), EPSILON)
+        reference_rate = control_draws if fixed_baseline is None else fixed_baseline
+        baseline = np.where(reference_rate == 0, EPSILON, reference_rate)
+        difference = treatment_draws - baseline
 
-    uplift_draws = (treatment_draws - baseline_draws) / baseline_draws
+    with np.errstate(over="ignore"):
+        uplift_draws = np.minimum(difference / baseline, np.finfo(float).max)
     return _summarize_simulated_uplifts(uplift_draws, num_simulations=simulations)
 
 
@@ -245,19 +374,28 @@ def simulate_continuous_uplift_distribution(
     if control_std_value <= 0 or treatment_std_value <= 0:
         raise ValueError("continuous standard deviation must be positive")
 
+    # Relative uplift has no units. A common power of two keeps the draws in range
+    # without rounding the input significands when changing units.
+    magnitude = max(abs(control_mean_value), abs(treatment_mean_value), control_std_value, treatment_std_value)
+    unit = math.ldexp(1.0, math.frexp(magnitude)[1] - 1)
+    control_loc = control_mean_value / unit
+    control_se = (control_std_value / unit) / math.sqrt(control_sample_size)
     rng = np.random.default_rng(seed)
     control_draws = rng.normal(
-        loc=control_mean_value,
-        scale=control_std_value / math.sqrt(control_sample_size),
+        loc=control_loc,
+        scale=control_se,
         size=simulations,
     )
     treatment_draws = rng.normal(
-        loc=treatment_mean_value,
-        scale=treatment_std_value / math.sqrt(treatment_sample_size),
+        loc=treatment_mean_value / unit,
+        scale=(treatment_std_value / unit) / math.sqrt(treatment_sample_size),
         size=simulations,
     )
-    baseline_draws = np.maximum(np.abs(control_draws), EPSILON)
-    uplift_draws = (treatment_draws - control_draws) / baseline_draws
+    # Only an exactly zero draw needs a stand-in for its undefined relative change.
+    zero_baseline = EPSILON * max(abs(control_loc), control_se)
+    baseline_draws = np.where(control_draws == 0, zero_baseline, np.abs(control_draws))
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        uplift_draws = np.nan_to_num((treatment_draws - control_draws) / baseline_draws)
     return _summarize_simulated_uplifts(uplift_draws, num_simulations=simulations)
 
 
@@ -329,8 +467,6 @@ def simulate_comparison(
                 treatment_users = _as_positive_int(binary_request.get("treatment_users"), "treatment_users")
                 control_conversions = max(0, min(int(binary_request.get("control_conversions", 0)), control_users))
                 treatment_conversions = max(0, min(int(binary_request.get("treatment_conversions", 0)), treatment_users))
-                control_rate = control_conversions / control_users
-                treatment_rate = treatment_conversions / treatment_users
             else:
                 observed_results = project.get("observed_results")
                 sample_sizes = project.get("observed_sample_sizes")
@@ -340,13 +476,15 @@ def simulate_comparison(
                 treatment_rate = _as_probability(observed_results.get("treatment_rate"), "treatment_rate")
                 control_users = _as_positive_int(sample_sizes.get("control"), "control")
                 treatment_users = _as_positive_int(sample_sizes.get("treatment"), "treatment")
+                control_conversions = _rate_to_count(control_rate, control_users)
+                treatment_conversions = _rate_to_count(treatment_rate, treatment_users)
 
-            simulation_results[project_id] = simulate_uplift_distribution(
-                baseline_conversion=control_rate,
-                observed_conversion_a=control_rate,
-                sample_size_a=control_users,
-                observed_conversion_b=treatment_rate,
-                sample_size_b=treatment_users,
+            simulation_results[project_id] = _simulate_binary_counts(
+                control_conversions=control_conversions,
+                control_users=control_users,
+                treatment_conversions=treatment_conversions,
+                treatment_users=treatment_users,
+                fixed_baseline=None,
                 num_simulations=num_simulations,
                 seed=project_seed,
             )

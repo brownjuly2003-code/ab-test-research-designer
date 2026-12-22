@@ -4,23 +4,23 @@ from __future__ import annotations
 from typing import Any, cast
 
 from app.backend.app.i18n import translate
-from app.backend.app.schemas.api import (
-    ObservedResultsBinary,
-    ObservedResultsContinuous,
-    ResultsRequest,
-)
+from app.backend.app.schemas.api import ResultsRequest
 from app.backend.app.services.monte_carlo_service import (
+    beta_probability_treatment_beats_control,
     simulate_continuous_uplift_distribution,
-    simulate_uplift_distribution,
 )
 from app.backend.app.services.results_service import analyze_results
+from app.backend.app.stats.binary import binomial_difference_variance
 
-from .common import _always_valid_block, _continuous_moments
-from .constants import (
-    _BAYESIAN_PROBABILITY_DECIMALS,
-    _BAYESIAN_SEED,
-    _BAYESIAN_SIMULATIONS,
+from .common import (
+    LiveBinaryObservations,
+    LiveContinuousObservations,
+    _always_valid_block,
+    _arm_stat,
+    _continuous_moments,
+    _reported_continuous_probability,
 )
+from .constants import _BAYESIAN_SEED, _BAYESIAN_SIMULATIONS
 
 
 def _pool_treated_arms(arms: list[dict[str, Any]]) -> dict[str, Any]:
@@ -52,24 +52,6 @@ def _pool_treated_arms(arms: list[dict[str, Any]]) -> dict[str, Any]:
     return pooled
 
 
-def _holdout_arm_stat(metric_type: str, arm: dict[str, Any], label: str) -> dict[str, Any]:
-    exposed = int(arm["exposed_users"])
-    stat: dict[str, Any] = {
-        "label": label,
-        "exposed_users": exposed,
-        "converted_users": int(arm["converted_users"]),
-    }
-    if metric_type == "binary":
-        stat["conversion_rate"] = (
-            round(int(arm["converted_users"]) / exposed, 6) if exposed else None
-        )
-    else:
-        mean, std = _continuous_moments(arm)
-        stat["mean"] = round(mean, 6) if mean is not None else None
-        stat["std"] = round(std, 6) if std is not None else None
-    return stat
-
-
 def _holdout_binary(
     base: dict[str, Any],
     alpha: float,
@@ -77,11 +59,9 @@ def _holdout_binary(
     treated: dict[str, Any],
     mixture_variance: float | None,
 ) -> dict[str, Any]:
-    holdout_rate = int(holdout["converted_users"]) / int(holdout["exposed_users"])
-    treated_rate = int(treated["converted_users"]) / int(treated["exposed_users"])
     request = ResultsRequest(
         metric_type="binary",
-        binary=ObservedResultsBinary(
+        binary=LiveBinaryObservations(
             control_conversions=int(holdout["converted_users"]),
             control_users=int(holdout["exposed_users"]),
             treatment_conversions=int(treated["converted_users"]),
@@ -90,26 +70,20 @@ def _holdout_binary(
         ),
     )
     analysis = analyze_results(request)
-    simulation = simulate_uplift_distribution(
-        baseline_conversion=holdout_rate,
-        observed_conversion_a=holdout_rate,
-        sample_size_a=int(holdout["exposed_users"]),
-        observed_conversion_b=treated_rate,
-        sample_size_b=int(treated["exposed_users"]),
-        num_simulations=_BAYESIAN_SIMULATIONS,
-        seed=_BAYESIAN_SEED,
-    )
     # holdout is the baseline (A), the pooled treated arms the treatment (B): a positive effect means
     # the rollout improved the metric over holding users back. Same unpooled variance as the primary.
-    effect = treated_rate - holdout_rate
-    variance = holdout_rate * (1 - holdout_rate) / int(holdout["exposed_users"]) + (
-        treated_rate * (1 - treated_rate) / int(treated["exposed_users"])
+    effect, variance = binomial_difference_variance(
+        int(treated["converted_users"]), int(treated["exposed_users"]),
+        int(holdout["converted_users"]), int(holdout["exposed_users"]),
     )
     base["status"] = "ok"
     base["note"] = translate("live_stats.holdout.ok")
     base["analysis"] = analysis.model_dump()
-    base["probability_treated_beats_holdout"] = round(
-        simulation["probability_uplift_positive"], _BAYESIAN_PROBABILITY_DECIMALS
+    base["probability_treated_beats_holdout"] = beta_probability_treatment_beats_control(
+        control_users=int(holdout["exposed_users"]),
+        control_conversions=int(holdout["converted_users"]),
+        treatment_users=int(treated["exposed_users"]),
+        treatment_conversions=int(treated["converted_users"]),
     )
     base["always_valid"] = _always_valid_block(effect, variance, mixture_variance, alpha)
     return base
@@ -132,7 +106,7 @@ def _holdout_continuous(
     treated_mean = cast("float", treated_mean)
     request = ResultsRequest(
         metric_type="continuous",
-        continuous=ObservedResultsContinuous(
+        continuous=LiveContinuousObservations(
             control_mean=holdout_mean,
             control_std=holdout_std,
             control_n=int(holdout["exposed_users"]),
@@ -160,8 +134,8 @@ def _holdout_continuous(
     base["status"] = "ok"
     base["note"] = translate("live_stats.holdout.ok")
     base["analysis"] = analyze_results(request).model_dump()
-    base["probability_treated_beats_holdout"] = round(
-        simulation["probability_uplift_positive"], _BAYESIAN_PROBABILITY_DECIMALS
+    base["probability_treated_beats_holdout"] = _reported_continuous_probability(
+        simulation["probability_uplift_positive"]
     )
     base["always_valid"] = _always_valid_block(effect, variance, mixture_variance, alpha)
     return base
@@ -195,8 +169,8 @@ def _build_holdout_block(
     treated = _pool_treated_arms(arms)
     treated_users = int(treated["exposed_users"])
     base: dict[str, Any] = {
-        "treated": _holdout_arm_stat(metric_type, treated, "treated"),
-        "holdout": _holdout_arm_stat(metric_type, holdout, "holdout"),
+        "treated": {"label": "treated", **_arm_stat(metric_type, treated)},
+        "holdout": {"label": "holdout", **_arm_stat(metric_type, holdout)},
         "analysis": None,
         "probability_treated_beats_holdout": None,
         "always_valid": None,

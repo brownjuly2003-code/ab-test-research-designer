@@ -11,6 +11,7 @@ import math
 import pytest
 
 from app.backend.app.services.live_stats.cuped import (
+    _build_cuped_block,
     _multi_moments,
     _pool_sufficient,
     _within_arm_sscp,
@@ -346,3 +347,31 @@ def test_adjusted_variance_clamps_roundoff_below_zero() -> None:
     )
     assert math.isfinite(result)
     assert result == 0.0
+
+
+@pytest.mark.parametrize("unit", [2.0**-300, 2.0**300])
+def test_live_cuped_constant_covariate_preserves_welch_inference_across_units(unit: float) -> None:
+    # Outcomes [0, 1, 2] and [2, 3, 4], measured in the chosen unit. Both arms
+    # have the same constant covariate, so Welch gives t=sqrt(6) with 4 df.
+    arms = []
+    for index, values in enumerate(([0, 1, 2], [2, 3, 4])):
+        outcomes = [value * unit for value in values]
+        arms.append({
+            "variation_index": index, "n": len(outcomes),
+            "sum_y": sum(outcomes), "sum_y2": sum(y * y for y in outcomes),
+            "sum_x": [0.0], "sum_xy": [0.0], "sum_xx": [[0.0]],
+        })
+    block = _build_cuped_block(
+        metric_type="continuous", alpha=0.05, variants_count=2, exposed_total=6,
+        exposed_by_index={0: 3, 1: 3},
+        cuped_aggregates={"covariate_names": ["baseline"], "variations": arms},
+    )
+    comparison = block["comparisons"][0]
+    assert comparison["status"] == "ok"
+    assert comparison["variance_reduction_pct"] == 0.0
+    analysis = comparison["analysis"]
+    assert analysis["p_value"] == pytest.approx(0.0704839969102199)
+    assert analysis["is_significant"] is False
+    half_width = 2.7764451051977987 * math.sqrt(2 / 3)
+    assert analysis["ci_lower"] / unit == pytest.approx(2 - half_width)
+    assert analysis["ci_upper"] / unit == pytest.approx(2 + half_width)

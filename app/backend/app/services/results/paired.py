@@ -9,7 +9,15 @@ from app.backend.app.stats.paired import (
     wilcoxon_signed_rank_test,
 )
 
-from .common import _significance_text, _verdict
+from .common import (
+    _confidence_percent,
+    _format_observed_pair,
+    _format_observed_value,
+    _format_p_value_at_alpha,
+    _reported_interval_bound,
+    _significance_text,
+    _verdict,
+)
 
 
 def analyze_paired_results(request: PairedResultsRequest) -> PairedResultsResponse:
@@ -34,34 +42,36 @@ def _analyze_paired_t(request: PairedResultsRequest) -> PairedResultsResponse:
         raise ValueError(translate("errors.schemas.paired_t_degenerate"))
     is_significant = result["is_significant"]
     effect = result["mean_difference"]
+    ci_lower, ci_upper = result["ci_lower"], result["ci_upper"]
+    control_mean, treatment_mean = _format_observed_pair(result["control_mean"], result["treatment_mean"])
     interpretation = translate(
         "results.interpretation.paired_t",
         {
-            "treatmentMean": f"{result['treatment_mean']:.4f}",
-            "controlMean": f"{result['control_mean']:.4f}",
-            "meanDiff": f"{effect:+.4f}",
-            "tStat": f"{result['test_statistic']:.4f}",
+            "treatmentMean": treatment_mean,
+            "controlMean": control_mean,
+            "meanDiff": f"{effect:+}",
+            "tStat": _format_observed_value(result["test_statistic"]),
             "df": str(result["degrees_of_freedom"]),
-            "ciLevel": f"{(1 - request.alpha) * 100:.1f}",
-            "ciLower": f"{result['ci_lower']:.4f}",
-            "ciUpper": f"{result['ci_upper']:.4f}",
-            "cohenDz": f"{result['effect_size']:.4f}",
-            "pValue": f"{result['p_value']:.6f}",
+            "ciLevel": _confidence_percent(request.alpha),
+            "ciLower": str(ci_lower),
+            "ciUpper": str(ci_upper),
+            "cohenDz": _format_observed_value(result["effect_size"]),
+            "pValue": _format_p_value_at_alpha(result["p_value"], request.alpha),
             "significance": _significance_text(is_significant),
         },
     )
     return PairedResultsResponse(
         test_type="paired_t",
         n_pairs=result["n_pairs"],
-        effect=round(effect, 4),
+        effect=effect,
         effect_label=translate("results.paired.effect.mean_difference"),
-        ci_lower=round(result["ci_lower"], 4),
-        ci_upper=round(result["ci_upper"], 4),
-        ci_level=round(1 - request.alpha, 4),
-        p_value=round(result["p_value"], 6),
-        test_statistic=round(result["test_statistic"], 4),
+        ci_lower=ci_lower,
+        ci_upper=ci_upper,
+        ci_level=1 - request.alpha,
+        p_value=result["p_value"],
+        test_statistic=result["test_statistic"],
         is_significant=is_significant,
-        effect_size=round(result["effect_size"], 4),
+        effect_size=result["effect_size"],
         effect_size_label=translate("results.effect_size.cohens_dz"),
         verdict=_verdict(is_significant, effect, request.alpha),
         interpretation=interpretation,
@@ -76,33 +86,34 @@ def _analyze_wilcoxon(request: PairedResultsRequest) -> PairedResultsResponse:
         raise ValueError(translate("errors.schemas.wilcoxon_degenerate"))
     is_significant = result["is_significant"]
     effect = result["pseudomedian"]
+    ci_lower, ci_upper = result["ci_lower"], result["ci_upper"]
     interpretation = translate(
         "results.interpretation.wilcoxon",
         {
-            "pseudomedian": f"{effect:+.4f}",
+            "pseudomedian": f"{effect:+}",
             "wStat": f"{result['test_statistic']:.1f}",
             "nNonzero": str(result["n_nonzero"]),
             "nZero": str(result["n_zero_differences"]),
-            "ciLevel": f"{(1 - request.alpha) * 100:.1f}",
-            "ciLower": f"{result['ci_lower']:.4f}",
-            "ciUpper": f"{result['ci_upper']:.4f}",
-            "rankBiserial": f"{result['effect_size']:.4f}",
-            "pValue": f"{result['p_value']:.6f}",
+            "ciLevel": _confidence_percent(request.alpha),
+            "ciLower": str(ci_lower),
+            "ciUpper": str(ci_upper),
+            "rankBiserial": _format_observed_value(result["effect_size"]),
+            "pValue": _format_p_value_at_alpha(result["p_value"], request.alpha),
             "significance": _significance_text(is_significant),
         },
     )
     return PairedResultsResponse(
         test_type="wilcoxon",
         n_pairs=result["n_pairs"],
-        effect=round(effect, 4),
+        effect=effect,
         effect_label=translate("results.paired.effect.pseudomedian"),
-        ci_lower=round(result["ci_lower"], 4),
-        ci_upper=round(result["ci_upper"], 4),
-        ci_level=round(1 - request.alpha, 4),
-        p_value=round(result["p_value"], 6),
-        test_statistic=round(result["test_statistic"], 4),
+        ci_lower=ci_lower,
+        ci_upper=ci_upper,
+        ci_level=1 - request.alpha,
+        p_value=result["p_value"],
+        test_statistic=result["test_statistic"],
         is_significant=is_significant,
-        effect_size=round(result["effect_size"], 4),
+        effect_size=result["effect_size"],
         effect_size_label=translate("results.effect_size.rank_biserial"),
         n_zero_differences=result["n_zero_differences"],
         verdict=_verdict(is_significant, effect, request.alpha),
@@ -134,7 +145,7 @@ def _analyze_mcnemar(request: PairedResultsRequest) -> PairedResultsResponse:
             "proportionDiff": f"{effect * 100:+.4f}",
             "oddsRatio": odds_ratio_text,
             "method": method_text,
-            "pValue": f"{result['p_value']:.6f}",
+            "pValue": _format_p_value_at_alpha(result["p_value"], request.alpha),
             "significance": _significance_text(is_significant),
         },
     )
@@ -143,10 +154,10 @@ def _analyze_mcnemar(request: PairedResultsRequest) -> PairedResultsResponse:
         n_pairs=result["n_pairs"],
         effect=round(effect, 6),
         effect_label=translate("results.paired.effect.proportion_difference"),
-        ci_lower=round(result["ci_lower"], 6),
-        ci_upper=round(result["ci_upper"], 6),
-        ci_level=round(1 - request.alpha, 4),
-        p_value=round(result["p_value"], 6),
+        ci_lower=_reported_interval_bound(result["ci_lower"], 6),
+        ci_upper=_reported_interval_bound(result["ci_upper"], 6),
+        ci_level=1 - request.alpha,
+        p_value=result["p_value"],
         test_statistic=round(result["test_statistic"], 4),
         is_significant=is_significant,
         effect_size=round(odds_ratio, 4) if odds_ratio is not None else None,

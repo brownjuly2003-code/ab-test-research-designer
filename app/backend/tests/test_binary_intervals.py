@@ -33,13 +33,14 @@ def test_wilson_matches_statsmodels(successes: int, n: int, expected: tuple[floa
     assert upper == pytest.approx(expected[1], abs=1e-9)
 
 
-def test_wilson_stays_inside_unit_interval_at_the_boundaries() -> None:
+@pytest.mark.parametrize(("n", "alpha"), [(30, 0.05), (5, 0.1)])
+def test_wilson_stays_inside_unit_interval_at_the_boundaries(n: int, alpha: float) -> None:
     # Where the Wald interval degenerates to a point at p̂ ∈ {0, 1}, Wilson gives a real interval.
-    lo0, hi0 = wilson_score_interval(0, 30, 0.05)
-    lo1, hi1 = wilson_score_interval(30, 30, 0.05)
-    assert lo0 == pytest.approx(0.0, abs=1e-12)
+    lo0, hi0 = wilson_score_interval(0, n, alpha)
+    lo1, hi1 = wilson_score_interval(n, n, alpha)
+    assert lo0 == 0.0
     assert 0.0 < hi0 < 1.0
-    assert hi1 == pytest.approx(1.0, abs=1e-12)
+    assert hi1 == 1.0
     assert 0.0 < lo1 < 1.0
 
 

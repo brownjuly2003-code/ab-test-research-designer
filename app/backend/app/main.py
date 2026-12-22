@@ -13,11 +13,12 @@ from app.backend.app.config import Settings, get_settings
 from app.backend.app.evidence.demo_seed import seed_asos_evidence_runs
 from app.backend.app.frontend_routes import register_frontend_routes
 from app.backend.app.http_runtime import (
+    CORS_EXPOSE_HEADERS,
     create_runtime_counters,
     register_exception_handlers,
     register_http_runtime,
 )
-from app.backend.app.http_utils import SlidingWindowRateLimiter, get_auth_mode
+from app.backend.app.http_utils import SlidingWindowRateLimiter, get_effective_auth_mode
 from app.backend.app.i18n import (
     reset_current_language,
     resolve_language,
@@ -62,23 +63,6 @@ def _verify_production_storage(repository: ProjectRepository) -> None:
     if not summary.get("write_probe_ok", False):
         detail = summary.get("write_probe_detail", "unknown error")
         raise RuntimeError(f"Production storage health check failed: {detail}")
-
-
-def _auth_material_present(settings: Settings, repository: ProjectRepository) -> bool:
-    """Whether anything at all would make `http_runtime.auth_enabled` true.
-
-    Kept next to the production check but deliberately looser than it: this asks
-    "is the door shut", where `_verify_production_auth` asks "can anyone write",
-    and a read-only token or public-demo mode answers yes to the first and no to
-    the second. A database that cannot be read counts as no keys; the storage
-    failure is reported by its own check rather than through this one.
-    """
-    if settings.api_token or settings.readonly_api_token or settings.admin_token or settings.public_demo:
-        return True
-    try:
-        return bool(repository.has_api_keys())
-    except Exception:  # pragma: no cover - storage failures surface through /readyz
-        return False
 
 
 def _verify_production_auth(settings: Settings, repository: ProjectRepository) -> None:
@@ -199,6 +183,7 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         seed_enabled = settings.seed_demo_on_startup
+        auth_mode = get_effective_auth_mode(settings, repository.has_api_keys())
 
         log_event(
             logger,
@@ -216,11 +201,7 @@ def create_app() -> FastAPI:
             sqlite_journal_mode=settings.sqlite_journal_mode,
             sqlite_synchronous=settings.sqlite_synchronous,
             log_format=settings.log_format,
-            auth_mode=get_auth_mode(
-                settings.api_token,
-                settings.readonly_api_token,
-                repository.has_api_keys(),
-            ),
+            auth_mode=auth_mode,
             workspace_signing_enabled=settings.workspace_signing_key is not None,
         )
 
@@ -230,7 +211,7 @@ def create_app() -> FastAPI:
         # AB_ALLOW_INSECURE_PRODUCTION, which logs its own louder warning during
         # `_verify_production_auth`, so this covers the environments in between --
         # a staging box or a shared dev instance that quietly lost its token.
-        if not _auth_material_present(settings, repository):
+        if auth_mode == "open":
             log_event(
                 logger,
                 logging.WARNING,
@@ -301,6 +282,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=list(settings.cors_methods),
         allow_headers=cors_headers,
+        expose_headers=CORS_EXPOSE_HEADERS,
     )
 
     @app.middleware("http")

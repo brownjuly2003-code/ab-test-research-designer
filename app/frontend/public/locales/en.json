@@ -1,5 +1,11 @@
 {
   "app": {
+    "panelLoadFailed": "This section couldn’t load. Check your connection and reload the page.",
+    "exportBeforeReload": "This tab’s draft may not be restored. Export the draft before reloading in your browser.",
+    "copyResultsBeforeReload": "Copy any unsaved results before reloading. The exported draft won’t include these edits.",
+    "reloadPage": "Reload page",
+    "loadingProjects": "Loading project tools…",
+    "loadingResults": "Loading results…",
     "skipToMainContent": "Skip to main content",
     "eyebrow": "Local Experiment Planner",
     "title": "AB Test Research Designer",
@@ -8,6 +14,7 @@
     "language": {
       "label": "Language",
       "ariaLabel": "Language preference",
+      "loadFailed": "Could not load the selected language. Try again.",
       "options": {
         "en": "English",
         "ru": "Russian",
@@ -24,7 +31,7 @@
       "buttonAria": {
         "light": "Light theme",
         "dark": "Dark theme",
-        "system": "System theme"
+        "system": "Auto (follow system theme)"
       },
       "options": {
         "light": "Light",
@@ -45,6 +52,7 @@
         "tokenLabel": "API key (session only, never saved)",
         "info": "Your key stays in browser session storage and is cleared when you close this tab.",
         "useLocal": "Use local instead",
+        "storageFailed": "Could not update the provider settings in this tab. Remote suggestions are paused. Check browser storage and try again.",
         "tokenRequiredFallback": "Token required - falling back to local suggestions"
       }
     }
@@ -67,6 +75,10 @@
     }
   },
   "wizardReview": {
+    "harmIncrease": "increase is harmful",
+    "harmDecrease": "decrease is harmful",
+    "binaryGuardrail": "{{name}} (binary, baseline {{rate}}%, {{harm}}, tolerance {{margin}}%)",
+    "continuousGuardrail": "{{name}} (continuous, mean {{mean}}, std dev {{std}}, {{harm}}, tolerance {{margin}}%)",
     "title": "Review inputs",
     "savedProjectTitle": "Reviewing a saved project",
     "newDraftTitle": "Reviewing a new draft",
@@ -173,6 +185,7 @@
         "long_test_possible": "Long test possible",
         "holdout_fraction": "Holdout fraction",
         "mutually_exclusive_experiments": "Mutually exclusive experiments",
+        "n_looks": "Planned analyses including the final analysis",
         "analysis_mode": "Analysis framework",
         "desired_precision": "Desired precision",
         "credibility": "Credibility level"
@@ -242,7 +255,8 @@
     },
     "interimAnalyses": {
       "title": "Interim analyses",
-      "tooltip": "Number of times you plan to check results during the experiment. 1 keeps the standard fixed-horizon test. 2-5 enables O'Brien-Fleming group sequential monitoring with early stopping boundaries.",
+      "tooltip": "Count the final analysis as one check. Choose 1 for a fixed horizon or 2–20 for sequential monitoring with O’Brien–Fleming stopping boundaries.",
+      "total": "{{total}} including the final analysis",
       "options": {
         "1": "1 - Fixed horizon (no interim analyses)",
         "2": "2 - One interim + final",
@@ -298,29 +312,52 @@
       "updateProject": "Update project"
     },
     "validation": {
+      "invalidDraftFormat": "Imported JSON does not match the experiment payload format.",
+      "invalidDraftJson": "Draft JSON is invalid.",
       "projectNameRequired": "Project name is required.",
       "changeDescriptionRequired": "Change description is required.",
-      "trafficSplitPositive": "Traffic split must contain at least two positive weights.",
+      "trafficSplitPositive": "Traffic split must contain at least two positive whole-number weights.",
       "trafficSplitLength": "Traffic split length must match variants count.",
-      "expectedDailyTrafficPositive": "Expected daily traffic must be greater than 0.",
+      "expectedDailyTrafficPositive": "Expected daily traffic must be a positive whole number.",
       "audienceShareRange": "Audience share in test must be between 0 and 1.",
       "variantsCountRange": "Variants count must be an integer between 2 and 10.",
       "primaryMetricRequired": "Primary metric name is required.",
       "binaryBaselineRange": "Binary baseline value must be between 0 and 1.",
       "continuousBaselinePositive": "Continuous baseline value must be greater than 0.",
+      "ratioBaselinePositive": "Ratio baseline value must be greater than 0.",
+      "countBaselinePositive": "Count baseline value must be greater than 0.",
+      "exposurePerUserPositive": "Exposure per user must be greater than 0.",
       "mdePositive": "MDE % must be greater than 0.",
       "alphaRange": "Alpha must be between 0 and 1.",
       "powerRange": "Power must be between 0 and 1.",
       "continuousStdPositive": "Continuous metrics require a positive std dev.",
+      "ratioStdPositive": "Ratio metrics require a positive std dev.",
+      "numeratorName": "Enter a numerator metric name of up to 100 characters.",
+      "denominatorName": "Enter a denominator metric name of up to 100 characters.",
+      "distinctRatioMetrics": "Use different metrics for the numerator and denominator.",
+      "tostMarginPositive": "Enter a positive equivalence margin for TOST.",
+      "plannedTestMismatch": "Choose a planned analysis supported by this metric.",
+      "clusterSizeMin": "Average cluster size must be at least 1.",
+      "iccRange": "ICC must be between 0 and 1, inclusive.",
+      "mutuallyExclusiveMax": "No more than 100 experiments can be mutually exclusive.",
       "cupedStdPositive": "CUPED pre-experiment std dev must be positive.",
       "cupedCorrelationRange": "CUPED correlation must be between -1 and 1.",
-      "desiredPrecisionPositive": "Desired precision must be greater than 0 in Bayesian mode.",
+      "desiredPrecisionPositive": "Desired precision must be greater than 0.",
+      "analysisMode": "Choose a frequentist or Bayesian analysis.",
+      "lookCount": "Choose 1 to 20 analyses, including the final analysis.",
+      "sequentialAlpha": "Sequential analysis requires alpha of at least 0.0001 per comparison.",
+      "sequentialPowerMax": "Sequential analysis supports power up to 0.999999.",
+      "sequentialPowerMin": "Power must exceed half the per-comparison alpha for sequential analysis.",
       "credibilityRange": "Credibility must be between 0.5 and 1.",
       "guardrailsMax": "Guardrail metrics cannot exceed 3 items.",
       "guardrailNameRequired": "Guardrail metric names are required.",
+      "guardrailNameLength": "Guardrail names cannot exceed 100 characters.",
+      "guardrailMargin": "Guardrail tolerance must be zero or positive.",
+      "guardrailDirection": "Choose which direction signals harm for the guardrail.",
       "guardrailBinaryBaselineRange": "Binary guardrails require a baseline % between 0 and 100.",
       "guardrailContinuousFields": "Continuous guardrails require baseline mean and positive std dev.",
       "guardrailMetricType": "Guardrail metric type must be either binary or continuous.",
+      "primaryMetricType": "Metric type must be binary, continuous, ratio, or count.",
       "metricType": "Metric type must be either binary or continuous.",
       "holdoutFractionRange": "Holdout fraction must be between 0 and 1.",
       "mutuallyExclusiveMin": "Mutually exclusive experiments must be an integer of at least 1."
@@ -340,6 +377,9 @@
       "import_project": "Restore from a workspace backup"
     },
     "demos": {
+      "openFailed": "Could not open this demo.",
+      "showMore": "Show more demos",
+      "unavailable": "Could not load demo projects.",
       "heading": "Explore live demo projects",
       "subtitle": "Seeded experiments with saved analyses — open one to see the full readout.",
       "analyzed": "Saved analysis",
@@ -423,7 +463,7 @@
         "duration": "Duration: {{value}} days",
         "warnings": "Warnings: {{value}}",
         "powerCurvesTitle": "Power curves",
-        "powerCurvesSubtitle": "Each line shows per-variant sample size across MDE points at the project’s configured power.",
+        "powerCurvesSubtitle": "Each curve shows the sample size needed at different MDEs for the project’s configured power.",
         "sensitivityTitle": "Sensitivity grid",
         "sensitivitySubtitle": "Per-project duration matrices across MDE and power combinations, computed without interim looks (fixed horizon).",
         "sensitivityUnavailable": "Sensitivity data unavailable.",
@@ -520,21 +560,24 @@
       "intervalHalfWidth": "interval half-width."
     },
     "sequentialDesign": {
+      "incomplete": "The stopping boundaries for this analysis are incomplete.",
       "unavailable": "Sequential boundaries are not configured for the current analysis.",
       "title": "Group sequential design (O'Brien-Fleming)",
       "adjustedSampleSize": "Adjusted sample size:",
       "perVariant": "per variant",
       "maximumLabel": "sequential maximum",
       "fixedHorizonCompanion": "Computed without interim looks (fixed horizon); the plan above is the sequential maximum.",
-      "moreThanFixedHorizon": "more than fixed horizon",
+      "moreThanFixedHorizon": "{{percent}} more than fixed horizon",
       "columns": {
         "look": "Look",
         "infoFraction": "Info fraction",
         "cumulativeAlphaSpent": "Cum. α spent",
-        "zBoundary": "Z boundary",
-        "stopIf": "Stop if |Z| ≥"
+        "lowerBoundary": "Lower Z boundary",
+        "upperBoundary": "Upper Z boundary"
       },
-      "footer": "Stop early at any planned look if the observed absolute Z-statistic crosses the boundary. Otherwise continue to the next analysis."
+      "cumulativeSample": "Cumulative sample size",
+      "chartLabel": "O'Brien-Fleming sequential boundaries across {{looks}}",
+      "footer": "Stop early at a planned interim look if the observed Z is below the lower boundary or above the upper boundary."
     },
     "srmCheck": {
       "title": "Did traffic split as planned?",
@@ -786,7 +829,11 @@
       },
       "sampleSizeBreakdown": {
         "title": "Sample size breakdown",
-        "description": "Per-variant sample requirement shown alongside the configured traffic allocation."
+        "description": "Traffic shares are shown for each variant. Approximate counts distribute the planned total according to those shares.",
+        "average": "Average per variant",
+        "variant": "Variant {{index}}",
+        "share": "{{share}} traffic",
+        "users": "{{value}} users"
       },
       "calculationSummary": {
         "title": "Calculation summary",
@@ -795,6 +842,7 @@
         "mdePct": "MDE %",
         "mdeAbsolute": "MDE absolute",
         "alpha": "Alpha",
+        "adjustedAlpha": "Adjusted alpha",
         "power": "Power"
       },
       "assumptions": {
@@ -819,15 +867,14 @@
       }
     },
     "panel": {
-      "sensitivityUnavailableHistorical": "Sensitivity analysis is unavailable for historical snapshots.",
+      "sensitivityUnavailableHistorical": "This run does not have enough saved data for sensitivity analysis.",
       "sensitivityUnavailableCurrentDraft": "Sensitivity analysis is unavailable for the current draft.",
       "sensitivityUnavailable": "Sensitivity analysis unavailable.",
       "sensitivityUnavailableForConfiguration": "Sensitivity analysis unavailable for this configuration.",
       "backendReadOnly": "Backend is running in read-only mode.",
       "runAnalysisBeforeExportingReport": "Run analysis before exporting a report.",
-      "saveProjectBeforePdf": "Save the project and persist an analysis snapshot before exporting a PDF.",
+      "saveSnapshotBeforeExport": "Save a snapshot of this analysis to export a PDF, CSV or Excel file.",
       "runAnalysisBeforeExportingProjectData": "Run analysis before exporting project data.",
-      "saveProjectBeforeProjectData": "Save the project before exporting CSV or Excel data.",
       "runAnalysisBeforeStandaloneExport": "Run analysis before exporting the full report.",
       "standaloneExportFailed": "Full report export failed.",
       "savedSnapshot": "Saved snapshot",
@@ -890,7 +937,7 @@
       "metricsCount_other": "{{count}} metrics",
       "itemsCount_one": "{{count}} item",
       "itemsCount_other": "{{count}} items",
-      "credibilityInterval": "{{percent}}% interval",
+      "credibilityInterval": "{{percent}} interval",
       "noAnalysisYet": "No analysis yet. Complete the wizard and run the deterministic backend flow first.",
       "stages": {
         "tocLabel": "Results sections",
@@ -966,6 +1013,11 @@
       "srmOk": "Balanced",
       "srmDetected": "Mismatch",
       "srmInsufficient": "Not enough data",
+      "srmExplanation": {
+        "ok": "The traffic split matches the plan.",
+        "srm_detected": "The split differs from the plan (p < 0.001). Check assignment and tracking before trusting the results.",
+        "insufficient_data": "There are too few exposures to check the traffic split."
+      },
       "comparisonTitle": "{{treatment}} vs {{control}}",
       "comparisonPending": "Not enough data for a test yet.",
       "armExposures": "{{exposed}} exposed · {{converted}} converted",
@@ -1331,8 +1383,14 @@
     "title": "Chart unavailable",
     "description": "Rendering failed. Raw data is shown below for inspection."
   },
+  "backendAccess": {
+    "checking": "Checking write access. You can keep editing your draft.",
+    "unavailable": "Backend is unavailable. Mutating actions stay disabled until health and diagnostics recover.",
+    "unconfirmed": "Backend auth state is not confirmed yet. Refresh diagnostics or provide a browser-session API token.",
+    "readOnly": "Backend is running in read-only mode for this session. Calculators, analysis, and report exports stay available. Saving, workspace import, and project changes need a write-capable token."
+  },
   "toastSystem": {
-    "dismissAriaLabel": "Dismiss toast",
+    "dismissAriaLabel": "Close notification",
     "close": "Close"
   },
   "chartExport": {
@@ -1343,7 +1401,9 @@
     "png": "PNG",
     "errors": {
       "imageRenderFailed": "Chart image render failed.",
-      "canvasUnavailable": "Canvas 2D context is unavailable."
+      "canvasUnavailable": "Canvas 2D context is unavailable.",
+      "chartUnavailable": "The chart is unavailable for download.",
+      "downloadFailed": "Could not download the chart. Try again."
     }
   },
   "inlineConfirmButton": {
@@ -1362,6 +1422,11 @@
       "importedDraftFrom": "Imported draft from {{fileName}}. Save it to create a new local project record.",
       "restoredBrowserDraft": "Restored unsaved browser draft.",
       "templateLoaded": "Template {{templateName}} loaded into the wizard.",
+      "draftStorageUnavailable": "Autosave is off because the browser could not read your draft. Export your changes before leaving this page.",
+      "draftWriteFailed": "Could not save the draft in this browser. Export your changes before leaving this page.",
+      "draftCorrupt": "The saved draft contained invalid JSON and could not be restored. You can import a backup or start again.",
+      "retryAt": "Too many requests. Try again at {{time}}.",
+      "serviceRetryAt": "Service temporarily unavailable. Try again at {{time}}.",
       "draftNotSavedStorageFull": "Draft not saved - browser storage full.",
       "analysisCompletedGeneric": "Analysis completed. Deterministic output and optional AI advice are shown below.",
       "analysisCompletedUnsavedDraft": "Analysis completed for draft changes. Save the project to persist this analysis snapshot.",
@@ -1521,6 +1586,7 @@
     "common": {
       "notRecordedYet": "Not recorded yet",
       "unknownMetric": "unknown metric",
+      "refreshFailed": "Refresh failed. Showing the last loaded data.",
       "daysShort": "{{value}}d"
     },
     "tabs": {
@@ -1569,7 +1635,13 @@
       "save": "Save token",
       "clear": "Clear token",
       "configured": "Token configured",
-      "notStored": "No token stored"
+      "notStored": "No token stored",
+      "checking": "Verifying token against backend diagnostics...",
+      "unconfirmed": "Token saved in this browser session, but backend access is still not confirmed.",
+      "open": "Backend is open. A session token is not required for this runtime.",
+      "writer": "Token accepted. Write-capable backend access is available in this browser session.",
+      "readOnly": "Token accepted, but this backend session remains read-only.",
+      "cleared": "Token cleared from this browser session."
     },
     "adminToken": {
       "title": "API key admin token",
@@ -1583,6 +1655,12 @@
       "disabled": "Admin access disabled"
     },
     "workspaceBackup": {
+      "paused": "Import paused.",
+      "resume": "Continue import",
+      "cancel": "Cancel import",
+      "validationUnconfirmed": "Backup validation could not be confirmed. Nothing was imported.",
+      "importUnconfirmed": "Import could not be confirmed. Check your projects before trying again to avoid duplicates.",
+      "accessChanged": "Workspace import stopped. Check your write access and select the file again.",
       "title": "Workspace backup",
       "systemDescription": "Export or import the full SQLite workspace, including saved projects, history, exports, and revisions.",
       "projectsDescription": "Save your whole workspace to a file, or restore everything from a backup.",
@@ -1848,6 +1926,8 @@
       "verifyingAdminToken": "Verifying admin token for API key management...",
       "adminTokenAccepted": "Admin token accepted for API key management in this browser session.",
       "adminTokenVerificationFailed": "Admin token verification failed.",
+      "apiTokenStorageFailed": "Could not update the API token for this browser session.",
+      "adminTokenStorageFailed": "Could not update the admin token for this browser session.",
       "adminTokenCleared": "Admin token cleared from this browser session."
     }
   },
@@ -1857,6 +1937,9 @@
     "error": "Preview unavailable",
     "sampleSizeTitle": "Sample size per variant",
     "usersPerVariant": "users / variant",
+    "averageUsersPerVariant": "users / variant on average",
+    "sampleSize": "Sample size",
+    "users": "users",
     "durationTitle": "Estimated duration",
     "durationMeta": "based on current traffic",
     "cupedTitle": "CUPED sample size",

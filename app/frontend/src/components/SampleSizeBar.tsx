@@ -1,7 +1,12 @@
 import type { CSSProperties } from "react";
+import { useTranslation } from "react-i18next";
+
+import { formatCount, formatTrafficShare, trafficShares } from "../lib/formatNumber";
 
 type SampleSizeBarProps = {
-  sampleSizePerVariant: number;
+  totalSample: number;
+  sampleSizePerVariant: number | null;
+  projectFromSplit: boolean;
   variants: number;
   variantNames?: string[];
   trafficSplit?: number[];
@@ -50,60 +55,59 @@ const swatchStyle: CSSProperties = {
   flexShrink: 0
 };
 
-function formatSample(value: number): string {
-  return new Intl.NumberFormat().format(value);
+function allocateCounts(total: number, shares: number[]): number[] {
+  // Give the remaining whole participants to the largest fractional shares.
+  const quotas = shares.map(share => total * share);
+  const counts = quotas.map(Math.floor);
+  const remaining = total - counts.reduce((sum, n) => sum + n, 0);
+  const remainders = quotas.map((quota, index) => ({ index, fraction: quota - counts[index] }));
+  remainders.sort((left, right) => right.fraction - left.fraction);
+  for (const { index } of remainders.slice(0, remaining)) counts[index] += 1;
+  return counts;
 }
 
 export default function SampleSizeBar({
+  totalSample,
   sampleSizePerVariant,
+  projectFromSplit,
   variants,
   variantNames,
   trafficSplit
 }: SampleSizeBarProps) {
-  const weights = trafficSplit && trafficSplit.length === variants ? trafficSplit : Array.from({ length: variants }, () => 1);
-  const totalWeight = weights.reduce((sum, value) => sum + value, 0);
+  const { t } = useTranslation();
+  const shares = trafficShares(trafficSplit, variants);
+  const projectedCounts = projectFromSplit && Number.isSafeInteger(totalSample)
+    ? allocateCounts(totalSample, shares)
+    : null;
+  const arms = shares.map((share, index) => {
+    const name = variantNames?.[index] ?? t("results.sensitivityOverview.sampleSizeBreakdown.variant", { index: index + 1 });
+    const traffic = t("results.sensitivityOverview.sampleSizeBreakdown.share", { share: formatTrafficShare(share) });
+    const count = projectFromSplit ? projectedCounts?.[index] : sampleSizePerVariant;
+    const users = count == null ? null : t("results.sensitivityOverview.sampleSizeBreakdown.users", {
+      value: (projectedCounts ? "≈" : "") + formatCount(count)
+    });
+    return { share, label: users == null ? `${name}: ${traffic}` : `${name}: ${users} (${traffic})` };
+  });
 
   return (
     <div style={barShellStyle}>
       <div style={{ color: "var(--color-text-secondary)", fontSize: "var(--font-size-sm)" }}>
-        Total sample: {formatSample(sampleSizePerVariant * variants)} users
+        {t("results.comparison.details.totalSampleSize", { value: formatCount(totalSample) })}
       </div>
-      <div style={barStyle}>
-        {Array.from({ length: variants }, (_, index) => {
-          const name = variantNames?.[index] ?? (index === 0 ? "Control" : `Treatment ${index}`);
-          const weight = weights[index] ?? 1;
-          const share = totalWeight > 0 ? Math.round((weight / totalWeight) * 100) : 0;
-          return (
-            <div
-              key={name}
-              style={{
-                flex: weight,
-                background: variantColors[index % variantColors.length]
-              }}
-              title={`${name}: ${formatSample(sampleSizePerVariant)} users (${share}% traffic)`}
-            />
-          );
-        })}
-      </div>
+      {arms.length > 0 && (
+        <div style={barStyle}>
+          {arms.map(({ share, label }, index) => (
+            <div key={index} style={{ flex: share, background: variantColors[index % variantColors.length] }} title={label} />
+          ))}
+        </div>
+      )}
       <div style={labelsStyle}>
-        {Array.from({ length: variants }, (_, index) => {
-          const name = variantNames?.[index] ?? (index === 0 ? "Control" : `Treatment ${index}`);
-          const weight = weights[index] ?? 1;
-          const share = totalWeight > 0 ? Math.round((weight / totalWeight) * 100) : 0;
-          return (
-            <div key={name} style={labelStyle}>
-              <span
-                style={{
-                  ...swatchStyle,
-                  background: variantColors[index % variantColors.length]
-                }}
-              />
-              <span>
-                {name}: {formatSample(sampleSizePerVariant)} users ({share}% traffic)
-              </span>
-            </div>
-          );
-        })}
+        {arms.map(({ label }, index) => (
+          <div key={index} style={labelStyle}>
+            <span style={{ ...swatchStyle, background: variantColors[index % variantColors.length] }} />
+            <span>{label}</span>
+          </div>
+        ))}
       </div>
     </div>
   );

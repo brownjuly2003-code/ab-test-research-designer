@@ -39,6 +39,8 @@ from random import Random
 from statistics import NormalDist, stdev
 from typing import Any
 
+from app.backend.app.stats.resampling import common_integer_units, permutation_cutoff
+
 _STANDARD_NORMAL = NormalDist()
 
 # Monte Carlo resample count. Inputs are capped at MAX_OBSERVED_SAMPLE_SIZE per arm upstream, so the
@@ -106,21 +108,35 @@ def quantile_treatment_effect_test(
     if n_control < 1 or n_treatment < 1:
         return None
 
-    control_quantile = _quantile(sorted(control), quantile)
-    treatment_quantile = _quantile(sorted(treatment), quantile)
-    observed_diff = treatment_quantile - control_quantile
-    abs_observed = abs(observed_diff)
+    pooled, scale = common_integer_units(control + treatment)
+    control_units, treatment_units = pooled[:n_control], pooled[n_control:]
+    q_num, q_den = quantile.as_integer_ratio()
+    # Linear interpolation at q*(n-1) leaves the same denominator in both arms.
+    # Compare its integer numerators so exact ties do not depend on the measurement unit.
+    control_position = divmod(q_num * (n_control - 1), q_den)
+    treatment_position = divmod(q_num * (n_treatment - 1), q_den)
+    denominator = scale * q_den
 
-    pooled = control + treatment
-    total = n_control + n_treatment
-    # A permuted statistic numerically equal to the observed one (the identity relabelling is always
-    # present in the enumeration) must count as "at least as extreme" despite float rounding.
-    tolerance = 1e-9 * (1.0 + abs_observed)
+    def quantile_numerator(values: list[int], position: tuple[int, int]) -> int:
+        ordered = sorted(values)
+        lower, remainder = position
+        left = ordered[lower]
+        upper = ordered[min(lower + 1, len(values) - 1)]
+        return q_den * left + remainder * (upper - left)
 
-    def _split_diff(treatment_subset: list[float], control_subset: list[float]) -> float:
-        return _quantile(sorted(treatment_subset), quantile) - _quantile(
-            sorted(control_subset), quantile
+    def split_numerator(treatment_subset: list[int], control_subset: list[int]) -> int:
+        return quantile_numerator(treatment_subset, treatment_position) - quantile_numerator(
+            control_subset, control_position,
         )
+
+    control_numerator = quantile_numerator(control_units, control_position)
+    treatment_numerator = quantile_numerator(treatment_units, treatment_position)
+    observed_numerator = treatment_numerator - control_numerator
+    control_quantile = control_numerator / denominator
+    treatment_quantile = treatment_numerator / denominator
+    observed_diff = observed_numerator / denominator
+    cutoff = permutation_cutoff(observed_numerator)
+    total = n_control + n_treatment
 
     # --- Permutation p-value: exact enumeration when feasible, else fixed-seed Monte Carlo. ---
     total_assignments = comb(total, n_treatment)
@@ -132,7 +148,7 @@ def quantile_treatment_effect_test(
             chosen = set(combo)
             treatment_subset = [pooled[i] for i in combo]
             control_subset = [pooled[i] for i in indices if i not in chosen]
-            if abs(_split_diff(treatment_subset, control_subset)) >= abs_observed - tolerance:
+            if abs(split_numerator(treatment_subset, control_subset)) >= cutoff:
                 at_least_as_extreme += 1
         permutation_count = total_assignments
         # Exact: the identity split is enumerated, so the count is >= 1 and the ratio needs no
@@ -142,7 +158,7 @@ def quantile_treatment_effect_test(
         permutation_rng = Random(seed)
         for _ in range(n_resamples):
             shuffled = permutation_rng.sample(pooled, total)
-            if abs(_split_diff(shuffled[:n_treatment], shuffled[n_treatment:])) >= abs_observed - tolerance:
+            if abs(split_numerator(shuffled[:n_treatment], shuffled[n_treatment:])) >= cutoff:
                 at_least_as_extreme += 1
         permutation_count = n_resamples
         p_value = (1 + at_least_as_extreme) / (1 + n_resamples)
@@ -152,9 +168,9 @@ def quantile_treatment_effect_test(
     bootstrap_rng = Random(seed + 1)
     bootstrap_diffs: list[float] = []
     for _ in range(n_resamples):
-        treatment_resample = bootstrap_rng.choices(treatment, k=n_treatment)
-        control_resample = bootstrap_rng.choices(control, k=n_control)
-        bootstrap_diffs.append(_split_diff(treatment_resample, control_resample))
+        treatment_resample = bootstrap_rng.choices(treatment_units, k=n_treatment)
+        control_resample = bootstrap_rng.choices(control_units, k=n_control)
+        bootstrap_diffs.append(split_numerator(treatment_resample, control_resample) / denominator)
     bootstrap_diffs.sort()
     ci_lower = _quantile(bootstrap_diffs, alpha / 2.0)
     ci_upper = _quantile(bootstrap_diffs, 1.0 - alpha / 2.0)

@@ -1,11 +1,12 @@
 """Workspace backup bundle payloads."""
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from app.backend.app.schemas.api._experiment import ExperimentInput
 from app.backend.app.schemas.api._projects import AnalysisResponse
+from app.backend.app.schemas.legacy_guardrails import migrate_named_guardrails
 
 
 class WorkspaceProjectRecord(BaseModel):
@@ -73,6 +74,17 @@ class WorkspaceBundle(BaseModel):
     export_events: list[WorkspaceExportEventRecord]
     project_revisions: list[WorkspaceProjectRevisionRecord] = Field(default_factory=list)
     integrity: WorkspaceIntegrity | None = None
+
+    @field_validator("projects", "project_revisions", mode="before")
+    @classmethod
+    def migrate_legacy_designs(cls, records: Any, info: ValidationInfo) -> Any:
+        if info.data.get("schema_version") not in (1, 2) or not isinstance(records, list):
+            return records
+        return [
+            {**row, "payload": migrate_named_guardrails(row["payload"])}
+            if isinstance(row, dict) and isinstance(row.get("payload"), dict) else row
+            for row in records
+        ]
 
 
 class WorkspaceImportResponse(BaseModel):

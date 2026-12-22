@@ -10,6 +10,7 @@ export default defineConfig({
   testMatch: [
     "e2e-smoke.spec.ts",
     "e2e-scenarios.spec.ts",
+    "e2e-startup.spec.ts",
     "e2e-webhooks.spec.ts",
     "e2e-workbench.spec.ts"
   ],

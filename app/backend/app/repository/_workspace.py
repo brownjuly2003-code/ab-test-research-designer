@@ -18,12 +18,43 @@ from app.backend.app.repository._rows import (
     revision_row_to_record,
 )
 from app.backend.app.repository._utils import JsonParam
-from app.backend.app.schemas.api import ExperimentInput
+from app.backend.app.schemas.api import ExperimentInput, WorkspaceBundle
+
+
+def _legacy_design_record(record: dict[str, Any]) -> dict[str, Any]:
+    try:
+        payload = ExperimentInput.model_validate(record.get("payload")).model_dump()
+    except ValidationError:
+        return record
+    return {**record, "payload": payload}
+
+
+def _restore_archived_guardrail_names(archive: dict[str, Any], fields: dict[str, Any]) -> bool:
+    """Keep the archived names in the typed copy used to check an old browser download."""
+    restored = False
+    for section in ("projects", "project_revisions"):
+        for raw, typed in zip(archive.get(section, []), fields.get(section, []), strict=True):
+            for i, metric in enumerate(raw["payload"]["metrics"].get("guardrail_metrics", [])):
+                if isinstance(metric, str):
+                    typed["payload"]["metrics"]["guardrail_metrics"][i] = metric
+                    restored = True
+    return restored
+
+
+def _remap_history_ids(records: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:
+    # History uses the ID to break timestamp ties. Preserve the old IDs' relative order.
+    ordered_records = sorted(records, key=lambda record: record.get("id", ""))
+    ordered_ids = sorted(str(uuid.uuid4()) for _ in records)
+    return list(zip(ordered_records, ordered_ids, strict=True))
 
 
 class _WorkspaceMixin(_BackendCore):
-    def export_workspace(self) -> dict[str, Any]:
+    # sqlite3 does not start a read transaction for SELECT on its own.
+    _workspace_snapshot_sql = "BEGIN"
+
+    def export_workspace(self, *, api_format: bool = False) -> dict[str, Any]:
         with self._transaction() as connection:
+            connection.execute(self._workspace_snapshot_sql)
             project_rows = connection.execute(
                 f"""
                 SELECT {self.project_select_columns}
@@ -61,35 +92,21 @@ class _WorkspaceMixin(_BackendCore):
             "export_events": [export_row_to_record(row) for row in export_rows],
             "project_revisions": [revision_row_to_record(row) for row in revision_rows],
         }
+        if api_format:
+            # Include the HTTP schema's defaults before checksumming the outgoing document.
+            bundle = WorkspaceBundle.model_validate(bundle).model_dump(exclude={"integrity"})
         bundle["integrity"] = self._build_workspace_integrity(bundle)
         return bundle
 
-    @classmethod
-    def _workspace_integrity_source(cls, bundle: dict[str, Any]) -> dict[str, Any]:
-        def normalize_project_payload(payload: object) -> object:
-            if not isinstance(payload, dict):
-                return payload
-            try:
-                return ExperimentInput.model_validate(payload).model_dump()
-            except ValidationError:
-                return payload
-
-        def normalize_workspace_project(record: object) -> object:
-            if not isinstance(record, dict):
-                return record
-            normalized_record = dict(record)
-            normalized_record["payload"] = normalize_project_payload(normalized_record.get("payload"))
-            return normalized_record
-
+    @staticmethod
+    def _workspace_integrity_source(bundle: dict[str, Any]) -> dict[str, Any]:
         return {
             "schema_version": bundle.get("schema_version"),
             "generated_at": bundle.get("generated_at"),
-            "projects": [normalize_workspace_project(project) for project in bundle.get("projects", [])],
+            "projects": bundle.get("projects", []),
             "analysis_runs": bundle.get("analysis_runs", []),
             "export_events": bundle.get("export_events", []),
-            "project_revisions": [
-                normalize_workspace_project(revision) for revision in bundle.get("project_revisions", [])
-            ],
+            "project_revisions": bundle.get("project_revisions", []),
         }
 
     @classmethod
@@ -129,7 +146,35 @@ class _WorkspaceMixin(_BackendCore):
             integrity["signature_hmac_sha256"] = self._workspace_signature(bundle, self.workspace_signing_key)
         return integrity
 
-    def _validate_workspace_bundle(self, bundle: dict[str, Any]) -> bool:
+    def _checksummed_source(
+        self, bundle: dict[str, Any], archive: dict[str, Any] | None, checksum: str,
+    ) -> dict[str, Any]:
+        source = archive if archive is not None else bundle
+        if self._workspace_checksum(source) == checksum:
+            return source
+        has_legacy_names = False
+        if archive is not None:
+            # Old browser downloads wrote 5000.0 as 5000. Restore typed numbers
+            # without adding fields which did not exist when the file was signed.
+            present_fields = WorkspaceBundle.model_validate(archive).model_dump(exclude_unset=True)
+            if present_fields.get("schema_version") in (1, 2):
+                has_legacy_names = _restore_archived_guardrail_names(archive, present_fields)
+            if self._workspace_checksum(present_fields) == checksum:
+                return present_fields
+
+        # Earlier repository exports checksummed normalized payloads. An archive with
+        # guardrail names could never have been signed with their migrated baselines.
+        if not has_legacy_names:
+            source = dict(bundle)
+            for section in ("projects", "project_revisions"):
+                source[section] = [_legacy_design_record(row) for row in bundle.get(section, [])]
+            if self._workspace_checksum(source) == checksum:
+                return source
+        raise ApiError("Workspace bundle checksum mismatch", error_code="workspace_integrity_checksum_mismatch")
+
+    def _validate_workspace_bundle(
+        self, bundle: dict[str, Any], archive: dict[str, Any] | None,
+    ) -> tuple[str, bool]:
         schema_version = int(bundle.get("schema_version", 1))
         if schema_version not in {1, 2, 3}:
             raise ApiError(
@@ -144,7 +189,7 @@ class _WorkspaceMixin(_BackendCore):
                     "Workspace bundle integrity block is required for schema_version 2 or later",
                     error_code="workspace_integrity_required",
                 )
-            return False
+            return self._workspace_checksum(bundle), False
 
         actual_counts = self._workspace_counts(bundle)
         expected_counts = integrity.get("counts", {})
@@ -165,11 +210,7 @@ class _WorkspaceMixin(_BackendCore):
                 "Workspace bundle checksum is missing",
                 error_code="workspace_integrity_checksum_missing",
             )
-        if expected_checksum != self._workspace_checksum(bundle):
-            raise ApiError(
-                "Workspace bundle checksum mismatch",
-                error_code="workspace_integrity_checksum_mismatch",
-            )
+        source = self._checksummed_source(bundle, archive, expected_checksum)
 
         expected_signature = str(integrity.get("signature_hmac_sha256") or "").strip()
         if self.workspace_signing_key:
@@ -178,7 +219,7 @@ class _WorkspaceMixin(_BackendCore):
                     "Workspace bundle signature is required on this runtime",
                     error_code="workspace_signature_required",
                 )
-            actual_signature = self._workspace_signature(bundle, self.workspace_signing_key)
+            actual_signature = self._workspace_signature(source, self.workspace_signing_key)
             if not hmac.compare_digest(expected_signature, actual_signature):
                 raise ApiError(
                     "Workspace bundle signature mismatch",
@@ -193,37 +234,46 @@ class _WorkspaceMixin(_BackendCore):
                 )
             signature_verified = False
 
-        project_ids = [str(project.get("id", "")) for project in bundle.get("projects", [])]
-        analysis_run_ids = [str(run.get("id", "")) for run in bundle.get("analysis_runs", [])]
-        revision_ids = [str(revision.get("id", "")) for revision in bundle.get("project_revisions", [])]
-        for label, identifiers in (
-            ("project", project_ids),
-            ("analysis_run", analysis_run_ids),
-            ("project_revision", revision_ids),
-        ):
-            cleaned = [identifier for identifier in identifiers if identifier]
-            if len(cleaned) != len(set(cleaned)):
-                raise ApiError(
-                    f"Workspace bundle contains duplicate {label} ids",
-                    error_code=f"workspace_duplicate_{label}_id",
-                )
-        return signature_verified
+        return expected_checksum, signature_verified
 
-    def validate_workspace_bundle(self, bundle: dict[str, Any]) -> dict[str, Any]:
-        signature_verified = self._validate_workspace_bundle(bundle)
+    def validate_workspace_bundle(
+        self, bundle: dict[str, Any], *, archive: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        checksum, signature_verified = self._validate_workspace_bundle(bundle, archive)
         imported_projects = bundle.get("projects", [])
         imported_analysis_runs = bundle.get("analysis_runs", [])
         imported_export_events = bundle.get("export_events", [])
         imported_project_revisions = bundle.get("project_revisions", [])
 
+        for label, records in (
+            ("project", imported_projects),
+            ("analysis_run", imported_analysis_runs),
+            ("project_revision", imported_project_revisions),
+            ("export_event", imported_export_events),
+        ):
+            identifiers = [row["id"] for row in records if "id" in row]
+            if len(identifiers) != len(set(identifiers)):
+                raise ApiError(
+                    f"Workspace bundle contains duplicate {label} ids",
+                    error_code=f"workspace_duplicate_{label}_id",
+                )
+
         project_ids = {project["id"] for project in imported_projects}
-        analysis_run_ids = {analysis_run["id"] for analysis_run in imported_analysis_runs}
+        run_projects = {run["id"]: run["project_id"] for run in imported_analysis_runs}
 
         for analysis_run in imported_analysis_runs:
             if analysis_run["project_id"] not in project_ids:
                 raise ApiError(
                     "Workspace bundle references an unknown project in analysis_runs",
                     error_code="workspace_analysis_unknown_project",
+                )
+
+        for project in imported_projects:
+            run_id = project.get("last_analysis_run_id")
+            if run_id and run_projects.get(run_id) != project["id"]:
+                raise ApiError(
+                    "The project's last_analysis_run_id must refer to an analysis run from the same project",
+                    error_code="workspace_project_unknown_analysis_run",
                 )
 
         for export_event in imported_export_events:
@@ -233,9 +283,9 @@ class _WorkspaceMixin(_BackendCore):
                     error_code="workspace_export_unknown_project",
                 )
             analysis_run_id = export_event.get("analysis_run_id")
-            if analysis_run_id and analysis_run_id not in analysis_run_ids:
+            if analysis_run_id and run_projects.get(analysis_run_id) != export_event["project_id"]:
                 raise ApiError(
-                    "Workspace bundle references an unknown analysis run in export_events",
+                    "The export event's analysis_run_id must refer to an analysis run from the same project",
                     error_code="workspace_export_unknown_analysis_run",
                 )
 
@@ -246,17 +296,18 @@ class _WorkspaceMixin(_BackendCore):
                     error_code="workspace_revision_unknown_project",
                 )
 
-        integrity = self._build_workspace_integrity(bundle)
         return {
             "status": "valid",
             "schema_version": int(bundle.get("schema_version", 1)),
-            "counts": integrity["counts"],
-            "checksum_sha256": integrity["checksum_sha256"],
+            "counts": self._workspace_counts(bundle),
+            "checksum_sha256": checksum,
             "signature_verified": signature_verified,
         }
 
-    def import_workspace(self, bundle: dict[str, Any]) -> dict[str, Any]:
-        self.validate_workspace_bundle(bundle)
+    def import_workspace(
+        self, bundle: dict[str, Any], *, archive: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self.validate_workspace_bundle(bundle, archive=archive)
         imported_projects = bundle.get("projects", [])
         imported_analysis_runs = bundle.get("analysis_runs", [])
         imported_export_events = bundle.get("export_events", [])
@@ -266,14 +317,10 @@ class _WorkspaceMixin(_BackendCore):
             project["id"]: str(uuid.uuid4())
             for project in imported_projects
         }
-        analysis_run_id_map = {
-            analysis_run["id"]: str(uuid.uuid4())
-            for analysis_run in imported_analysis_runs
-        }
-        revision_id_map = {
-            revision["id"]: str(uuid.uuid4())
-            for revision in imported_project_revisions
-        }
+        analysis_runs_with_ids = _remap_history_ids(imported_analysis_runs)
+        analysis_run_id_map = {analysis_run["id"]: new_id for analysis_run, new_id in analysis_runs_with_ids}
+        export_events_with_ids = _remap_history_ids(imported_export_events)
+        revisions_with_ids = _remap_history_ids(imported_project_revisions)
         projects_with_imported_revisions = {
             revision["project_id"]
             for revision in imported_project_revisions
@@ -307,7 +354,7 @@ class _WorkspaceMixin(_BackendCore):
                         int(project.get("payload_schema_version", self.payload_schema_version)),
                         project.get("archived_at"),
                         project.get("last_analysis_at"),
-                        analysis_run_id_map.get(project.get("last_analysis_run_id")),
+                        analysis_run_id_map.get(project.get("last_analysis_run_id") or None),
                         project.get("last_exported_at"),
                         project["created_at"],
                         project["updated_at"],
@@ -323,7 +370,7 @@ class _WorkspaceMixin(_BackendCore):
                     )
                     imported_revision_count += 1
 
-            for analysis_run in imported_analysis_runs:
+            for analysis_run, analysis_run_id in analysis_runs_with_ids:
                 new_project_id = project_id_map.get(analysis_run["project_id"])
                 connection.execute(
                     """
@@ -331,14 +378,14 @@ class _WorkspaceMixin(_BackendCore):
                     VALUES (?, ?, ?, ?)
                     """,
                     (
-                        analysis_run_id_map[analysis_run["id"]],
+                        analysis_run_id,
                         new_project_id,
                         JsonParam(analysis_run["analysis"]),
                         analysis_run["created_at"],
                     ),
                 )
 
-            for export_event in imported_export_events:
+            for export_event, export_event_id in export_events_with_ids:
                 new_project_id = project_id_map.get(export_event["project_id"])
                 old_analysis_run_id = export_event.get("analysis_run_id")
                 new_analysis_run_id = analysis_run_id_map.get(old_analysis_run_id) if old_analysis_run_id else None
@@ -348,7 +395,7 @@ class _WorkspaceMixin(_BackendCore):
                     VALUES (?, ?, ?, ?, ?)
                     """,
                     (
-                        str(uuid.uuid4()),
+                        export_event_id,
                         new_project_id,
                         new_analysis_run_id,
                         export_event["format"],
@@ -356,7 +403,7 @@ class _WorkspaceMixin(_BackendCore):
                     ),
                 )
 
-            for revision in imported_project_revisions:
+            for revision, revision_id in revisions_with_ids:
                 # Revisions in a valid bundle always reference an imported project,
                 # so the lookup resolves to a freshly minted project id.
                 new_project_id = cast("str", project_id_map.get(revision["project_id"]))
@@ -366,7 +413,7 @@ class _WorkspaceMixin(_BackendCore):
                     revision["payload"],
                     revision["source"],
                     revision["created_at"],
-                    revision_id=revision_id_map[revision["id"]],
+                    revision_id=revision_id,
                 )
                 imported_revision_count += 1
 

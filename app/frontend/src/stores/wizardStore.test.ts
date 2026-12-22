@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const onboardingStorageKey = "ab-test:onboarding-seen";
 
@@ -11,6 +11,10 @@ async function loadWizardStore() {
 
 beforeEach(() => {
   window.localStorage.clear();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 describe("wizardStore", () => {
@@ -67,5 +71,40 @@ describe("wizardStore", () => {
     const { useWizardStore } = await loadWizardStore();
 
     expect(useWizardStore.getState().showOnboarding).toBe(false);
+  });
+
+  it.each(["localStorage getter", "getItem"])("keeps onboarding usable when %s throws", async (source) => {
+    const denyRead = () => {
+      throw new DOMException("Access to storage is denied", "SecurityError");
+    };
+    const storageRead = source === "localStorage getter"
+      ? vi.spyOn(window, "localStorage", "get").mockImplementation(denyRead)
+      : vi.spyOn(Storage.prototype, "getItem").mockImplementation(denyRead);
+
+    const { useWizardStore } = await loadWizardStore();
+
+    expect(useWizardStore.getState()).toMatchObject({
+      step: 0,
+      maxVisitedStep: 0,
+      importingDraft: false,
+      showOnboarding: true
+    });
+
+    useWizardStore.getState().openWizard(3);
+    useWizardStore.getState().setImportingDraft(true);
+    expect(useWizardStore.getState().showOnboarding).toBe(false);
+
+    useWizardStore.getState().hydrateWizard();
+    expect(useWizardStore.getState()).toMatchObject({
+      step: 0,
+      maxVisitedStep: 0,
+      importingDraft: false,
+      showOnboarding: false
+    });
+
+    storageRead.mockRestore();
+    window.localStorage.removeItem(onboardingStorageKey);
+    useWizardStore.getState().hydrateWizard();
+    expect(useWizardStore.getState().showOnboarding).toBe(true);
   });
 });

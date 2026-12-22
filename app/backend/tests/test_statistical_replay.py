@@ -84,6 +84,22 @@ def test_exact_counts_survive_materialization() -> None:
     }
 
 
+def test_rare_failures_agree_in_the_kernel_and_statistical_replay() -> None:
+    from app.backend.app.evidence.abx.replay import _replay_estimate
+
+    users = 4_000_000_000_000_000
+    result = _result(
+        control_users=users, control_conversions=users - 17,
+        treatment_users=users, treatment_conversions=users,
+    )
+    # For 17 failures in one of two equally sized arms, z² = 17 / (1 - 17/(2n)).
+    assert result.diagnostics.test_statistic == 4.1231
+    assert result.estimate.uncertainty.p_value == 0.000037
+    document = materialize_stats_kernel_abx_estimate(result, _context()).model_dump(mode="json")
+    record, findings = _replay_estimate(document, "rare-failures.json", 0.05)
+    assert record["status"] == "pass", findings
+
+
 @pytest.mark.parametrize("field", [None, "point_estimate", "lower", "upper", "p_value", "level", "tolerances"])
 def test_resealed_statistics(binary_archive: Path, field: str | None) -> None:
     def mutate(doc: dict[str, Any]) -> None:

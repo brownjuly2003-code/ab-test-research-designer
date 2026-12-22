@@ -4,9 +4,10 @@ import { useTranslation } from "react-i18next";
 import "../i18n";
 import { exportComparisonRequest } from "../lib/api";
 import type { MultiProjectComparison } from "../lib/experiment";
+import { formatSensitivityNumber } from "../lib/formatNumber";
 import DistributionView from "./ComparisonDashboard/DistributionView";
 import ForestPlot from "./ForestPlot";
-import PowerCurveChart from "./PowerCurveChart";
+import PowerCurveChart, { type ComparisonCurveSeries } from "./PowerCurveChart";
 import { observedEffectUsesPercentagePoints } from "./results/observedResultsShared";
 import SensitivityTable from "./SensitivityTable";
 
@@ -43,21 +44,51 @@ function sensitivityMetricType(metricType: string): "continuous" | "binary" {
   return metricType === "continuous" || metricType === "ratio" ? "continuous" : "binary";
 }
 
-export default function ComparisonDashboard({ comparison, onClose }: ComparisonDashboardProps) {
+export default function ComparisonDashboard(props: ComparisonDashboardProps) {
+  const snapshotKey = JSON.stringify(
+    props.comparison.projects.map(({ id, analysis_run_id, updated_at }) => [id, analysis_run_id, updated_at])
+  );
+  return <ComparisonDashboardContent key={snapshotKey} {...props} />;
+}
+
+function ComparisonDashboardContent({ comparison, onClose }: ComparisonDashboardProps) {
   const { t } = useTranslation();
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const [exportingFormat, setExportingFormat] = useState<"markdown" | "pdf" | null>(null);
   const [exportError, setExportError] = useState("");
+  const analysisRunIds = Object.fromEntries(comparison.projects.map(({ id, analysis_run_id }) => [id, analysis_run_id]));
   const hasMixedMetricTypes = comparison.metric_types_used.length > 1;
-  const powerCurveSeries = comparison.projects
-    .filter((project) => project.sensitivity?.cells?.length && project.sensitivity.current_power != null)
-    .map((project) => ({
+  const powerCurveGroups = new Map<string, { caption: string; series: ComparisonCurveSeries[] }>();
+  for (const project of comparison.projects) {
+    const grid = project.sensitivity;
+    if (grid?.current_power == null || !grid.cells?.some(cell => cell.power === grid.current_power)) continue;
+
+    const metricType = sensitivityMetricType(project.metric_type);
+    const relative = metricType === "binary";
+    const absoluteMetric = project.primary_metric ? `metric:${project.primary_metric}` : `project:${project.id}`;
+    const key = relative ? "relative" : `${project.metric_type}:${absoluteMetric}`;
+    let group = powerCurveGroups.get(key);
+    if (!group) {
+      const caption = relative
+        ? t("results.sensitivityOverview.calculationSummary.mdePct")
+        : `${t("results.sensitivityOverview.calculationSummary.mdeAbsolute")} · ${project.primary_metric || project.project_name} (${project.metric_type})`;
+      group = { caption, series: [] };
+      powerCurveGroups.set(key, group);
+    }
+    const powerLabel = t("results.sensitivityOverview.cards.powerMeta", { power: formatSensitivityNumber(grid.current_power, "percent") });
+    group.series.push({
       id: project.id,
-      label: project.project_name,
-      cells: project.sensitivity?.cells ?? [],
-      currentPower: project.sensitivity?.current_power ?? 0.8,
-      metricType: sensitivityMetricType(project.metric_type)
-    }));
+      label: `${project.project_name} · ${powerLabel}`,
+      cells: grid.cells,
+      currentPower: grid.current_power,
+      metricType,
+      sampleSizeUnit: t({
+        average: "livePreview.averageUsersPerVariant",
+        per_variant: "results.sensitivityOverview.bayesianEstimate.usersPerVariant",
+        unknown: "livePreview.users"
+      }[grid.sample_size_basis ?? "unknown"])
+    });
+  }
 
   useEffect(() => {
     headingRef.current?.focus();
@@ -69,7 +100,8 @@ export default function ComparisonDashboard({ comparison, onClose }: ComparisonD
     try {
       const content = await exportComparisonRequest(
         comparison.projects.map((project) => project.id),
-        format
+        format,
+        analysisRunIds
       );
       if (format === "pdf") {
         const bytes = decodeBase64(content);
@@ -172,7 +204,12 @@ export default function ComparisonDashboard({ comparison, onClose }: ComparisonD
           <h3 id="comparison-power-curves-heading">{t("results.comparison.dashboard.powerCurvesTitle")}</h3>
           <p className="muted">{t("results.comparison.dashboard.powerCurvesSubtitle")}</p>
         </div>
-        <PowerCurveChart series={powerCurveSeries} />
+        {Array.from(powerCurveGroups, ([key, group]) => (
+          <figure key={key} style={{ display: "grid", gap: 8, margin: 0 }}>
+            <figcaption>{group.caption}</figcaption>
+            <PowerCurveChart series={group.series} />
+          </figure>
+        ))}
       </section>
 
       <section aria-labelledby="comparison-sensitivity-heading" className="card" style={{ display: "grid", gap: 12 }}>
@@ -227,7 +264,7 @@ export default function ComparisonDashboard({ comparison, onClose }: ComparisonD
         </div>
       </section>
 
-      <DistributionView comparison={comparison} />
+      <DistributionView comparison={comparison} analysisRunIds={analysisRunIds} />
 
       <section aria-labelledby="comparison-insights-heading" className="card" style={{ display: "grid", gap: 12 }}>
         <div>

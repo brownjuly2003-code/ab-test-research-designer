@@ -263,13 +263,13 @@ function rewriteTarget(rawTarget, sourceRelPath) {
 }
 
 export function rewriteLinks(markdown, sourceRelPath) {
+  const rewrite = (_match, prefix, target, suffix) =>
+    `${prefix}${rewriteTarget(target, sourceRelPath)}${suffix}`;
   return markdown
-    .replace(/(!?\[[^\]\n]*\]\()([^\s)]+)([^)]*\))/g, (_match, prefix, target, suffix) => {
-      return `${prefix}${rewriteTarget(target, sourceRelPath)}${suffix}`;
-    })
-    .replace(/^(\s*\[[^\]\n]+\]:\s*)(<[^>\s]+>|[^\s]+)(.*)$/gm, (_match, prefix, target, suffix) => {
-      return `${prefix}${rewriteTarget(target, sourceRelPath)}${suffix}`;
-    });
+    // Match the outer link of a linked image before processing the image itself.
+    .replace(/(\[!\[[^\]\n]*\]\([^)\n]*\)\]\()([^\s)]+)([^)]*\))/g, rewrite)
+    .replace(/(!?\[[^\]\n]*\]\()([^\s)]+)([^)]*\))/g, rewrite)
+    .replace(/^(\s*\[[^\]\n]+\]:\s*)(<[^>\s]+>|[^\s]+)(.*)$/gm, rewrite);
 }
 
 async function copyOne(srcAbs, destAbs, title, sourceRelPath) {

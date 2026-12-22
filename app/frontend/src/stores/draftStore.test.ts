@@ -19,6 +19,18 @@ async function loadDraftStore() {
   return await import("./draftStore");
 }
 
+function failNextDraftStorageRead(source: "localStorage" | "getItem") {
+  const failRead = () => {
+    throw new Error("Storage temporarily unreadable");
+  };
+
+  if (source === "localStorage") {
+    vi.spyOn(window, "localStorage", "get").mockImplementationOnce(failRead);
+  } else {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementationOnce(failRead);
+  }
+}
+
 describe("draftStore", () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -46,6 +58,25 @@ describe("draftStore", () => {
     expect(window.localStorage.getItem(browserDraftStorageKey)).toBeNull();
   });
 
+  it("does not create a draft just because the app hydrated or remounted", async () => {
+    const { useDraftStore } = await loadDraftStore();
+    expect(useDraftStore.getState().readDraftBootstrap().restored).toBe(false);
+    expect(useDraftStore.getState().readDraftBootstrap().restored).toBe(false);
+    expect(localStorage.getItem(browserDraftStorageKey)).toBeNull();
+  });
+
+  it("preserves the original bytes of a readable legacy draft until an edit", async () => {
+    const draft = cloneInitialState();
+    draft.project.project_name = "Saved in an earlier release";
+    const legacy = JSON.stringify(draft, null, 2);
+    localStorage.setItem(browserDraftStorageKey, legacy);
+    const { useDraftStore } = await loadDraftStore();
+    expect(useDraftStore.getState().readDraftBootstrap().restored).toBe(true);
+    expect(localStorage.getItem(browserDraftStorageKey)).toBe(legacy);
+    useDraftStore.getState().updateDraftField("project.project_name", "First edit");
+    expect(localStorage.getItem(browserDraftStorageKey)).toContain("First edit");
+  });
+
   it("restores a previously saved browser draft", async () => {
     const restoredDraft = cloneInitialState();
     restoredDraft.project.project_name = "Recovered draft";
@@ -63,6 +94,77 @@ describe("draftStore", () => {
     expect(bootstrap.warningMessage).toBeNull();
     expect(bootstrap.form.project.project_name).toBe("Recovered draft");
     expect(useDraftStore.getState().draft.project.project_name).toBe("Recovered draft");
+  });
+
+  it("saves and restores an invalid edit even if its filtered weights match the baseline", async () => {
+    const { useDraftStore } = await loadDraftStore();
+    useDraftStore.getState().updateDraftField("setup.traffic_split", "50,0,50");
+    expect(useDraftStore.getState().isDirty).toBe(true);
+    const bootstrap = useDraftStore.getState().readDraftBootstrap();
+    expect(bootstrap.restored).toBe(true);
+    expect(bootstrap.form.setup.traffic_split).toBe("50,0,50");
+  });
+
+  it.each(["localStorage", "getItem"] as const)("keeps the stored draft when %s throws during module load", async (source) => {
+    const draft = cloneInitialState();
+    draft.project.project_name = "Draft saved before reload";
+    const stored = JSON.stringify(buildDraftTransferFile(draft));
+    window.localStorage.setItem(browserDraftStorageKey, stored);
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    const removeItemSpy = vi.spyOn(Storage.prototype, "removeItem");
+    failNextDraftStorageRead(source);
+
+    const { useDraftStore } = await loadDraftStore();
+
+    expect(useDraftStore.getState().draftStorageMessage).toContain("Storage temporarily unreadable");
+    useDraftStore.getState().updateDraftField("project.project_name", "Temporary edit");
+
+    expect(useDraftStore.getState().draft.project.project_name).toBe("Temporary edit");
+    expect(useDraftStore.getState().isDirty).toBe(true);
+    expect(window.localStorage.getItem(browserDraftStorageKey)).toBe(stored);
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(removeItemSpy).not.toHaveBeenCalled();
+    expect(useDraftStore.getState().draftStorageMessage).toContain("Changes are only kept in this tab");
+
+    const restored = useDraftStore.getState().readDraftBootstrap();
+    expect(restored.restored).toBe(true);
+    expect(useDraftStore.getState().draft.project.project_name).toBe("Draft saved before reload");
+    expect(useDraftStore.getState().draftStorageWarning).toBeNull();
+    useDraftStore.getState().updateDraftField("project.project_name", "Saved after recovery");
+    expect(window.localStorage.getItem(browserDraftStorageKey)).toContain("Saved after recovery");
+  });
+
+  it.each(["localStorage", "getItem"] as const)("keeps the stored draft when %s throws during hydration", async (source) => {
+    const { useDraftStore } = await loadDraftStore();
+    const draft = cloneInitialState();
+    draft.project.project_name = "Draft saved before hydration";
+    const stored = JSON.stringify(buildDraftTransferFile(draft));
+    window.localStorage.setItem(browserDraftStorageKey, stored);
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    const removeItemSpy = vi.spyOn(Storage.prototype, "removeItem");
+    failNextDraftStorageRead(source);
+
+    const failed = useDraftStore.getState().readDraftBootstrap();
+
+    expect(failed.restored).toBe(false);
+    expect(failed.warningLevel).toBe("unavailable");
+    expect(failed.warningMessage).toContain("Storage temporarily unreadable");
+    useDraftStore.getState().clearDraftStorageWarning();
+    const replacement = cloneInitialState();
+    replacement.project.project_name = "Replacement in memory";
+    useDraftStore.getState().replaceDraft(replacement);
+    expect(useDraftStore.getState().draft.project.project_name).toBe("Replacement in memory");
+    expect(window.localStorage.getItem(browserDraftStorageKey)).toBe(stored);
+
+    useDraftStore.getState().resetDraft();
+    expect(useDraftStore.getState().draft.project.project_name).toBe("Checkout redesign");
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(removeItemSpy).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(browserDraftStorageKey)).toBe(stored);
+    const restored = useDraftStore.getState().readDraftBootstrap();
+    expect(restored.restored).toBe(true);
+    expect(useDraftStore.getState().draft.project.project_name).toBe("Draft saved before hydration");
+    expect(useDraftStore.getState().draftStorageWarning).toBeNull();
   });
 
   it.each([
@@ -96,6 +198,51 @@ describe("draftStore", () => {
     expect(useDraftStore.getState().draftStorageMessage).toContain(
       "Stored browser draft could not be restored:"
     );
+    useDraftStore.getState().readDraftBootstrap();
+    expect(useDraftStore.getState().draftStorageWarning).toBe("cleared");
+
+    useDraftStore.getState().updateDraftField("project.project_name", "Saved after corrupt draft");
+    expect(window.localStorage.getItem(browserDraftStorageKey)).toContain("Saved after corrupt draft");
+  });
+
+  it("protects a readable JSON document that this version cannot import", async () => {
+    const stored = JSON.stringify({ schema_version: 2, payload: { project: { project_name: "Older work" } } });
+    localStorage.setItem(browserDraftStorageKey, stored);
+    const { useDraftStore } = await loadDraftStore();
+    const bootstrap = useDraftStore.getState().readDraftBootstrap();
+    expect(bootstrap.restored).toBe(false);
+    expect(bootstrap.warningLevel).toBe("unavailable");
+    useDraftStore.getState().clearDraftStorageWarning();
+    useDraftStore.getState().updateDraftField("project.project_name", "Current work");
+    expect(localStorage.getItem(browserDraftStorageKey)).toBe(stored);
+  });
+
+  it("does not downgrade a newer browser draft with familiar payload sections", async () => {
+    const stored = JSON.stringify({
+      ...buildDraftTransferFile(cloneInitialState()),
+      schema_version: 2,
+      extra: { notes: "Only supported by a newer release" }
+    });
+    localStorage.setItem(browserDraftStorageKey, stored);
+    const { useDraftStore } = await loadDraftStore();
+    const bootstrap = useDraftStore.getState().readDraftBootstrap();
+    useDraftStore.getState().clearDraftStorageWarning();
+    useDraftStore.getState().updateDraftField("project.project_name", "Work in this tab");
+    expect(localStorage.getItem(browserDraftStorageKey)).toBe(stored);
+    expect(bootstrap.restored).toBe(false);
+    expect(bootstrap.warningLevel).toBe("unavailable");
+  });
+
+  it("detects a silently discarded draft write and clears the warning after a confirmed edit", async () => {
+    const { useDraftStore } = await loadDraftStore();
+    useDraftStore.getState().updateDraftField("project.project_name", "Last confirmed edit");
+    vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => undefined);
+    useDraftStore.getState().updateDraftField("project.project_name", "Missing edit");
+    expect(useDraftStore.getState().draftStorageWarning).toBeTruthy();
+    expect(localStorage.getItem(browserDraftStorageKey)).toContain("Last confirmed edit");
+    useDraftStore.getState().updateDraftField("project.project_name", "Retry saved");
+    expect(localStorage.getItem(browserDraftStorageKey)).toContain("Retry saved");
+    expect(useDraftStore.getState().draftStorageWarning).toBeNull();
   });
 
   it("surfaces quota warnings and clears them after a later successful autosave", async () => {

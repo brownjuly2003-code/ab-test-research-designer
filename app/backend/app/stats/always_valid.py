@@ -44,7 +44,7 @@ Caveats (honest, mirroring the rest of this stdlib-only stats layer):
   anytime type-I control empirically by Monte-Carlo.
 """
 
-from math import exp, log, sqrt
+from math import exp, hypot, isfinite, log, log1p, sqrt
 from typing import Any
 
 
@@ -55,6 +55,13 @@ def _validate(effect: float, variance: float, mixture_variance: float) -> None:
         raise ValueError("mixture_variance (tau^2) must be positive")
     # effect is unconstrained (any real difference, including exactly 0).
     _ = effect
+
+
+def _log_mixture_penalty(variance: float, mixture_variance: float) -> float:
+    ratio = mixture_variance / variance
+    if isfinite(ratio):
+        return 0.5 * log1p(ratio)
+    return 0.5 * (log(mixture_variance) - log(variance))
 
 
 def msprt_log_likelihood_ratio(
@@ -68,11 +75,11 @@ def msprt_log_likelihood_ratio(
     ``V = Var(theta_hat)``, ``mixture_variance`` is ``tau^2``.
     """
     _validate(effect, variance, mixture_variance)
-    v_plus_tau = variance + mixture_variance
-    # ln(Lambda) = 0.5*ln(V/(V+tau^2)) + tau^2*effect^2 / (2*V*(V+tau^2))
-    return -0.5 * log(v_plus_tau / variance) + (
-        mixture_variance * effect**2 / (2.0 * variance * v_plus_tau)
-    )
+    # The exponent is half the squared effect in units of sqrt(V + V²/tau²).
+    tau = sqrt(mixture_variance)
+    scale = hypot(sqrt(variance), variance / tau)
+    standardized = effect / scale if isfinite(scale) else (effect / variance) * tau
+    return (0.5 * standardized) * standardized - _log_mixture_penalty(variance, mixture_variance)
 
 
 def always_valid_p_value(
@@ -106,11 +113,16 @@ def confidence_sequence(
     _validate(effect, variance, mixture_variance)
     if not 0 < alpha < 1:
         raise ValueError("alpha must be between 0 and 1")
-    v_plus_tau = variance + mixture_variance
-    radius = sqrt(
-        (2.0 * variance * v_plus_tau / mixture_variance)
-        * (log(1.0 / alpha) + 0.5 * log(v_plus_tau / variance))
-    )
+    critical = sqrt(2 * (_log_mixture_penalty(variance, mixture_variance) - log(alpha)))
+    sigma = sqrt(variance)
+    tau = sqrt(mixture_variance)
+    width = critical * sigma
+    radius = hypot(width, (width / tau) * sigma)
+    if not isfinite(radius):
+        # An overflowing radius can still leave one finite endpoint after subtraction.
+        half_width = width * 0.5
+        half_radius = hypot(half_width, (half_width / tau) * sigma)
+        return 2 * (effect * 0.5 - half_radius), 2 * (effect * 0.5 + half_radius)
     return effect - radius, effect + radius
 
 

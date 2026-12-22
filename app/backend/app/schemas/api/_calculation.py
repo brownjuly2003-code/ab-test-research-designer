@@ -10,8 +10,8 @@ from app.backend.app.constants import (
 )
 from app.backend.app.i18n import translate
 from app.backend.app.schemas.api._experiment import (
-    PLANNED_TESTS_BY_METRIC_TYPE,
     _validate_cluster_params,
+    _validate_planned_test,
 )
 from app.backend.app.stats.sequential import (
     MAX_SEQUENTIAL_LOOKS,
@@ -113,12 +113,7 @@ class CalculationRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_planned_test(self) -> "CalculationRequest":
-        if self.planned_test is not None and self.planned_test not in PLANNED_TESTS_BY_METRIC_TYPE.get(
-            self.metric_type, set()
-        ):
-            raise ValueError(translate("errors.schemas.planned_test_metric_mismatch"))
-        if self.planned_test == "tost" and self.equivalence_margin_pct is None:
-            raise ValueError(translate("errors.schemas.tost_margin_required"))
+        _validate_planned_test(self.metric_type, self.planned_test, self.equivalence_margin_pct)
         return self
 
     @model_validator(mode="after")
@@ -150,16 +145,27 @@ class CalculationRequest(BaseModel):
 class SensitivityRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    metric_type: Literal["binary", "continuous", "ratio"]
-    baseline_rate: float | None = None
+    metric_type: Literal["binary", "continuous", "ratio", "count"]
+    baseline_rate: float | None = Field(default=None, description="Binary conversion in percent, or count events per exposure.")
     baseline_mean: float | None = None
     std_dev: float | None = None
+    exposure_per_user: float | None = Field(default=None, gt=0)
+    planned_test: str | None = Field(default=None, description="The design's sizing test. Omit for the metric's default.")
+    equivalence_margin_pct: float | None = Field(default=None, gt=0)
+    randomization_unit: str | None = None
+    avg_cluster_size: float | None = None
+    icc: float | None = None
+    holdout_fraction: float | None = Field(default=None, ge=0, lt=1)
+    mutually_exclusive_experiments: int | None = Field(default=None, ge=1, le=100)
     variants: int = Field(ge=2, le=MAX_SUPPORTED_VARIANTS, default=2)
     alpha: float = Field(gt=0, lt=1, default=0.05)
     daily_traffic: float = Field(gt=0, default=1000.0)
     audience_share: float = Field(gt=0, le=1, default=1.0)
     traffic_split: list[float] | None = None
-    mde_values: list[float] = Field(default_factory=lambda: [0.1, 0.5, 1.0, 2.0, 5.0], min_length=1)
+    mde_values: list[float] = Field(
+        default_factory=lambda: [0.1, 0.5, 1.0, 2.0, 5.0], min_length=1,
+        description="Relative percent for binary and count metrics, absolute units for continuous and ratio metrics.",
+    )
     power_values: list[float] = Field(default_factory=lambda: [0.7, 0.8, 0.9, 0.95], min_length=1)
 
     @model_validator(mode="after")
@@ -167,6 +173,8 @@ class SensitivityRequest(BaseModel):
         if self.metric_type == "binary":
             if self.baseline_rate is None or not 0 < self.baseline_rate < 100:
                 raise ValueError(translate("errors.schemas.baseline_rate_range"))
+        if self.metric_type == "count" and (self.baseline_rate is None or self.baseline_rate <= 0):
+            raise ValueError(translate("errors.schemas.count_baseline_positive"))
         if self.metric_type == "continuous":
             if self.baseline_mean is None or self.baseline_mean <= 0:
                 raise ValueError(translate("errors.schemas.baseline_mean_positive"))
@@ -184,6 +192,8 @@ class SensitivityRequest(BaseModel):
             raise ValueError(translate("errors.schemas.mde_values_positive"))
         if any(value <= 0 or value >= 1 for value in self.power_values):
             raise ValueError(translate("errors.schemas.power_values_range"))
+        _validate_planned_test(self.metric_type, self.planned_test, self.equivalence_margin_pct)
+        _validate_cluster_params(self.avg_cluster_size, self.icc)
         return self
 
     @model_validator(mode="after")
@@ -227,13 +237,15 @@ class SrmCheckRequest(BaseModel):
         # handles it. Only an all-zero vector (no data) is rejected here.
         if sum(self.observed_counts) <= 0:
             raise ValueError(translate("errors.schemas.observed_counts_positive_sum"))
-        if any(fraction < 0 for fraction in self.expected_fractions):
-            raise ValueError(translate("errors.schemas.expected_fractions_non_negative"))
+        if any(fraction <= 0 for fraction in self.expected_fractions):
+            raise ValueError(translate("errors.schemas.expected_fractions_positive"))
         total_fraction = sum(self.expected_fractions)
-        if abs(total_fraction - 1.0) > 0.01:
+        if not 0.99 <= total_fraction <= 1.01:
             raise ValueError(
                 translate("errors.schemas.expected_fractions_sum", {"total": f"{total_fraction:.4f}"})
             )
+        # Rounded inputs (e.g. three shares of 0.333) still allocate the entire sample.
+        self.expected_fractions = [fraction / total_fraction for fraction in self.expected_fractions]
         return self
 
 
@@ -448,6 +460,8 @@ class CalculationResponse(BaseModel):
     clusters_per_variant: int | None = None
     bayesian_sample_size_per_variant: int | None = None
     bayesian_credibility: float | None = None
+    # Credible interval half-width in the request's units (pp for binary metrics).
+    bayesian_desired_precision: float | None = None
     bayesian_note: str | None = None
     sequential_boundaries: list[dict[str, Any]] | None = None
     sequential_inflation_factor: float | None = None

@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 import Tooltip from "./Tooltip";
 import styles from "./SliderInput.module.css";
 
@@ -11,7 +13,7 @@ type SliderInputProps = {
   step: number;
   onChange: (value: number) => void;
   onBlur?: () => void;
-  ariaInvalid?: boolean;
+  errorId?: string;
   unit?: string;
   formatValue?: (value: number) => string;
 };
@@ -26,11 +28,13 @@ export default function SliderInput({
   step,
   onChange,
   onBlur,
-  ariaInvalid,
+  errorId,
   unit,
   formatValue
 }: SliderInputProps) {
-  const displayValue = formatValue ? formatValue(value) : `${String(value)}${unit ? unit : ""}`;
+  const [cleared, setCleared] = useState(false);
+  const numberValue = cleared && value === 0 ? "" : value;
+  const format = formatValue ?? ((number: number) => `${number}${unit ?? ""}`);
   const labelId = `${id}-label`;
 
   return (
@@ -40,7 +44,7 @@ export default function SliderInput({
           <span>{label}</span>
           {helpText ? <Tooltip content={helpText} /> : null}
         </label>
-        <span className={styles["slider-input-value"]}>{displayValue}</span>
+        <span className={styles["slider-input-value"]}>{numberValue === "" ? "" : format(numberValue)}</span>
       </div>
       <div className={styles["slider-input-controls"]}>
         <input
@@ -50,12 +54,13 @@ export default function SliderInput({
           max={max}
           step={step}
           value={value}
-          aria-invalid={ariaInvalid ? "true" : undefined}
+          ref={(range) => {
+            // The browser snaps the thumb to its range and step when the numeric entry is finer.
+            if (range) range.setAttribute("aria-valuetext", format(range.valueAsNumber));
+          }}
+          aria-invalid={errorId ? "true" : undefined}
+          aria-describedby={errorId}
           aria-labelledby={labelId}
-          aria-valuemin={min}
-          aria-valuemax={max}
-          aria-valuenow={value}
-          aria-valuetext={displayValue}
           aria-label={`${label} slider`}
           onChange={(event) => onChange(Number(event.target.value))}
           onBlur={onBlur}
@@ -63,18 +68,14 @@ export default function SliderInput({
         <input
           id={id}
           type="number"
-          min={min}
-          max={max}
-          step={step}
-          value={value}
-          aria-invalid={ariaInvalid ? "true" : undefined}
+          step="any"
+          value={numberValue}
+          aria-invalid={errorId ? "true" : undefined}
+          aria-describedby={errorId}
           onChange={(event) => {
-            const rawValue = event.target.value;
-            const parsedValue = rawValue === "" ? Number.NaN : Number(rawValue);
-            const nextValue = Number.isFinite(parsedValue)
-              ? Math.min(max, Math.max(min, parsedValue))
-              : min;
-            onChange(nextValue);
+            const raw = event.currentTarget.value;
+            setCleared(raw === "");
+            onChange(Number(raw));
           }}
           onBlur={onBlur}
           className={styles["slider-number-input"]}

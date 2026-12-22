@@ -1,11 +1,11 @@
 """Shared helpers for post-hoc results analyzers."""
 from __future__ import annotations
 
-import math
+from decimal import Decimal
 from statistics import NormalDist
 
 from app.backend.app.i18n import translate
-from app.backend.app.schemas.api import ObservedResultsContinuous, ResultsResponse
+from app.backend.app.schemas.api import ResultsResponse
 
 _STANDARD_NORMAL = NormalDist()
 
@@ -18,11 +18,51 @@ def _format_alpha(alpha: float) -> str:
     return f"{alpha:.3f}" if round(alpha, 3) == alpha else str(alpha)
 
 
+def _confidence_percent(alpha: float, *, keep_decimal: bool = False) -> str:
+    tail_percent = Decimal(str(alpha)) * 100
+    confidence = 100 - tail_percent
+    if 100 - confidence != tail_percent:
+        return f"(100 − {tail_percent.normalize():g})"
+    if keep_decimal and confidence == confidence.to_integral_value():
+        return f"{confidence:.1f}"
+    return format(confidence.normalize(), "f")
+
+
+def _format_observed_value(value: float, *, signed: bool = False, places: int = 4) -> str:
+    if value and not round(value, places):
+        return f"{value:+}" if signed else str(value)
+    return f"{value:+.{places}f}" if signed else f"{value:.{places}f}"
+
+
+def _format_observed_pair(control: float, treatment: float, *, places: int = 4) -> tuple[str, str]:
+    labels = _format_observed_value(control, places=places), _format_observed_value(treatment, places=places)
+    if control != treatment and labels[0] == labels[1]:
+        return str(control), str(treatment)
+    return labels
+
+
+def _format_compared_value(value: float, reference: int) -> str:
+    """Keep nonzero values visible and distinguish either side of the reference."""
+    decimals = 4
+    compact = f"{value:.{decimals}f}"
+    if value != 0 and float(compact) == 0:
+        return f"{value:.4g}"
+    while value != reference and float(compact) == reference:
+        decimals += 1
+        compact = f"{value:.{decimals}f}"
+    return compact
+
+
+def _reported_interval_bound(value: float, places: int) -> float:
+    """Keep a nonzero endpoint on its side of the null when rounding the report."""
+    return round(value, places) or value
+
+
 def _format_p_value_at_alpha(p_value: float, alpha: float) -> str:
     """Keep the displayed p-value on the same side of alpha as the computed value."""
     if p_value == 0:
-        # A positive tail may underflow. Use the reporting threshold from the result card.
-        return "< 0.001"
+        # A positive tail may underflow. Its displayed bound must still imply p < alpha.
+        return f"< {min(alpha, 0.001)}"
     compact = f"{p_value:.6g}"
     rounded = float(compact)
     if min(p_value, rounded) <= alpha <= max(p_value, rounded):
@@ -31,20 +71,7 @@ def _format_p_value_at_alpha(p_value: float, alpha: float) -> str:
 
 
 def _relative_change_pct(effect: float, control: float) -> float | None:
-    return round(effect / control * 100, 2) if control != 0 else None
-
-
-def _welch_df(obs: ObservedResultsContinuous) -> float:
-    control_term = (obs.control_std**2) / obs.control_n
-    treatment_term = (obs.treatment_std**2) / obs.treatment_n
-    denominator = 0.0
-    if obs.control_n > 1:
-        denominator += (control_term**2) / (obs.control_n - 1)
-    if obs.treatment_n > 1:
-        denominator += (treatment_term**2) / (obs.treatment_n - 1)
-    if denominator == 0:
-        return math.inf
-    return ((control_term + treatment_term) ** 2) / denominator
+    return effect / control * 100 if control != 0 else None
 
 
 def _significance_text(is_significant: bool) -> str:
@@ -56,7 +83,7 @@ def _significance_text(is_significant: bool) -> str:
 
 
 def _verdict(is_significant: bool, effect: float, alpha: float) -> str:
-    alpha_str = f"{alpha:.3f}"
+    alpha_str = _format_alpha(alpha)
     if not is_significant:
         return translate("results.verdict.no_difference", {"alpha": alpha_str})
     if effect > 0:
@@ -84,7 +111,7 @@ def _degenerate_response(
         treatment_rate=treatment_rate,
         ci_lower=ci_lower,
         ci_upper=ci_upper,
-        ci_level=round(ci_level, 4),
+        ci_level=ci_level,
         p_value=1.0,
         test_statistic=0.0,
         is_significant=False,

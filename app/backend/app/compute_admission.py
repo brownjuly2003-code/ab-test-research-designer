@@ -102,7 +102,7 @@ def estimate_results_cost(request: ResultsRequest) -> CostEstimate:
         n_t = len(request.ranked.treatment_values)
         n_total = n_c + n_t
         if metric == "mann_whitney":
-            # Hodges–Lehmann materialises pairwise differences: O(n_c * n_t).
+            # The Hodges–Lehmann estimate merges rows of pairwise differences.
             cost = max(3, ceil((n_c * n_t) / 50_000))
             resamples = 0
         elif metric == "trimmed_t":

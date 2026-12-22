@@ -61,7 +61,7 @@ describe("Arabic RTL accessibility", () => {
     try {
       await flushEffects();
 
-      const languageSelect = view.container.querySelector('[aria-label="Language preference"]');
+      const languageSelect = view.container.querySelector('[aria-label="اختيار اللغة"]');
       expect(languageSelect).not.toBeNull();
       expect(languageSelect?.tagName).toBe("SELECT");
 

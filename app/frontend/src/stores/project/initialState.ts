@@ -6,6 +6,14 @@ import {
   type ProjectStoreValues
 } from "./types";
 
+export const initialProjectComparison = {
+  projectComparison: null,
+  projectMultiComparison: null,
+  projectComparisonError: "",
+  loadingProjectComparison: false,
+  comparingProjectId: null
+};
+
 export function createInitialProjectValues(): ProjectStoreValues {
   const baseState: Omit<
     ProjectStoreValues,
@@ -13,7 +21,7 @@ export function createInitialProjectValues(): ProjectStoreValues {
     | "activeSavedProjects"
     | "archivedProjects"
     | "hasUnsavedChanges"
-    | "selectedHistoryRun"
+    | "selectedHistoryRunId"
     | "canMutateBackend"
     | "isReadOnlySession"
     | "canUseCompute"
@@ -26,11 +34,16 @@ export function createInitialProjectValues(): ProjectStoreValues {
     restoringProjectId: null,
     isSavingProject: false,
     importingWorkspace: false,
+    workspaceImportSubmitted: false,
+    workspaceRetry: null,
     exportingWorkspace: false,
     backendHealth: null,
     backendDiagnostics: null,
+    writeSession: null,
     healthError: "",
     diagnosticsError: "",
+    healthRetry: null,
+    diagnosticsRetry: null,
     projectError: "",
     savedProjects: [],
     activeProjectId: null,
@@ -40,6 +53,7 @@ export function createInitialProjectValues(): ProjectStoreValues {
       savedSerializedForm: null
     },
     projectHistory: null,
+    demoSnapshotRetry: null,
     projectHistoryError: "",
     loadingProjectHistory: false,
     projectHistoryWindow: initialProjectHistoryWindow,
@@ -47,12 +61,8 @@ export function createInitialProjectValues(): ProjectStoreValues {
     projectRevisionsError: "",
     loadingProjectRevisions: false,
     projectRevisionWindow: initialProjectRevisionWindow,
-    selectedHistoryRunId: null,
-    projectComparison: null,
-    projectMultiComparison: null,
-    projectComparisonError: "",
-    loadingProjectComparison: false,
-    comparingProjectId: null,
+    selectedHistoryRun: null,
+    ...initialProjectComparison,
     apiTokenDraft: "",
     apiTokenConfigured: hasApiSessionToken(),
     apiTokenStatus: ""

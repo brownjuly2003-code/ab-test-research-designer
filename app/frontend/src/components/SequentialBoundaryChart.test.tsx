@@ -13,10 +13,12 @@ vi.mock("recharts", async () => {
   };
 });
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act } from "react";
+import { describe, expect, it, vi } from "vitest";
 import { axe } from "vitest-axe";
 import * as matchers from "vitest-axe/matchers";
 
+import i18n from "../i18n";
 import { flushEffects, renderIntoDocument } from "../test/dom";
 import SequentialBoundaryChart from "./SequentialBoundaryChart";
 
@@ -34,13 +36,6 @@ const boundaries = [
 ];
 
 describe("SequentialBoundaryChart", () => {
-  beforeEach(() => {
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
   it("renders four sequential looks on the x-axis", async () => {
     const view = await renderIntoDocument(<SequentialBoundaryChart boundaries={boundaries} />);
 
@@ -50,6 +45,19 @@ describe("SequentialBoundaryChart", () => {
       expect(view.container.querySelectorAll(".recharts-cartesian-axis-tick").length).toBeGreaterThanOrEqual(4);
     } finally {
       await view.unmount();
+    }
+  });
+
+  it("translates the chart name in place with the saved number of looks", async () => {
+    const view = await renderIntoDocument(<SequentialBoundaryChart boundaries={boundaries.slice(0, 2)} />);
+    try {
+      const chart = view.container.querySelector('[role="img"]');
+      expect(chart?.getAttribute("aria-label")).toContain("boundaries across 2 looks");
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      expect(chart?.getAttribute("aria-label")).toContain("2 этапа");
+    } finally {
+      await view.unmount();
+      await i18n.changeLanguage("en");
     }
   });
 

@@ -323,6 +323,8 @@ def holdout_aggregate_sql() -> str:
 
 def stratified_aggregate_sql() -> str:
     """Per-(stratum, variation) treated rollup with shared population rules."""
+    # The first exposure already fixes one arm per user. Grouping that projection
+    # lets SQLite index cuser instead of rescanning a variation for each stratum member.
     return f"""
                 WITH
                 {arm_resolution_ctes(ARM_PREDICATE_TREATED)},
@@ -332,15 +334,17 @@ def stratified_aggregate_sql() -> str:
                 user_values AS (
                     SELECT
                         sr.stratum AS stratum,
-                        arm.variation_index AS variation_index,
-                        arm.cuser AS cuser,
+                        a.variation_index AS variation_index,
+                        a.cuser AS cuser,
                         COALESCE(cpu.user_value, 0) AS user_value,
                         CASE WHEN cpu.cuser IS NOT NULL THEN 1 ELSE 0 END AS converted
-                    FROM arm
-                    JOIN strata_resolved sr ON sr.cuser = arm.cuser
-                    LEFT JOIN conv_per_user cpu ON cpu.cuser = arm.cuser
-                    LEFT JOIN excluded ex ON ex.cuser = arm.cuser
-                    LEFT JOIN spike sp ON sp.cuser = arm.cuser
+                    FROM (
+                        SELECT cuser, variation_index FROM arm GROUP BY cuser, variation_index
+                    ) a
+                    JOIN strata_resolved sr ON sr.cuser = a.cuser
+                    LEFT JOIN conv_per_user cpu ON cpu.cuser = a.cuser
+                    LEFT JOIN excluded ex ON ex.cuser = a.cuser
+                    LEFT JOIN spike sp ON sp.cuser = a.cuser
                     WHERE ex.cuser IS NULL AND sp.cuser IS NULL
                 ),
                 cell_means AS (
@@ -376,17 +380,21 @@ def event_timing_pairs_sql() -> str:
     Uses first-exposure timing anchor and the same exclusion filters as primary.
     Counts are over conversion *events* (multiple rows per user possible).
     """
+    # CROSS JOIN keeps events in the outer loop on SQLite. Look up each event's
+    # first exposure by the grouped canonical user, including repeated timestamps.
     return f"""
                 WITH
                 {arm_resolution_ctes(ARM_PREDICATE_TREATED)},
                 {metric_conversion_ctes()},
                 {exclusion_ctes()}
-                SELECT arm.exposure_at AS exposure_at, cr.conversion_at AS conversion_at
-                FROM arm
-                JOIN conv_resolved cr ON cr.cuser = arm.cuser
-                LEFT JOIN excluded ex ON ex.cuser = arm.cuser
-                LEFT JOIN spike sp ON sp.cuser = arm.cuser
-                WHERE ex.cuser IS NULL AND sp.cuser IS NULL
+                SELECT a.exposure_at AS exposure_at, cr.conversion_at AS conversion_at
+                FROM conv_resolved cr
+                CROSS JOIN (
+                    SELECT cuser, exposure_at FROM arm GROUP BY cuser, exposure_at
+                ) a
+                LEFT JOIN excluded ex ON ex.cuser = a.cuser
+                LEFT JOIN spike sp ON sp.cuser = a.cuser
+                WHERE cr.cuser = a.cuser AND ex.cuser IS NULL AND sp.cuser IS NULL
     """
 
 

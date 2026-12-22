@@ -10,6 +10,8 @@ non-zero differences tied); and the service + HTTP layer (rounding, localization
 paired input, 422 on a malformed one — length mismatch, non-binary McNemar values).
 """
 
+import math
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -55,6 +57,42 @@ def test_paired_t_with_ties_data_matches_scipy() -> None:
     assert result["p_value"] == pytest.approx(0.0067235157631, abs=1e-9)
     assert result["ci_lower"] == pytest.approx(0.4951371349, abs=1e-7)
     assert result["ci_upper"] == pytest.approx(2.3048628651, abs=1e-7)
+
+
+@pytest.mark.parametrize("unit", [1e-200, 1e180, math.ulp(0.0)])
+def test_paired_t_survives_a_change_of_units(unit) -> None:
+    result = paired_t_test([0.0] * 4, [x * unit for x in (1, 2, 3, 4)])
+    assert result is not None
+    assert result["test_statistic"] == pytest.approx(math.sqrt(15), rel=1e-14)
+    assert result["effect_size"] == pytest.approx(math.sqrt(15) / 2, rel=1e-14)
+    assert result["p_value"] == pytest.approx(0.030466291662170977, rel=1e-7)
+    assert result["mean_difference"] == 2.5 * unit
+    assert result["ci_lower"] == pytest.approx(0.445739743 * unit, rel=1e-8, abs=0)
+    assert result["ci_upper"] == pytest.approx(4.554260257 * unit, rel=1e-8, abs=0)
+
+
+def test_paired_t_interval_at_its_p_value_for_500_pairs() -> None:
+    n = 500
+    shift = 2.1 / math.sqrt(n)
+    control = [0.0] * n
+    treatment = [shift + 1, shift - 1] * (n // 2)
+    result = paired_t_test(control, treatment)
+    assert result is not None
+    p = result["p_value"]
+    for alpha in (math.nextafter(p, 0), p, math.nextafter(p, 1)):
+        result = paired_t_test(control, treatment, alpha)
+        assert result is not None
+        assert (result["ci_lower"] > 0) == (p < alpha)
+        assert (result["ci_lower"] < 0) == (p > alpha)
+
+
+def test_paired_t_preserves_variation_below_the_rounded_difference() -> None:
+    result = paired_t_test([0, 1, 2, 3], [1e16] * 4)
+    assert result is not None
+    # Subtracting each control from the constant treatment preserves the control variance.
+    assert result["test_statistic"] == pytest.approx((1e16 - 1.5) / math.sqrt(5 / 12), rel=1e-14)
+    # The true upper bound is about 1e16 + 0.554, which rounds to 1e16.
+    assert result["ci_upper"] == 1e16
 
 
 def test_paired_t_degenerate_returns_none() -> None:
@@ -104,6 +142,28 @@ def test_wilcoxon_degenerate_returns_none() -> None:
     assert wilcoxon_signed_rank_test([1, 1, 1], [1, 1, 1]) is None
     # Only one non-zero difference: fewer than two ranks to sign.
     assert wilcoxon_signed_rank_test([1, 1], [1, 2]) is None
+
+
+def test_balanced_signed_ranks_are_at_the_center_of_the_null() -> None:
+    result = wilcoxon_signed_rank_test([0] * 4, [1, -1, 2, -2])
+    assert result is not None
+    assert result["w_plus"] == result["w_minus"] == 5
+    assert result["z_value"] == 0
+    assert result["p_value"] == 1
+
+
+def test_walsh_averages_at_large_magnitudes_remain_finite() -> None:
+    result = wilcoxon_signed_rank_test([0] * 4, [1e308] * 4)
+    assert result is not None
+    assert result["pseudomedian"] == result["ci_lower"] == result["ci_upper"] == 1e308
+
+
+def test_signed_ranks_distinguish_differences_less_than_one_float_apart() -> None:
+    # 2**53 + 1 and 2**53 would tie if each difference were rounded before ranking.
+    base = float(2**53)
+    result = wilcoxon_signed_rank_test([-1, 0], [base, -base])
+    assert result is not None
+    assert (result["w_plus"], result["w_minus"]) == (2, 1)
 
 
 # --- McNemar ---------------------------------------------------------------------------------
@@ -171,17 +231,17 @@ def test_mcnemar_exact_threshold_boundary() -> None:
 # --- service layer ---------------------------------------------------------------------------
 
 
-def test_service_paired_t_rounds_and_sets_verdict() -> None:
+def test_service_paired_t_preserves_estimates_and_sets_verdict() -> None:
     response = analyze_paired_results(
         PairedResultsRequest(test_type="paired_t", control_values=BEFORE, treatment_values=AFTER)
     )
     assert response.test_type == "paired_t"
     assert response.n_pairs == 10
     assert response.effect == 1.7
-    assert response.test_statistic == 5.6667  # rounded to 4 dp
-    assert response.p_value == 0.000307  # rounded to 6 dp
+    assert response.test_statistic == pytest.approx(17 / 3, rel=1e-14)
+    assert response.p_value == pytest.approx(0.0003070219963, rel=1e-8, abs=0)
     assert response.is_significant is True
-    assert response.effect_size == 1.792
+    assert response.effect_size == pytest.approx(17 / (3 * math.sqrt(10)), rel=1e-14)
     assert "Cohen's dz" in response.interpretation
 
 
@@ -218,6 +278,29 @@ def test_service_degenerate_paired_t_raises() -> None:
 # --- HTTP endpoint ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("method", ["paired_t", "wilcoxon"])
+def test_endpoint_preserves_small_paired_effects(method) -> None:
+    response = TestClient(create_app()).post("/api/v1/results/paired", json={
+        "test_type": method, "control_values": [0] * 4, "treatment_values": [1e-8, 2e-8, 3e-8, 4e-8],
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["effect"] == pytest.approx(2.5e-8, rel=1e-14, abs=0)
+    assert body["ci_lower"] <= body["effect"] <= body["ci_upper"]
+    displayed = body["interpretation"].split(" with ")[0].split()[-1]
+    assert float(displayed) == pytest.approx(body["effect"], rel=1e-4, abs=0)
+
+
+@pytest.mark.parametrize("method", ["paired_t", "wilcoxon"])
+def test_unrepresentable_paired_interval_returns_400(method) -> None:
+    # Actual differences span ±2e308 and the requested interval cannot fit in a JSON float.
+    client = TestClient(create_app(), raise_server_exceptions=False)
+    response = client.post("/api/v1/results/paired", json={
+        "test_type": method, "control_values": [-1e308, 1e308], "treatment_values": [1e308, -1e308],
+    })
+    assert response.status_code == 400
+
+
 def test_endpoint_paired_t_round_trip() -> None:
     client = TestClient(create_app())
     response = client.post(
@@ -227,7 +310,7 @@ def test_endpoint_paired_t_round_trip() -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["test_type"] == "paired_t"
-    assert body["p_value"] == 0.000307
+    assert body["p_value"] == pytest.approx(0.0003070219963, rel=1e-8, abs=0)
     assert body["is_significant"] is True
     assert body["ci_level"] == 0.95
 
@@ -243,6 +326,30 @@ def test_endpoint_wilcoxon_round_trip() -> None:
     assert body["test_type"] == "wilcoxon"
     assert body["n_zero_differences"] == 2
     assert body["p_value"] == pytest.approx(0.015673, abs=1e-6)
+
+
+@pytest.mark.parametrize(("method", "control", "treatment", "alpha", "p_value", "ci_percent"), [
+    ("paired_t", CTRL_TIES, TREAT_TIES, 0.0067238, 0.0067235157631, "99.32762"),
+    ("wilcoxon", CTRL_TIES, TREAT_TIES, 0.0156734, 0.0156734670, "98.43266"),
+    ("mcnemar", [0] * 10, [1] * 10, 0.0019531, 2 / 2**10, "99.80469"),
+])
+def test_paired_endpoint_reports_the_tested_threshold(method, control, treatment, alpha, p_value, ci_percent) -> None:
+    response = TestClient(create_app()).post("/api/v1/results/paired", json={
+        "test_type": method, "control_values": control, "treatment_values": treatment, "alpha": alpha,
+    })
+    assert response.status_code == 200
+    result = response.json()
+    assert result["p_value"] == pytest.approx(p_value, abs=1e-10, rel=0)
+    assert result["is_significant"] is (result["p_value"] < alpha)
+    assert f"alpha={alpha}" in result["verdict"]
+    assert result["ci_level"] == 1 - alpha
+    text_p = float(result["interpretation"].lower().split("p-value ")[1].split(";")[0].split()[0])
+    assert (text_p < alpha) == result["is_significant"]
+    if method != "mcnemar":
+        assert f"{ci_percent}% CI" in result["interpretation"]
+    if method == "paired_t":
+        assert result["ci_lower"] > 0
+        assert float(result["interpretation"].split("CI [")[1].split(",")[0]) > 0
 
 
 def test_endpoint_mcnemar_round_trip() -> None:
