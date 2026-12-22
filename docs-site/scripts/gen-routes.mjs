@@ -18,12 +18,18 @@ function apiRouteMethods(argumentsText) {
   for (const match of argumentsText.matchAll(ARGUMENT_TOKEN_RE)) {
     const [token] = match;
     if (depth === 0 && token.startsWith('methods')) {
-      const list = argumentsText.slice(match.index + token.length).match(/^\[((?:#[^\r\n]*|[^#\]])*)\]/)?.[1];
-      if (!list) return [];
+      const value = argumentsText.slice(match.index + token.length);
+      if (!value.startsWith('[')) return [];
 
-      const methods = list.replace(/#[^\r\n]*/g, '').trim().replace(/,$/, '').split(',')
-        .map((item) => item.trim().match(/^(["'])([a-z][\w-]*)\1$/i)?.[2]);
-      return methods.every(Boolean) ? methods : [];
+      // Consume each comment as a whole, including any closing brackets in it.
+      for (const part of value.matchAll(/#[^\r\n]*|\]/g)) {
+        if (part[0] !== ']') continue;
+        const list = value.slice(1, part.index).replace(/#[^\r\n]*/g, '');
+        const methods = list.trim().replace(/,$/, '').split(',')
+          .map((item) => item.trim().match(/^(["'])([a-z][\w-]*)\1$/i)?.[2]);
+        return methods.every(Boolean) ? methods : [];
+      }
+      return [];
     }
     if ('([{'.includes(token)) depth += 1;
     if (')]}'.includes(token)) depth -= 1;

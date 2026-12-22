@@ -47,9 +47,11 @@ async def example():
 @router.post('/api/simple', description="methods=['HEAD']")
 async def simple():
     pass
+
+@router.api_route('/api/unfinished', methods=['DELETE',  # ] belongs to the comment
 `);
 
-  execFileSync(process.execPath, [join(scripts, 'gen-routes.mjs')]);
+  execFileSync(process.execPath, [join(scripts, 'gen-routes.mjs')], { timeout: 10_000 });
 
   const catalogPath = join(project, 'docs-site', 'src', 'content', 'docs', 'architecture', 'routes.mdx');
   const catalog = await readFile(catalogPath, 'utf8');
