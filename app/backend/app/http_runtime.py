@@ -2,7 +2,7 @@ import hmac
 import logging
 import math
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC
 from time import perf_counter
@@ -561,6 +561,29 @@ def register_http_runtime(
     return require_auth, require_write_auth, require_admin_auth
 
 
+_MAX_VALIDATION_BODY_DEPTH = 256
+
+
+def _validation_body_too_deep(body: object) -> bool:
+    """Keep rejected JSON within the recursive error encoder's depth budget.
+
+    Some decoders accept much deeper bodies than the response encoder. Only
+    walk failed requests, using one iterator per container regardless of width.
+    """
+    stack: list[Iterator[object]] = [iter((body,))]
+    while stack:
+        try:
+            item = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        if isinstance(item, (list, dict)):
+            if len(stack) > _MAX_VALIDATION_BODY_DEPTH:
+                return True
+            stack.append(iter(item.values() if isinstance(item, dict) else item))
+    return False
+
+
 def _json_safe_validation_detail(value: Any) -> Any:
     """Replace non-finite floats in encoded validation errors with their names.
 
@@ -623,8 +646,17 @@ def register_exception_handlers(app: FastAPI, *, logger: logging.Logger, setting
         detail = "Invalid value" if settings.is_production else str(exc)
         return build_error_response(request, detail=detail, error_code="bad_request", status_code=400)
 
+    async def invalid_workspace_body(request: Request) -> JSONResponse:
+        return await handle_api_error(
+            request, ApiError("Cannot read the workspace backup as JSON.", error_code="workspace_invalid_record"),
+        )
+
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        if _validation_body_too_deep(exc.body):
+            if request.url.path in WORKSPACE_BUNDLE_PATHS:
+                return await invalid_workspace_body(request)
+            return JSONResponse(status_code=400, content={"detail": "Request body exceeds the JSON nesting limit."})
         errors = exc.errors()
         route_path = getattr(request.scope.get("route"), "path", "")
         if route_path.startswith(("/api/v1/webhooks", "/api/v1/workspace/")):
@@ -650,9 +682,7 @@ def register_exception_handlers(app: FastAPI, *, logger: logging.Logger, setting
             and request.url.path in WORKSPACE_BUNDLE_PATHS
             and isinstance(exc.__cause__, (RecursionError, ValueError))
         ):
-            return await handle_api_error(
-                request, ApiError("Cannot read the workspace backup as JSON.", error_code="workspace_invalid_record"),
-            )
+            return await invalid_workspace_body(request)
         return await http_exception_handler(request, exc)
 
     @app.exception_handler(HTTPException)

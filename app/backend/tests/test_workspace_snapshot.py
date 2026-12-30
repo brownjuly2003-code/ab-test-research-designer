@@ -608,9 +608,11 @@ def test_workspace_rejects_deep_raw_json_without_writing_or_echoing_it(
 
 @pytest.mark.parametrize("value", [
     b"[" * 100_000 + b"0" + b"]" * 100_000,
+    # The outer object plus 128 list/object pairs still decode on both CI platforms.
+    b'[{"nested":' * 128 + b"0" + b"}]" * 128,
     b"9" * (sys.get_int_max_str_digits() + 1),
     b'"\xff"',
-], ids=["nesting", "integer", "encoding"])
+], ids=["nesting", "decoded-nesting", "integer", "encoding"])
 def test_workspace_decoder_errors_identify_the_invalid_backup_only_on_workspace_routes(
     workspace_import_case: WorkspaceImportCase, value: bytes, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -628,6 +630,21 @@ def test_workspace_decoder_errors_identify_the_invalid_backup_only_on_workspace_
     other = client.post("/api/v1/projects", content=body, headers=headers)
     assert other.status_code == 400
     assert "X-Error-Code" not in other.headers
+    assert "Private input" not in other.text
+
+
+def test_workspace_shallow_enough_for_field_errors_ignores_brackets_in_text(
+    workspace_import_case: WorkspaceImportCase,
+) -> None:
+    _, _, client = workspace_import_case
+    # 256 containers including the outer object. Quoted text adds no depth.
+    body = b'{"extra":' + b"[" * 255 + b'"Private input[[[{{{"' + b"]" * 255 + b"}"
+    response = client.post(
+        "/api/v1/workspace/validate", content=body, headers={"Content-Type": "application/json"},
+    )
+    assert response.status_code == 422
+    assert response.json()["error_code"] == "validation_error"
+    assert "Private input" not in response.text
 
 
 @pytest.mark.parametrize("endpoint", ["validate", "import"])
