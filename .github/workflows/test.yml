@@ -49,6 +49,9 @@ jobs:
       - name: Install backend dependencies
         run: python -m pip install -r app/backend/requirements-dev.txt
 
+      - name: Check npm audit policy and workflow coverage
+        run: python -m pytest -q scripts/tests/test_npm_audit_gate.py
+
       - name: Install frontend dependencies
         run: npm --prefix app/frontend ci
 
@@ -244,17 +247,25 @@ jobs:
       - name: Audit backend dependencies for known CVEs
         run: python -m pip_audit -r app/backend/requirements-dev.txt --progress-spinner off
 
-      # Both npm roots use the shared dependency-free Node gate against their lockfiles.
+      # Run each lockfile check even when an earlier audit reports vulnerabilities.
+      # A failed check still fails the job. Respect workflow cancellation.
       # High and critical advisories block unless listed in scripts/npm_audit_exceptions.json.
       # The gate reports lower severities.
       # Expired/stale exceptions, a published version outside the vulnerable range,
       # and unreadable audit/registry data fail closed. No npm ci is needed here.
       # Keep working-directory: npm reads the lockfile directly inside each package root.
       - name: Audit frontend npm dependencies for known CVEs
+        if: ${{ !cancelled() }}
         working-directory: app/frontend
         run: node ../../scripts/npm_audit_gate.mjs .
 
+      - name: Audit ESLint tooling npm dependencies for known CVEs
+        if: ${{ !cancelled() }}
+        working-directory: app/frontend/eslint-toolchain
+        run: node ../../../scripts/npm_audit_gate.mjs .
+
       - name: Audit docs-site npm dependencies for known CVEs
+        if: ${{ !cancelled() }}
         working-directory: docs-site
         run: node ../scripts/npm_audit_gate.mjs .
 

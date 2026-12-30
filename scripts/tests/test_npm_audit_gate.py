@@ -5,8 +5,10 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO = Path(__file__).resolve().parents[2]
+NPM_ROOTS = ("app/frontend", "app/frontend/eslint-toolchain", "docs-site")
 FIXTURE = Path(__file__).parent / "fixtures" / "npm_audit_gate.json"
 DRIVER = """
 import fs from 'node:fs';
@@ -56,6 +58,22 @@ def advisory(case):
     return case["audit"]["vulnerabilities"]["picomatch"]["via"][0]
 
 
+@pytest.mark.parametrize("root", NPM_ROOTS)
+def test_ci_audits_each_npm_lock_after_prior_findings(root):
+    workflow = yaml.safe_load((REPO / ".github/workflows/test.yml").read_text(encoding="utf-8"))
+    job = workflow["jobs"]["dependency-audit"]
+    assert not job.get("continue-on-error")
+    assert (REPO / root / "package-lock.json").is_file()
+    checks = [step for step in job["steps"] if step.get("working-directory") == root]
+    assert len(checks) == 1
+    check = checks[0]
+    executable, script, target = check["run"].split()
+    assert (executable, target) == ("node", ".")
+    assert (REPO / root / script).resolve() == REPO / "scripts/npm_audit_gate.mjs"
+    assert check.get("if") == "${{ !cancelled() }}"
+    assert not check.get("continue-on-error")
+
+
 @pytest.mark.parametrize("root", ["app/frontend", "docs-site"])
 def test_listed_advisory_and_inherited_findings_pass(case, root):
     case["root"] = root
@@ -65,7 +83,7 @@ def test_listed_advisory_and_inherited_findings_pass(case, root):
     assert "2026-12-17" in output
 
 
-@pytest.mark.parametrize("root", ["app/frontend", "docs-site"])
+@pytest.mark.parametrize("root", NPM_ROOTS)
 def test_tracked_policy_blocks_the_withdrawn_advisory_if_reported_again(case, root):
     case["root"] = root
     case["exceptions"] = json.loads(

@@ -46,5 +46,9 @@ This is a **local-first** tool; the documented threat model and its accepted tra
 
 ## Dependency and code scanning
 
-CI gates every push with `pip-audit`, `npm audit --audit-level=high` (both package roots),
-Trivy image scans before Docker publish, and CodeQL analysis for Python and TypeScript.
+The Tests workflow runs `pip-audit` on Python dependencies and checks the npm lockfiles
+for the frontend, its isolated ESLint toolchain and the documentation site. Each npm
+check runs even if an earlier audit fails. High and critical npm findings block the
+workflow unless covered by a current exception. Lower severities appear in the audit log.
+
+CodeQL analyzes Python and TypeScript. Trivy scans the Docker image before publication.
