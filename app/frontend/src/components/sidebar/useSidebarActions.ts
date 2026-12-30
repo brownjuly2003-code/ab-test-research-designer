@@ -95,7 +95,8 @@ export function useSidebarActions() {
   }
 
   async function onExportWorkspace() {
-    if (blockMutations()) {
+    // The export endpoint is a GET and accepts a confirmed read-only session.
+    if (!project.isReadOnlySession && blockMutations()) {
       return;
     }
     analysis.clearFeedback();

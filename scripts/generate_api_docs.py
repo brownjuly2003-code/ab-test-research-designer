@@ -16,6 +16,10 @@ ROUTE_EXAMPLES = {
     "/health": 'curl http://127.0.0.1:8008/health',
     "/readyz": 'curl http://127.0.0.1:8008/readyz',
     "/api/v1/diagnostics": 'curl http://127.0.0.1:8008/api/v1/diagnostics',
+    "/api/v1/admin/retention/purge": (
+        'curl -fsS -X POST http://127.0.0.1:8008/api/v1/admin/retention/purge \\\n'
+        '  -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN"'
+    ),
     "/api/v1/audit": (
         'curl "http://127.0.0.1:8008/api/v1/audit?action=api_key_used" \\\n'
         '  -H "X-API-Key: YOUR_READ_OR_WRITE_KEY"'
@@ -72,16 +76,18 @@ ROUTE_EXAMPLES = {
         'curl -X POST http://127.0.0.1:8008/api/v1/keys/KEY_ID/revoke \\\n'
         '  -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN"'
     ),
-    "/api/v1/workspace/export": 'curl http://127.0.0.1:8008/api/v1/workspace/export',
+    "/api/v1/workspace/export": (
+        'curl --fail --output workspace-backup.json http://127.0.0.1:8008/api/v1/workspace/export'
+    ),
     "/api/v1/workspace/validate": (
-        'curl -X POST http://127.0.0.1:8008/api/v1/workspace/validate \\\n'
+        'curl --fail http://127.0.0.1:8008/api/v1/workspace/validate \\\n'
         '  -H "Content-Type: application/json" \\\n'
-        '  -d @workspace-backup.json'
+        '  --data-binary @workspace-backup.json'
     ),
     "/api/v1/workspace/import": (
-        'curl -X POST http://127.0.0.1:8008/api/v1/workspace/import \\\n'
+        'curl --fail http://127.0.0.1:8008/api/v1/workspace/import \\\n'
         '  -H "Content-Type: application/json" \\\n'
-        '  -d @workspace-backup.json'
+        '  --data-binary @workspace-backup.json'
     ),
     "/api/v1/projects/{project_id}/restore": (
         'curl -X POST http://127.0.0.1:8008/api/v1/projects/PROJECT_ID/restore'
@@ -92,6 +98,8 @@ ROUTE_EXAMPLES = {
         '  -d @report.json'
     ),
 }
+
+WORKSPACE_ROUTES = ("/api/v1/workspace/export", "/api/v1/workspace/validate", "/api/v1/workspace/import")
 
 SECTION_ORDER = [
     "Health",
@@ -135,14 +143,14 @@ def classify_route(path: str) -> str:
         return "Project activity"
     if path == "/api/v1/projects/compare":
         return "Comparison"
-    if path in {"/api/v1/workspace/export", "/api/v1/workspace/validate", "/api/v1/workspace/import"}:
+    if path in WORKSPACE_ROUTES:
         return "Workspace"
     if path in {"/api/v1/export/markdown", "/api/v1/export/html"}:
         return "Report export"
     return "Other"
 
 
-def render_route_block(path: str, method: str, operation: dict) -> list[str]:
+def render_route_block(path: str, method: str, operation: dict[str, object]) -> list[str]:
     lines = [f"### `{method.upper()} {path}`", ""]
     summary = operation.get("summary")
     description = operation.get("description")
@@ -164,7 +172,7 @@ def render_route_block(path: str, method: str, operation: dict) -> list[str]:
 def generate_api_markdown() -> str:
     openapi = app.openapi()
     paths = openapi.get("paths", {})
-    grouped: dict[str, list[tuple[str, str, dict]]] = {section: [] for section in SECTION_ORDER}
+    grouped: dict[str, list[tuple[str, str, dict[str, object]]]] = {section: [] for section in SECTION_ORDER}
 
     for path in sorted(paths):
         for method in sorted(paths[path]):
@@ -190,6 +198,16 @@ def generate_api_markdown() -> str:
             continue
         lines.append(f"## {section}")
         lines.append("")
+        if section == "Workspace":
+            routes.sort(key=lambda route: WORKSPACE_ROUTES.index(route[0]))
+            lines.extend(
+                [
+                    "Choose a new filename for each export. On the destination server, validate the unchanged file.",
+                    "Check that `status` is `valid` and that `counts` match the source backup before importing.",
+                    "Each import creates new copies of the projects.",
+                    "",
+                ]
+            )
         for path, method, operation in routes:
             lines.extend(render_route_block(path, method, operation))
 
@@ -205,8 +223,9 @@ def generate_api_markdown() -> str:
             "- domain errors return structured `400`",
             "- when `AB_API_TOKEN`, `AB_READONLY_API_TOKEN`, or database-backed API keys are configured, protected runtime routes still accept `Authorization: Bearer` or `X-API-Key`",
             "- `/docs`, `/redoc`, and `/openapi.json` remain public even when auth is enabled; only protected API routes and `/readyz` require a token",
-            "- `AB_READONLY_API_TOKEN` is valid only for `GET`, `HEAD`, and `OPTIONS`; mutating routes still require `AB_API_TOKEN`",
-            "- `/api/v1/keys*` and `/api/v1/webhooks*` require static `AB_ADMIN_TOKEN` (operator/bootstrap only). Without it they return `401` / `admin_token_not_configured`; a read/write issued key attempting them returns `403` / `admin_token_required`",
+            "- read-only credentials allow reads and stateless calculations. Project mutations require write access",
+            "- managing keys or webhooks requires the static `AB_ADMIN_TOKEN`. Retention previews and deletions require the same token except on an open local installation",
+            "- a missing operator configuration returns `401` / `admin_token_not_configured`. With an admin token configured, a write key attempting an operator action receives `403` / `admin_token_required`",
             "- issued database API keys support only `read` or `write` scope (never `admin`); they are stored as SHA-256 hashes, the plaintext secret is returned only once at creation time, and revoked keys are rejected",
             "- per-key rate-limit overrides apply only to requests authenticated with a database API key; legacy shared tokens continue to use the global limiter",
             "- all API responses include `X-Request-ID` and `X-Process-Time-Ms` headers",

@@ -86,8 +86,9 @@ def record_human_decision(
     rationale: str,
     *,
     out_store: EvidenceRunStore,
+    idempotency_key: str | None = None,
 ) -> CompletedEvidenceRun:
-    """Persist one human decision as a new child run of an analysis run."""
+    """Append a decision, or recover the same authorized submission after a lost response."""
 
     if verdict not in {"ship", "hold", "stop"}:
         raise ValueError("human verdict must be ship, hold, or stop")
@@ -115,22 +116,31 @@ def record_human_decision(
         )
     decided_at = _utc_timestamp(datetime.now(UTC))
     parent_bundle_id = materialize_completed_run_logical_abx(parent).bundle_id
-    identity = sha256_hex(
-        canonical_json_bytes(
-            {
-                "actor_ref": actor_ref,
-                "decided_at": decided_at,
-                "parent_bundle_id": parent_bundle_id,
-                "parent_run_id": parent.run_id,
-                "rationale": rationale,
-                "role": role,
-                "role_source": role_source,
-                "verdict": verdict,
-            }
-        )
-    ).removeprefix("sha256:")
+    decided_by = {"actor_ref": actor_ref, "role": role, "role_source": role_source}
+    submission = {**decided_by, "parent_bundle_id": parent_bundle_id, "parent_run_id": parent.run_id}
+    if idempotency_key is None:
+        submission.update(decided_at=decided_at, rationale=rationale, verdict=verdict)
+    else:
+        # Use the existing unique run and job IDs as the durable reservation.
+        # Keep the key out of the ABX artifacts and the actual decision timestamp intact.
+        submission["idempotency_key"] = idempotency_key
+    identity = sha256_hex(canonical_json_bytes(submission)).removeprefix("sha256:")
     child_run_id = f"run_decision_{identity[:24]}"
     decision_id = f"decision_{identity[24:48]}"
+    if idempotency_key is not None:
+        existing = out_store.get(child_run_id)
+        if existing is not None:
+            recorded = _first_decision(existing)
+            if (
+                recorded is None
+                or recorded["decision_id"] != decision_id
+                or recorded["cites_bundle_id"] != parent_bundle_id
+                or recorded["decided_by"] != decided_by
+                or recorded["human_verdict"] != verdict
+                or recorded["rationale"] != rationale
+            ):
+                raise EvidenceRunConflictError("This submission key already belongs to a different decision.")
+            return existing
 
     artifacts = [
         _rebind_run_artifact(artifact, child_run_id)
@@ -139,7 +149,8 @@ def record_human_decision(
         for artifact in parent.artifacts
         if artifact.role not in {"run", "decision", "report"}
     ]
-    proposed_verdict = _proposed_verdict(parent)
+    proposal = _first_decision(parent)
+    proposed_verdict = proposal["proposed_verdict"] if proposal is not None else "inconclusive"
     state = "approved" if verdict == "ship" else "rejected"
     decision: dict[str, Any] = {
         "schema_version": "0.1.0",
@@ -157,11 +168,7 @@ def record_human_decision(
         "rationale": rationale,
         "state": state,
         "decided_at": decided_at,
-        "decided_by": {
-            "actor_ref": actor_ref,
-            "role": role,
-            "role_source": role_source,
-        },
+        "decided_by": decided_by,
         "approvals": [
             {
                 "actor_ref": actor_ref,
@@ -445,16 +452,16 @@ def _principal_identity(
     return actor_ref, role, role_source
 
 
-def _proposed_verdict(parent: CompletedEvidenceRun) -> str:
-    decisions = [artifact for artifact in parent.artifacts if artifact.role == "decision"]
+def _first_decision(run: CompletedEvidenceRun) -> dict[str, Any] | None:
+    decisions = [artifact for artifact in run.artifacts if artifact.role == "decision"]
     if not decisions:
-        return "inconclusive"
+        return None
     document = load_ijson_object(decisions[0].payload)
     decision, _, _ = parse_decision_artifact(
         document,
         schema_id=decisions[0].schema_id,
     )
-    return cast(str, decision["proposed_verdict"])
+    return decision
 
 
 def _rebind_run_artifact(

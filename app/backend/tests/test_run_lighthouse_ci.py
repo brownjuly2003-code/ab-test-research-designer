@@ -87,6 +87,8 @@ def test_lighthouse_cleans_up_when_npx_is_missing(tmp_path: Path) -> None:
     result = run_without_npx(tmp_path, 0)
     assert result.returncode != 0
     assert "npx" in result.stderr and "Node.js" in result.stderr, result.stderr
+    assert "Uvicorn running on" not in result.stderr, result.stderr
+    assert result.stdout == "", "The backend should not receive a health check without npx"
     assert not (tmp_path / "operator.sqlite3").exists()
     assert not list((tmp_path / "scratch").glob("ab-test-lighthouse-*"))
 

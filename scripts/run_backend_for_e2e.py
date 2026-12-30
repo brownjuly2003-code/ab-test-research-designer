@@ -41,6 +41,9 @@ def main() -> int:
         host=BACKEND_HOST,
         port=BACKEND_PORT,
         log_level="warning",
+        # Playwright pools API sockets across tests. Let the temporary server
+        # keep them for the run so an idle close cannot race the next POST.
+        timeout_keep_alive=60 * 60,
     )
     return 0
 

@@ -8,41 +8,80 @@ export function formatOptionalTimestamp(timestamp: string | null | undefined, em
   return timestamp ? formatProjectTimestamp(timestamp) : emptyLabel;
 }
 
-export function formatUptime(seconds: number): string {
+function formatUnit(value: number, locale: string, options: Intl.NumberFormatOptions): string {
+  const formatted = new Intl.NumberFormat(locale, {
+    style: "unit",
+    numberingSystem: "latn",
+    ...options
+  }).format(value);
+  return locale === "ru" ? formatted.replaceAll(" ", "\u00a0") : formatted;
+}
+
+export function formatTimeUnit(
+  value: number,
+  unit: "millisecond" | "second" | "minute" | "hour",
+  locale = "en",
+  digits?: number
+): string {
+  return formatUnit(value, locale, {
+    unit,
+    unitDisplay: "narrow",
+    useGrouping: locale !== "en",
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits ?? 20
+  });
+}
+
+export function formatUptime(seconds: number, locale = "en"): string {
   if (!(seconds >= 0)) {
-    return "0s";
+    return formatTimeUnit(0, "second", locale);
   }
 
   if (seconds < 60) {
-    return `${seconds.toFixed(1)}s`;
+    return formatTimeUnit(seconds, "second", locale, 1);
   }
 
   const minutes = Math.floor(seconds / 60);
   const remainingSeconds = Math.floor(seconds % 60);
   if (minutes < 60) {
-    return `${minutes}m ${remainingSeconds}s`;
+    return `${formatTimeUnit(minutes, "minute", locale)} ${formatTimeUnit(remainingSeconds, "second", locale)}`;
   }
 
   const hours = Math.floor(minutes / 60);
   const remainingMinutes = minutes % 60;
-  return `${hours}h ${remainingMinutes}m`;
+  return `${formatTimeUnit(hours, "hour", locale)} ${formatTimeUnit(remainingMinutes, "minute", locale)}`;
 }
 
-export function formatBytes(bytes: number): string {
+const byteUnits = [
+  ["byte", "B"],
+  ["kilobyte", "KB"],
+  ["megabyte", "MB"],
+  ["gigabyte", "GB"],
+  ["terabyte", "TB"]
+] as const;
+
+export function formatBytes(bytes: number, locale = "en"): string {
   if (!(bytes >= 0)) {
     return "n/a";
   }
 
-  const units = ["B", "KB", "MB", "GB", "TB"];
   let value = bytes;
   let unitIndex = 0;
-  while (value >= 1024 && unitIndex < units.length - 1) {
+  while (value >= 1024 && unitIndex < byteUnits.length - 1) {
     value /= 1024;
     unitIndex += 1;
   }
 
   const digits = unitIndex === 0 ? 0 : value >= 10 ? 1 : 2;
-  return `${value.toFixed(digits)} ${units[unitIndex]}`;
+  const [unit, label] = byteUnits[unitIndex];
+  if (locale === "en") {
+    return `${value.toFixed(digits)} ${label}`;
+  }
+  return formatUnit(value, locale, {
+    unit,
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits
+  });
 }
 
 export function formatRevisionSource(

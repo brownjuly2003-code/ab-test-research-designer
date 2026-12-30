@@ -109,8 +109,8 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument(
         "--timeout-seconds",
         type=int,
-        # The full serial suite takes over 11 minutes on native Windows.
-        default=20 * 60,
+        # The serial suite has taken over 30 minutes on a busy Windows host.
+        default=35 * 60,
         help="Hard timeout for the Playwright command in seconds (default: %(default)s).",
     )
     options, passthrough = parser.parse_known_args()

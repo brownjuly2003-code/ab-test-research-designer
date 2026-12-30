@@ -111,8 +111,9 @@ export function hasApiSessionToken(): boolean {
   return readSessionValue(apiSessionTokenStorageKey).length > 0;
 }
 
-export function hasAdminSessionToken(): boolean {
-  return readSessionValue(adminSessionTokenStorageKey).length > 0;
+export function hasAdminSessionToken(candidate?: string): boolean {
+  const current = readSessionValue(adminSessionTokenStorageKey);
+  return current.length > 0 && (candidate === undefined || current === candidate.trim());
 }
 
 export function setApiSessionToken(token: string): void {
@@ -186,7 +187,12 @@ async function readJson<T>(response: Response): Promise<T> {
 export class ApiConnectionError extends TypeError {}
 
 export class ApiHttpError extends Error {
-  constructor(message: string, readonly status?: number, readonly retryAfterSeconds?: number) {
+  constructor(
+    message: string,
+    readonly status?: number,
+    readonly retryAfterSeconds?: number,
+    readonly code?: string
+  ) {
     super(message);
   }
 }
@@ -206,11 +212,8 @@ export function retryAfterDeadline(error: unknown): RetryDeadline | null {
 }
 
 export class ApiFallbackError extends ApiHttpError {
-  readonly code?: string;
-
   constructor(fallback: string, code?: string, status?: number, retryAfterSeconds?: number) {
-    super(fallback, status, retryAfterSeconds);
-    this.code = code;
+    super(fallback, status, retryAfterSeconds, code);
     this.message = this.formatMessage(fallback);
   }
 
@@ -231,25 +234,19 @@ function retryDelay(response: Response): number | undefined {
 
 function getResponseError(payload: ApiErrorResponse | null, response: Response, fallback: string): Error {
   const seconds = retryDelay(response);
-  if (payload?.error_code === "rate_limited" || payload?.error_code === "auth_rate_limited") {
-    const detail = typeof payload.detail === "string" && payload.detail.length > 0 ? payload.detail : "Too many requests";
-    return new ApiHttpError(
-      seconds ? `${detail}. Retry after ${seconds}s.` : detail,
-      response.status,
-      seconds
-    );
-  }
-  if (payload?.error_code === "request_body_too_large") {
-    if (typeof payload.detail === "string" && payload.detail.length > 0) {
-      return new ApiHttpError(`${payload.detail}. Reduce the payload size or raise the backend limit.`, response.status);
-    }
-    return new ApiHttpError("Request payload is too large for the current backend limit.", response.status);
-  }
-  if (typeof payload?.detail === "string" && payload.detail.trim()) {
-    return new ApiHttpError(payload.detail, response.status, seconds);
-  }
   const code = typeof payload?.error_code === "string" ? payload.error_code : undefined;
-  return new ApiFallbackError(fallback, code, response.status, seconds);
+  let message = typeof payload?.detail === "string" ? payload.detail : "";
+  if (code === "rate_limited" || code === "auth_rate_limited") {
+    message ||= "Too many requests";
+    if (seconds) message += `. Retry after ${seconds}s.`;
+  } else if (code === "request_body_too_large") {
+    message = message
+      ? `${message}. Reduce the payload size or raise the backend limit.`
+      : "Request payload is too large for the current backend limit.";
+  } else if (!message.trim()) {
+    return new ApiFallbackError(fallback, code, response.status, seconds);
+  }
+  return new ApiHttpError(message, response.status, seconds, code);
 }
 
 /**
@@ -280,7 +277,10 @@ export async function apiJsonRequest<T>(path: string, options: ApiJsonRequestOpt
     init.body = typeof body === "string" ? body : JSON.stringify(body);
   }
 
-  const url = apiUrl(path);
+  return fetchJson<T>(apiUrl(path), init, errorFallback);
+}
+
+async function fetchJson<T>(url: string, init: RequestInit, errorFallback: string): Promise<T> {
   try {
     const response = await fetch(url, init);
     if (!response.ok) {
@@ -349,12 +349,5 @@ export async function apiBinaryJsonRequest<T>(
   const headers =
     auth === "admin" ? buildAdminHeaders(withContentType) : buildHeaders(withContentType);
 
-  const response = await fetch(apiUrl(path), { method: "POST", headers, body, signal });
-  const data = await readJson<T & ApiErrorResponse>(response);
-
-  if (!response.ok) {
-    throw getResponseError(data, response, errorFallback);
-  }
-
-  return data;
+  return fetchJson<T>(apiUrl(path), { method: "POST", headers, body, signal }, errorFallback);
 }

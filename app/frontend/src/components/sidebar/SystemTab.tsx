@@ -2,13 +2,14 @@ import { useTranslation } from "react-i18next";
 
 import { useRetryMessage } from "../../hooks/useRetryMessage";
 import { messageText } from "../../hooks/useToast";
+import { formatCount } from "../../lib/formatNumber";
 import { useProjectStore } from "../../stores/projectStore";
 import Icon from "../Icon";
 import InlineConfirmButton from "../InlineConfirmButton";
 import LlmProviderSettings from "../Settings/llm-provider";
 import styles from "../SidebarPanel.module.css";
 import StatusDot from "../StatusDot";
-import { formatBytes, formatProjectTimestamp, formatUptime } from "./formatters";
+import { formatBytes, formatProjectTimestamp, formatTimeUnit, formatUptime } from "./formatters";
 import type { AdminToken } from "./useAdminToken";
 import type { AuditLog } from "./useAuditLog";
 import { useProjectStats } from "./useProjectStats";
@@ -22,7 +23,8 @@ type SystemTabProps = {
 };
 
 export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: SystemTabProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = i18n.resolvedLanguage;
   const {
     loadingHealth,
     loadingDiagnostics,
@@ -46,6 +48,8 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
   } = useProjectStore();
   const healthWait = useRetryMessage(healthRetry);
   const diagnosticsWait = useRetryMessage(diagnosticsRetry);
+  const isPostgres = backendDiagnostics?.storage.journal_mode === "POSTGRES";
+  const database = isPostgres ? "PostgreSQL" : "SQLite";
   const {
     onRefreshHealth,
     onRefreshDiagnostics,
@@ -65,6 +69,12 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
     latestWorkspaceUpdate,
     formatOptionalProjectTimestamp
   } = useProjectStats();
+  const auditColumns = {
+    time: t("sidebarPanel.auditLog.columns.time"),
+    action: t("sidebarPanel.auditLog.columns.action"),
+    project: t("sidebarPanel.auditLog.columns.project"),
+    actor: t("sidebarPanel.auditLog.columns.actor")
+  };
 
   return (
     <>
@@ -168,7 +178,7 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
           />
         </div>
         <div className="actions">
-          <button className="btn secondary" disabled={adminToken.draft.trim().length === 0} onClick={adminToken.onSave}>
+          <button className="btn secondary" disabled={!adminToken.canSave} onClick={adminToken.onSave}>
             {t("sidebarPanel.adminToken.save")}
           </button>
           <button
@@ -186,7 +196,9 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
               : t("sidebarPanel.adminToken.disabled")}
           </span>
         </div>
-        {adminToken.status ? <div className="status">{adminToken.status}</div> : null}
+        {(adminToken.status || adminToken.wait) && (
+          <div className="status" role="status">{adminToken.status} {adminToken.wait}</div>
+        )}
       </div>
 
       <WorkspaceBackup
@@ -240,69 +252,84 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
             <span className="pill">{t("sidebarPanel.diagnostics.online")}</span>
             <ul className="list">
               <li>
-                <strong>{t("sidebarPanel.diagnostics.labels.uptime")}:</strong> {formatUptime(backendDiagnostics.uptime_seconds)}
+                <strong>{t("sidebarPanel.diagnostics.labels.uptime")}:</strong>{" "}
+                {formatUptime(backendDiagnostics.uptime_seconds, locale)}
               </li>
               <li>
                 <strong>{t("sidebarPanel.diagnostics.labels.storage")}:</strong>{" "}
                 {t("sidebarPanel.diagnostics.storageSummary", {
-                  projects: String(backendDiagnostics.storage.projects_total),
-                  analysisRuns: String(backendDiagnostics.storage.analysis_runs_total),
-                  exportEvents: String(backendDiagnostics.storage.export_events_total),
-                  revisions: String(backendDiagnostics.storage.project_revisions_total)
+                  projects: formatCount(backendDiagnostics.storage.projects_total),
+                  analysisRuns: formatCount(backendDiagnostics.storage.analysis_runs_total),
+                  exportEvents: formatCount(backendDiagnostics.storage.export_events_total),
+                  revisions: formatCount(backendDiagnostics.storage.project_revisions_total)
                 })}
               </li>
               <li>
                 <strong>{t("sidebarPanel.diagnostics.labels.latestProjectUpdate")}:</strong>{" "}
                 {formatOptionalProjectTimestamp(backendDiagnostics.storage.latest_project_updated_at)}
               </li>
-              {/* Storage location and free disk are operator-only: the backend sends null
-                  unless the session is admin-authenticated (see routes/system.py). */}
+              {/* The server withholds storage locations and free space from read-only sessions. */}
               {backendDiagnostics.storage.db_path !== null && backendDiagnostics.storage.db_path !== undefined && (
                 <li>
-                  <strong>{t("sidebarPanel.diagnostics.labels.sqlitePath")}:</strong>{" "}
-                  <code>{backendDiagnostics.storage.db_path}</code>
+                  <strong>
+                    {isPostgres ? t("sidebarPanel.diagnostics.labels.postgresUrl") : t("sidebarPanel.diagnostics.labels.sqlitePath")}:
+                  </strong>{" "}
+                  <code className={styles["storage-location"]} dir="ltr">{backendDiagnostics.storage.db_path}</code>
                 </li>
               )}
               {backendDiagnostics.storage.db_parent_path !== null && backendDiagnostics.storage.db_parent_path !== undefined && (
                 <li>
-                  <strong>{t("sidebarPanel.diagnostics.labels.sqliteParent")}:</strong>{" "}
-                  <code>{backendDiagnostics.storage.db_parent_path}</code>
+                  <strong>
+                    {isPostgres ? t("sidebarPanel.diagnostics.labels.postgresHost") : t("sidebarPanel.diagnostics.labels.sqliteParent")}:
+                  </strong>{" "}
+                  <code className={styles["storage-location"]} dir="ltr">{backendDiagnostics.storage.db_parent_path}</code>
                 </li>
               )}
               <li>
                 <strong>{t("sidebarPanel.diagnostics.labels.storageFootprint")}:</strong>{" "}
-                {t("sidebarPanel.diagnostics.values.db")} {formatBytes(backendDiagnostics.storage.db_size_bytes)}
-                {backendDiagnostics.storage.disk_free_bytes !== null && backendDiagnostics.storage.disk_free_bytes !== undefined && (
+                {t("sidebarPanel.diagnostics.values.db")} {formatBytes(backendDiagnostics.storage.db_size_bytes, locale)}
+                {!isPostgres && backendDiagnostics.storage.disk_free_bytes !== null && backendDiagnostics.storage.disk_free_bytes !== undefined && (
                   <>
                     {" | "}
                     {t("sidebarPanel.diagnostics.values.freeDisk")}{" "}
-                    {formatBytes(backendDiagnostics.storage.disk_free_bytes)}
+                    {formatBytes(backendDiagnostics.storage.disk_free_bytes, locale)}
                   </>
                 )}
               </li>
               <li>
-                <strong>{t("sidebarPanel.diagnostics.labels.sqliteMode")}:</strong> schema v{String(backendDiagnostics.storage.schema_version)}
+                <strong>{isPostgres ? database : t("sidebarPanel.diagnostics.labels.sqliteMode")}:</strong>{" "}
+                {t("sidebarPanel.diagnostics.values.schemaVersion", { version: backendDiagnostics.storage.schema_version })}
                 {" | "}
-                {t("sidebarPanel.diagnostics.values.userVersion")}{" "}
-                {String(backendDiagnostics.storage.sqlite_user_version)}
-                {" | "}
-                {backendDiagnostics.storage.journal_mode}
-                {" | "}
-                {backendDiagnostics.storage.synchronous}
-                {" | "}
-                {t("sidebarPanel.diagnostics.values.busyTimeout")}{" "}
-                {String(backendDiagnostics.storage.busy_timeout_ms)}ms
+                {isPostgres ? (
+                  <>
+                    {t("sidebarPanel.diagnostics.values.isolationLevel")}{" "}
+                    <bdi>{backendDiagnostics.storage.synchronous}</bdi>
+                  </>
+                ) : (
+                  <>
+                    {t("sidebarPanel.diagnostics.values.userVersion")}{" "}
+                    {String(backendDiagnostics.storage.sqlite_user_version)}
+                    {" | "}
+                    {backendDiagnostics.storage.journal_mode}
+                    {" | "}
+                    {backendDiagnostics.storage.synchronous}
+                    {" | "}
+                    {t("sidebarPanel.diagnostics.values.busyTimeout")}{" "}
+                    {formatTimeUnit(backendDiagnostics.storage.busy_timeout_ms, "millisecond", locale)}
+                  </>
+                )}
               </li>
               <li>
-                <strong>{t("sidebarPanel.diagnostics.labels.sqliteWriteProbe")}:</strong>{" "}
+                <strong>{t("sidebarPanel.diagnostics.labels.writeProbe", { database })}:</strong>{" "}
                 {backendDiagnostics.storage.write_probe_ok
                   ? t("sidebarPanel.diagnostics.values.pass")
                   : t("sidebarPanel.diagnostics.values.fail")}
                 {" | "}
-                {backendDiagnostics.storage.write_probe_detail}
+                <bdi>{backendDiagnostics.storage.write_probe_detail}</bdi>
               </li>
               <li>
-                <strong>{t("sidebarPanel.diagnostics.labels.workspaceBackups")}:</strong> schema v{String(backendDiagnostics.storage.workspace_bundle_schema_version)}
+                <strong>{t("sidebarPanel.diagnostics.labels.workspaceBackups")}:</strong>{" "}
+                {t("sidebarPanel.diagnostics.values.schemaVersion", { version: backendDiagnostics.storage.workspace_bundle_schema_version })}
                 {" | "}
                 {backendDiagnostics.storage.workspace_signature_enabled
                   ? t("sidebarPanel.diagnostics.values.hmacSigned")
@@ -328,7 +355,7 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
                 <strong>{t("sidebarPanel.diagnostics.labels.llmAdapter")}:</strong> {backendDiagnostics.llm.provider}
                 {" | "}
                 {t("sidebarPanel.diagnostics.values.timeout")}{" "}
-                {String(backendDiagnostics.llm.timeout_seconds)}s
+                {formatTimeUnit(backendDiagnostics.llm.timeout_seconds, "second", locale)}
                 {" | "}
                 {t("sidebarPanel.diagnostics.values.attempts")}{" "}
                 {String(backendDiagnostics.llm.max_attempts)}
@@ -340,26 +367,34 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
               </li>
               <li>
                 <strong>{t("sidebarPanel.diagnostics.labels.runtimeCounters")}:</strong>{" "}
-                {String(backendDiagnostics.runtime.total_requests)} {t("sidebarPanel.diagnostics.values.requests")}
+                {t("sidebarPanel.diagnostics.values.requests", {
+                  count: backendDiagnostics.runtime.total_requests,
+                  total: formatCount(backendDiagnostics.runtime.total_requests)
+                })}
                 {" | "}
                 {t("sidebarPanel.diagnostics.values.ok")}{" "}
-                {String(backendDiagnostics.runtime.success_responses)}
+                {formatCount(backendDiagnostics.runtime.success_responses)}
                 {" | 4xx "}
-                {String(backendDiagnostics.runtime.client_error_responses)}
+                {formatCount(backendDiagnostics.runtime.client_error_responses)}
                 {" | 5xx "}
-                {String(backendDiagnostics.runtime.server_error_responses)}
-                {" | 429 "}
-                {String(backendDiagnostics.runtime.rate_limited_responses)}
+                {formatCount(backendDiagnostics.runtime.server_error_responses)}
+                {backendDiagnostics.runtime.rate_limited_responses !== undefined && (
+                  <>{" | 429 "}{formatCount(backendDiagnostics.runtime.rate_limited_responses)}</>
+                )}
               </li>
               <li>
                 <strong>{t("sidebarPanel.diagnostics.labels.lastRuntimeError")}:</strong>{" "}
                 {backendDiagnostics.runtime.last_error_code ?? t("sidebarPanel.diagnostics.values.none")}
                 {" | "}
                 {t("sidebarPanel.diagnostics.values.authRejects")}{" "}
-                {String(backendDiagnostics.runtime.auth_rejections)}
-                {" | "}
-                {t("sidebarPanel.diagnostics.values.bodyRejects")}{" "}
-                {String(backendDiagnostics.runtime.request_body_rejections)}
+                {formatCount(backendDiagnostics.runtime.auth_rejections)}
+                {backendDiagnostics.runtime.request_body_rejections !== undefined && (
+                  <>
+                    {" | "}
+                    {t("sidebarPanel.diagnostics.values.bodyRejects")}{" "}
+                    {formatCount(backendDiagnostics.runtime.request_body_rejections)}
+                  </>
+                )}
               </li>
               <li>
                 <strong>{t("sidebarPanel.diagnostics.labels.apiAuth")}:</strong>{" "}
@@ -386,19 +421,23 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
                   : t("sidebarPanel.diagnostics.values.headersOff")}
                 {" | "}
                 {t("sidebarPanel.diagnostics.values.rateLimit")}{" "}
-                {backendDiagnostics.guards.rate_limit_enabled
-                  ? `${String(backendDiagnostics.guards.rate_limit_requests)}/${String(backendDiagnostics.guards.rate_limit_window_seconds)}s`
-                  : t("sidebarPanel.diagnostics.values.disabled")}
+                {backendDiagnostics.guards.rate_limit_enabled ? (
+                  <>
+                    {formatCount(backendDiagnostics.guards.rate_limit_requests)}/
+                    {formatTimeUnit(backendDiagnostics.guards.rate_limit_window_seconds, "second", locale)}
+                  </>
+                ) : t("sidebarPanel.diagnostics.values.disabled")}
                 {" | "}
                 {t("sidebarPanel.diagnostics.values.authThrottle")}{" "}
-                {String(backendDiagnostics.guards.auth_failure_limit)}/{String(backendDiagnostics.guards.auth_failure_window_seconds)}s
+                {formatCount(backendDiagnostics.guards.auth_failure_limit)}/
+                {formatTimeUnit(backendDiagnostics.guards.auth_failure_window_seconds, "second", locale)}
               </li>
               <li>
                 <strong>{t("sidebarPanel.diagnostics.labels.bodyLimits")}:</strong>{" "}
-                {t("sidebarPanel.diagnostics.values.general")} {formatBytes(backendDiagnostics.guards.max_request_body_bytes)}
+                {t("sidebarPanel.diagnostics.values.general")} {formatBytes(backendDiagnostics.guards.max_request_body_bytes, locale)}
                 {" | "}
                 {t("sidebarPanel.diagnostics.values.workspace")}{" "}
-                {formatBytes(backendDiagnostics.guards.max_workspace_body_bytes)}
+                {formatBytes(backendDiagnostics.guards.max_workspace_body_bytes, locale)}
               </li>
             </ul>
           </>
@@ -422,7 +461,7 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
           <span className="pill">{t("sidebarPanel.workspaceStatus.savedCount", { count: savedProjectsTotal })}</span>
           <span className="pill">{t("sidebarPanel.workspaceStatus.withSnapshotsCount", { count: projectsWithSnapshots })}</span>
           {hasUnsavedChanges ? <span className="pill">{t("sidebarPanel.workspaceStatus.draftChanged")}</span> : null}
-          {backendDiagnostics?.storage.write_probe_ok ? <span className="pill">{t("sidebarPanel.workspaceStatus.sqliteWritable")}</span> : null}
+          {backendDiagnostics?.storage.write_probe_ok ? <span className="pill">{t("sidebarPanel.workspaceStatus.writable", { database })}</span> : null}
           {isReadOnlySession ? <span className="pill">{t("sidebarPanel.workspaceStatus.readOnlyApi")}</span> : null}
         </div>
         <ul className="list">
@@ -468,31 +507,43 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
         ) : null}
       </div>
 
-      <div className="card">
+      <div className={`card ${styles.audit}`}>
         <div className="section-heading">
           <div>
-            <h3>{t("sidebarPanel.auditLog.title")}</h3>
+            <h3 id="audit-title">{t("sidebarPanel.auditLog.title")}</h3>
             <p className={`muted ${styles["compact-text"]}`}>
               {t("sidebarPanel.auditLog.description")}
             </p>
           </div>
           <div className="actions">
-            <button className="btn ghost" disabled={auditLog.loading} onClick={auditLog.reload}>
+            <button className="btn ghost" disabled={auditLog.loading || !!auditLog.wait} onClick={auditLog.reload}>
               {auditLog.loading ? t("sidebarPanel.auditLog.refreshing") : t("sidebarPanel.auditLog.refresh")}
             </button>
-            <button className="btn secondary" disabled={!canMutateBackend} onClick={() => void auditLog.onExport()}>
+            <button
+              className="btn secondary"
+              disabled={!canMutateBackend || auditLog.exporting || !!auditLog.exportWait}
+              aria-busy={auditLog.exporting}
+              onClick={() => void auditLog.onExport()}
+            >
               {t("sidebarPanel.auditLog.export")}
             </button>
           </div>
         </div>
+        {auditLog.exportWait && (
+          <div className="status" role="status">{t("sidebarPanel.status.auditExportFailed")} {auditLog.exportWait}</div>
+        )}
         <div className="field">
           <label htmlFor="audit-project-filter">{t("sidebarPanel.auditLog.projectFilter")}</label>
           <select
             id="audit-project-filter"
+            disabled={!!auditLog.wait || auditLog.exporting}
             value={auditLog.projectId}
             onChange={(event) => auditLog.setProjectId(event.target.value)}
           >
             <option value="">{t("sidebarPanel.auditLog.allProjects")}</option>
+            {auditLog.projectId && !allSavedProjects.some(project => project.id === auditLog.projectId) && (
+              <option value={auditLog.projectId}>{auditLog.projectId}</option>
+            )}
             {allSavedProjects.map((project) => (
               <option key={project.id} value={project.id}>
                 {project.project_name}
@@ -501,7 +552,7 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
           </select>
         </div>
         {auditLog.error !== null ? (
-          <div className="status">{t("sidebarPanel.auditLog.unavailable")} {auditLog.error}</div>
+          <div className="status" role="status">{t("sidebarPanel.auditLog.unavailable")} {auditLog.error} {auditLog.wait}</div>
         ) : auditLog.loading && auditLog.entries.length === 0 ? (
           <p className="muted">{t("sidebarPanel.auditLog.loading")}</p>
         ) : (
@@ -509,27 +560,28 @@ export default function SystemTab({ auditLog, adminToken, onImportWorkspace }: S
             <p className="muted">
               {t("sidebarPanel.auditLog.showingEntries", {
                 count: auditLog.total,
-                visible: auditLog.entries.length,
-                total: auditLog.total
+                visible: formatCount(auditLog.entries.length),
+                total: formatCount(auditLog.total)
               })}
             </p>
-            <table>
+            <table aria-labelledby="audit-title">
               <thead>
                 <tr>
-                  <th>{t("sidebarPanel.auditLog.columns.time")}</th>
-                  <th>{t("sidebarPanel.auditLog.columns.action")}</th>
-                  <th>{t("sidebarPanel.auditLog.columns.project")}</th>
-                  <th>{t("sidebarPanel.auditLog.columns.actor")}</th>
+                  {Object.entries(auditColumns).map(([column, label]) => (
+                    <th key={column} scope="col">{label}</th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
                 {auditLog.entries.length > 0 ? (
                   auditLog.entries.map((entry) => (
                     <tr key={entry.id}>
-                      <td>{formatProjectTimestamp(entry.ts)}</td>
-                      <td>{entry.action}</td>
-                      <td>{entry.project_name ?? entry.project_id ?? t("sidebarPanel.auditLog.workspace")}</td>
-                      <td>{entry.actor ?? t("sidebarPanel.auditLog.unknownActor")}</td>
+                      <td data-label={auditColumns.time}>{formatProjectTimestamp(entry.ts)}</td>
+                      <td data-label={auditColumns.action}><bdi>{entry.action}</bdi></td>
+                      <td data-label={auditColumns.project}>
+                        <bdi>{entry.project_name ?? entry.project_id ?? t("sidebarPanel.auditLog.workspace")}</bdi>
+                      </td>
+                      <td data-label={auditColumns.actor}><bdi>{entry.actor ?? t("sidebarPanel.auditLog.unknownActor")}</bdi></td>
                     </tr>
                   ))
                 ) : (

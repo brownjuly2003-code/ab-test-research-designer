@@ -51,7 +51,7 @@ class _ProjectsMixin(_MonitoringPlansMixin):
 
     def list_projects(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
         archived_filter = "" if include_archived else "WHERE projects.archived_at IS NULL"
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             rows = connection.execute(
                 f"""
                 SELECT
@@ -130,7 +130,7 @@ class _ProjectsMixin(_MonitoringPlansMixin):
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             total = connection.execute(
                 f"""
                 SELECT COUNT(*)
@@ -216,7 +216,7 @@ class _ProjectsMixin(_MonitoringPlansMixin):
             return row_to_project(self._require_active_project(row))
 
     def get_project(self, project_id: str, *, include_archived: bool = False) -> dict[str, Any] | None:
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             row = self._get_project_row(connection, project_id, include_archived=include_archived)
 
         if row is None:
@@ -332,30 +332,25 @@ class _ProjectsMixin(_MonitoringPlansMixin):
     def archive_project(self, project_id: str) -> dict[str, Any] | None:
         timestamp = datetime.now(UTC).isoformat()
         with self._transaction() as connection:
-            if not self._project_exists(connection, project_id):
-                return None
-            cursor = connection.execute(
+            row = connection.execute(
                 """
                 UPDATE projects
                 SET
                     archived_at = COALESCE(archived_at, ?),
                     updated_at = CASE WHEN archived_at IS NULL THEN ? ELSE updated_at END
                 WHERE id = ?
+                RETURNING archived_at
                 """,
                 (timestamp, timestamp, project_id),
-            )
+            ).fetchone()
 
-        if cursor.rowcount == 0:
-            return None
-
-        archived_project = self.get_project(project_id, include_archived=True)
-        if archived_project is None:
+        if row is None:
             return None
 
         return {
             "id": project_id,
             "archived": True,
-            "archived_at": archived_project.get("archived_at"),
+            "archived_at": row["archived_at"],
         }
 
     def delete_project(self, project_id: str) -> dict[str, Any] | None:
@@ -379,20 +374,16 @@ class _ProjectsMixin(_MonitoringPlansMixin):
         timestamp = datetime.now(UTC).isoformat()
 
         with self._transaction() as connection:
-            if not self._project_exists(connection, project_id):
-                return None
-            cursor = connection.execute(
+            connection.execute(
                 """
                 UPDATE projects
-                SET archived_at = NULL, updated_at = ?
-                WHERE id = ? AND archived_at IS NOT NULL
+                SET archived_at = NULL,
+                    updated_at = CASE WHEN archived_at IS NULL THEN updated_at ELSE ? END
+                WHERE id = ?
                 """,
                 (timestamp, project_id),
             )
-
-        if cursor.rowcount == 0:
-            return self.get_project(project_id, include_archived=True)
-
-        return self.get_project(project_id, include_archived=True)
+            row = self._get_project_row(connection, project_id)
+            return row_to_project(row) if row is not None else None
 
     # --- Execution layer (Phase C): exposure / conversion ingestion -----------------

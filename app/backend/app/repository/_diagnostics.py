@@ -1,18 +1,28 @@
 """Operational summary surfaced by /api/v1/diagnostics."""
 
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from app.backend.app.repository._core import _BackendCore
 
 
 class _DiagnosticsMixin(_BackendCore):
-    def get_diagnostics_summary(self) -> dict[str, Any]:
+    @contextmanager
+    def diagnostics_snapshot(self) -> Iterator[dict[str, Any]]:
+        # The write probe needs its own transaction. Finish it before reserving
+        # the (possibly only) connection for storage, API keys and the outbox.
+        probe = self._run_write_probe()
+        with self.read_snapshot():
+            yield self.get_diagnostics_summary(write_probe=probe)
+
+    def get_diagnostics_summary(self, *, write_probe: tuple[bool, str] | None = None) -> dict[str, Any]:
         disk_free_bytes = shutil.disk_usage(self.db_path.parent).free
         db_size_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
-        write_probe_ok, write_probe_detail = self._run_write_probe()
+        write_probe_ok, write_probe_detail = write_probe if write_probe is not None else self._run_write_probe()
 
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
             synchronous_raw = connection.execute("PRAGMA synchronous").fetchone()[0]
             sqlite_user_version = connection.execute("PRAGMA user_version").fetchone()[0]

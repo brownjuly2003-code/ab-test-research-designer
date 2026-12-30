@@ -17,7 +17,7 @@ from app.backend.app.evidence._common import (
 from app.backend.app.evidence.abx import verify_bundle
 from app.backend.app.evidence.pilot_records import inspect_external_pilot_bundle
 from app.backend.app.evidence.pipeline import run_protocol
-from app.backend.app.evidence.protocol_io import freeze
+from app.backend.app.evidence.protocol_io import freeze, load_protocol
 from app.backend.app.evidence.run_abx import publish_completed_run_abx
 from app.backend.app.evidence.runs import CompletedEvidenceRun
 from app.backend.app.evidence.stats_kernel import StatsKernelBuild
@@ -309,6 +309,34 @@ def test_run_protocol_binds_metric_definition_digest(tmp_path: Path) -> None:
             principal="pilot-operator",
             out_store=MemoryEvidenceRunStore(),
         )
+
+
+@pytest.mark.parametrize("treatment_users", [1000, 1100])
+def test_srm_publishes_actionable_preflight_without_estimates(
+    tmp_path: Path, treatment_users: int
+) -> None:
+    protocol = load_protocol(REPO_ROOT / "examples/synthetic/protocol.yaml")
+    aggregate = tmp_path / "aggregate.csv"
+    aggregate.write_text(
+        "control_users,control_conversions,treatment_users,treatment_conversions\n"
+        f"2000,240,{treatment_users},170\n",
+        encoding="utf-8",
+    )
+    store = MemoryEvidenceRunStore()
+    run = run_protocol(
+        freeze(protocol), aggregate, principal="simulation-operator", out_store=store
+    )
+    destination = tmp_path / "srm.tmk"
+    publish_completed_run_abx(store, run_id=run.run_id, destination=destination)
+    verified = verify_bundle(destination)
+    assert verified["valid"]
+    assert verified["additional_checks"]["statistical_replay"]["status"] == "not_applicable"
+    assert not any(artifact.role in {"estimate", "decision"} for artifact in run.artifacts)
+    (finding,) = [load_ijson_object(a.payload) for a in run.artifacts if a.role == "finding"]
+    assert finding["code"] == "ASSIGNMENT_SAMPLE_RATIO_MISMATCH"
+    assert "p-value" in finding["summary"]
+    guidance = finding["remediation"]["guidance"].lower()
+    assert "assignment" in guidance and "loss" in guidance and "preserve" in guidance
 
 
 def test_synthetic_aggregate_preserves_provenance_and_cannot_be_a_real_pilot(tmp_path: Path) -> None:

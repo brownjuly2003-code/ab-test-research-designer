@@ -135,6 +135,29 @@ POSTGRES_MIGRATIONS: Final[tuple[Migration, ...]] = (
             "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS role TEXT",
         ),
     ),
+    Migration(
+        version=19,
+        name="webhook_delivery_order",
+        statements=(
+            # A worker needs the earliest row across both statuses without sorting the backlog.
+            "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_ready "
+            "ON webhook_deliveries (next_attempt_at, id) "
+            "WHERE status IN ('pending', 'retrying') AND next_attempt_at IS NOT NULL",
+        ),
+    ),
+    Migration(
+        version=20,
+        name="unschedule_manual_webhook_tests",
+        statements=(
+            # Migration 15 also queued interrupted synchronous tests. Clear
+            # their leases so a stale worker cannot schedule another retry.
+            "UPDATE webhook_deliveries AS d "
+            "SET next_attempt_at = NULL, lease_expires_at = NULL "
+            "FROM audit_log AS a "
+            "WHERE d.next_attempt_at IS NOT NULL AND d.status IN ('pending', 'retrying') "
+            "AND a.id = d.event_id AND a.action = 'webhook.test'",
+        ),
+    ),
 )
 
 # What the running code requires the database to be. Readiness compares the version actually
@@ -162,21 +185,19 @@ def read_applied_schema_version(connection: Any) -> int:
 def apply_pending_migrations(connection: Any, *, applied_at: str) -> tuple[int, ...]:
     """Bring the database up to ``EXPECTED_POSTGRES_SCHEMA_VERSION``. Returns versions applied.
 
-    Runs under a session-level advisory lock so concurrent replicas serialise instead of racing
-    the same DDL. The caller's connection context commits on exit.
+    Hold the lock until the caller commits the new version or rolls back.
+    A failed statement aborts the transaction, so an explicit unlock could
+    mask the original error and leave a pooled session holding the lock.
     """
+    connection.execute("SELECT pg_advisory_xact_lock(?)", (MIGRATION_ADVISORY_LOCK_KEY,))
     connection.execute(SCHEMA_MIGRATIONS_DDL)
-    connection.execute("SELECT pg_advisory_lock(?)", (MIGRATION_ADVISORY_LOCK_KEY,))
-    try:
-        applied: list[int] = []
-        for migration in pending_migrations(read_applied_schema_version(connection)):
-            for statement in migration.statements:
-                connection.execute(statement)
-            connection.execute(
-                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-                (migration.version, migration.name, applied_at),
-            )
-            applied.append(migration.version)
-        return tuple(applied)
-    finally:
-        connection.execute("SELECT pg_advisory_unlock(?)", (MIGRATION_ADVISORY_LOCK_KEY,))
+    applied: list[int] = []
+    for migration in pending_migrations(read_applied_schema_version(connection)):
+        for statement in migration.statements:
+            connection.execute(statement)
+        connection.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+            (migration.version, migration.name, applied_at),
+        )
+        applied.append(migration.version)
+    return tuple(applied)

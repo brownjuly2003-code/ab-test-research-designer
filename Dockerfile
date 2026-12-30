@@ -47,6 +47,8 @@ RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt
 COPY pyproject.toml /app/pyproject.toml
 COPY setup.py /app/setup.py
 COPY app /app/app
+COPY examples/synthetic/protocol.yaml /app/examples/synthetic/protocol.yaml
+COPY examples/synthetic-guardrails/protocol.yaml /app/examples/synthetic-guardrails/protocol.yaml
 RUN pip install --no-cache-dir --no-deps .
 COPY --from=frontend-build /workspace/app/frontend/dist /app/app/frontend/dist
 

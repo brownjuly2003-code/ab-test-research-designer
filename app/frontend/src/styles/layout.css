@@ -197,7 +197,8 @@ body {
 /* ---- Workspace ---- */
 .page {
   min-height: calc(100vh - 60px);
-  padding: var(--space-6) var(--space-4) var(--space-8);
+  /* Scroll padding alone cannot move the last controls past fixed notices. */
+  padding: var(--space-6) var(--space-4) max(var(--space-8), var(--toast-height, 0px) + var(--space-5));
 }
 
 .workspace {

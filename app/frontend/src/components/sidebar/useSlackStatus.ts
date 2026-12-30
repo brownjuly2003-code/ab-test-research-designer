@@ -1,29 +1,42 @@
 import { useEffect, useState } from "react";
-import { useTranslation } from "react-i18next";
 
+import { useRetryMessage } from "../../hooks/useRetryMessage";
 import { requestSlackStatus, type SlackStatusResponse } from "../../lib/api";
+import { ApiHttpError, retryAfterDeadline, type RetryDeadline } from "../../lib/api/client";
 
-/**
- * Slack install status. Fetched when the API keys tab mounts, which is the same moment the
- * previous single-component sidebar fetched it (its effect was gated on `activeTab`).
- */
+type SlackCheck =
+  | { state: "loading" }
+  | { state: "ready"; status: SlackStatusResponse }
+  | { state: "failed"; sessionRequired: boolean; retry: RetryDeadline | null };
+
+// Fetch on tab entry or explicit retry. Changing language only translates the current state.
 export function useSlackStatus() {
-  const { t } = useTranslation();
-  const [status, setStatus] = useState<SlackStatusResponse | null>(null);
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [check, setCheck] = useState<SlackCheck>({ state: "loading" });
+  const loading = check.state === "loading";
+  const wait = useRetryMessage(check.state === "failed" ? check.retry : null);
 
   useEffect(() => {
-    setLoading(true);
-    setError("");
+    if (!loading) return;
+    let current = true;
     void requestSlackStatus()
-      .then((response) => setStatus(response))
-      .catch((caught) => {
-        setStatus(null);
-        setError(caught instanceof Error ? caught.message : t("sidebarPanel.slackApp.statusUnavailable"));
+      .then(status => {
+        if (current) setCheck({ state: "ready", status });
       })
-      .finally(() => setLoading(false));
-  }, [t]);
+      .catch((error: unknown) => {
+        if (!current) return;
+        const sessionRequired = error instanceof ApiHttpError && (error.status === 401 || error.status === 403);
+        setCheck({ state: "failed", sessionRequired, retry: retryAfterDeadline(error) });
+      });
+    return () => { current = false; };
+  }, [loading]);
 
-  return { status, error, loading };
+  return {
+    status: check.state === "ready" ? check.status : null,
+    loading,
+    sessionRequired: check.state === "failed" && check.sessionRequired,
+    wait,
+    retry() {
+      if (check.state === "failed" && !wait) setCheck({ state: "loading" });
+    }
+  };
 }

@@ -13,6 +13,8 @@ Plain strings are never inferred from content (no ``{``/``[`` + ``json.loads`` h
 dialect-specific statements should not rely on untyped JSON reuse.
 """
 
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
@@ -22,15 +24,19 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from app.backend.app.constants import METRIC_TYPE_FILTERS
-from app.backend.app.errors import ApiError
-from app.backend.app.redaction import database_host, redact_database_url
+from app.backend.app.redaction import (
+    database_host,
+    mask_storage_error,
+    redact_database_url,
+)
+from app.backend.app.repository._core import _TransactionScope
 from app.backend.app.repository._migrations import (
     EXPECTED_POSTGRES_SCHEMA_VERSION,
+    MIGRATION_ADVISORY_LOCK_KEY,
     apply_pending_migrations,
     read_applied_schema_version,
 )
 from app.backend.app.repository._rows import (
-    audit_row_to_record,
     project_list_row_to_record,
     template_row_to_record,
 )
@@ -101,6 +107,11 @@ class _PooledPostgresConnection:
         # the pooled connection was already returned to the pool by __exit__.
         return None
 
+    def server_cursor(self, *, name: str) -> Any:
+        if self._connection is None:
+            raise RuntimeError("Postgres connection is not open")
+        return self._connection.cursor(name=name)
+
     def execute(self, sql: str, params: Any = None) -> _PostgresCursorResult:
         if self._connection is None:
             raise RuntimeError("Postgres connection is not open")
@@ -113,8 +124,8 @@ class _PooledPostgresConnection:
 
 class PostgresBackend(SQLiteBackend):
     backend_name = "postgres"
-    # Psycopg starts a transaction implicitly. Pin the snapshot across all backup reads.
-    _workspace_snapshot_sql = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    # Psycopg starts a transaction implicitly. Keep the same snapshot across its reads.
+    _read_snapshot_sql = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
     # What this code REQUIRES the database to be. The version the database actually is gets read
     # back out of `schema_migrations`; readiness compares the two (see routes/system.readyz).
     schema_version = EXPECTED_POSTGRES_SCHEMA_VERSION
@@ -128,6 +139,7 @@ class PostgresBackend(SQLiteBackend):
         **_: Any,
     ) -> None:
         self.database_url = database_url
+        self._scope = _TransactionScope()
         self.db_path = Path(".")
         self.pool_size = max(1, int(pool_size))
         self.busy_timeout_ms = 0
@@ -142,13 +154,17 @@ class PostgresBackend(SQLiteBackend):
             open=False,
             kwargs={"autocommit": False, "row_factory": dict_row},
         )
-        self._pool.open(wait=True)
-        self._init_db()
-        # Normalize before versioned migrations so audit records still see scope=admin.
-        normalize = getattr(self, "normalize_legacy_admin_api_key_scopes", None)
-        if callable(normalize):
-            normalize()
-        self._apply_migrations()
+        try:
+            self._pool.open(wait=True)
+            self._init_db()
+            # Normalize before versioned migrations so audit records still see scope=admin.
+            normalize = getattr(self, "normalize_legacy_admin_api_key_scopes", None)
+            if callable(normalize):
+                normalize()
+            self._apply_migrations()
+        except BaseException:
+            self._pool.close()
+            raise
 
     def _apply_migrations(self) -> None:
         """Bring an existing database up to the schema this code expects.
@@ -162,7 +178,7 @@ class PostgresBackend(SQLiteBackend):
 
     def read_applied_schema_version(self) -> int:
         """The schema version the database actually carries, as opposed to the one we expect."""
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             return read_applied_schema_version(connection)
 
     def close(self) -> None:
@@ -208,6 +224,9 @@ class PostgresBackend(SQLiteBackend):
 
     def _init_db(self) -> None:
         with self._transaction() as connection:
+            # Concurrent CREATE TABLE IF NOT EXISTS can still race in pg_type
+            # when two replicas initialize the same empty schema.
+            connection.execute("SELECT pg_advisory_xact_lock(?)", (MIGRATION_ADVISORY_LOCK_KEY,))
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS projects (
@@ -586,7 +605,7 @@ class PostgresBackend(SQLiteBackend):
         archived_filter = "" if include_archived else "WHERE projects.archived_at IS NULL"
         hypothesis_expr = self._json_extract_expression("projects.payload_json", "hypothesis", "hypothesis_statement")
         metric_expr = self._json_extract_expression("projects.payload_json", "metrics", "metric_type")
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             rows = connection.execute(
                 f"""
                 SELECT
@@ -668,7 +687,7 @@ class PostgresBackend(SQLiteBackend):
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             total = connection.execute(
                 f"""
                 SELECT COUNT(*)
@@ -723,7 +742,7 @@ class PostgresBackend(SQLiteBackend):
         }
 
     def list_templates(self) -> list[dict[str, Any]]:
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             rows = connection.execute(
                 """
                 SELECT id, name, category, description, built_in, tags_json, payload_json, usage_count
@@ -733,87 +752,24 @@ class PostgresBackend(SQLiteBackend):
             ).fetchall()
         return [template_row_to_record(row) for row in rows]
 
-    def log_audit_entry(
-        self,
-        *,
-        action: str,
-        key_id: str | None = None,
-        actor: str,
-        request_id: str | None,
-        ip_address: str | None,
-        project_id: str | None = None,
-        project_name: str | None = None,
-        payload_diff: dict[str, list[Any]] | None = None,
-        ts: str | None = None,
-        dispatch_webhooks: bool = True,
-    ) -> dict[str, Any]:
-        timestamp = self._resolve_audit_timestamp(ts)
-        with self._transaction() as connection:
-            row = connection.execute(
-                """
-                INSERT INTO audit_log (
-                    ts,
-                    action,
-                    project_id,
-                    project_name,
-                    key_id,
-                    actor,
-                    request_id,
-                    payload_diff,
-                    ip_address
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                RETURNING id, ts, action, project_id, project_name, key_id, actor, request_id, payload_diff, ip_address
-                """,
-                (
-                    timestamp,
-                    action,
-                    project_id,
-                    project_name,
-                    key_id,
-                    actor,
-                    request_id,
-                    JsonParam(payload_diff) if payload_diff else None,
-                    ip_address,
-                ),
+    @contextmanager
+    def _audit_export_rows(self, sql: str, params: list[str]) -> Iterator[Iterable[Any]]:
+        # A normal psycopg cursor buffers the full result on the client.
+        with self._read_connection() as connection:
+            postgres = cast(_PooledPostgresConnection, connection)
+            with postgres.server_cursor(name="audit_export") as cursor:
+                cursor.execute(self._translate_sql(sql), self._adapt_params(params))
+                yield cursor
+
+    def get_diagnostics_summary(self, *, write_probe: tuple[bool, str] | None = None) -> dict[str, Any]:
+        write_probe_ok, write_probe_detail = write_probe if write_probe is not None else self._run_write_probe()
+
+        with self.read_snapshot() as connection:
+            # The diagnostics snapshot itself always uses REPEATABLE READ.
+            storage = connection.execute(
+                "SELECT pg_database_size(current_database()) AS db_size_bytes, "
+                "current_setting('default_transaction_isolation') AS isolation_level"
             ).fetchone()
-
-            if row is None:
-                raise ApiError("Audit event not found", error_code="audit_event_not_found", status_code=500)
-            event = audit_row_to_record(row)
-
-            # Durable outbox (F-09), mirroring the SQLite path: delivery rows
-            # commit with the audit row, the worker is nudged after commit.
-            enqueued = 0
-            if dispatch_webhooks and self.webhook_service is not None:
-                subscriptions = self.list_matching_webhook_subscriptions(
-                    event_type=action,
-                    key_id=key_id,
-                )
-                for subscription in subscriptions:
-                    self._insert_webhook_delivery(
-                        connection,
-                        subscription_id=str(subscription["id"]),
-                        event_id=int(event["id"]),
-                        status="pending",
-                        next_attempt_at=timestamp,
-                    )
-                    enqueued += 1
-
-        if enqueued and self.webhook_service is not None:
-            try:
-                self.webhook_service.notify_enqueued()
-            except Exception:
-                pass
-        return event
-
-    def get_diagnostics_summary(self) -> dict[str, Any]:
-        write_probe_ok, write_probe_detail = self._run_write_probe()
-
-        with self._transaction() as connection:
-            db_size_bytes = connection.execute(
-                "SELECT pg_database_size(current_database()) AS db_size_bytes"
-            ).fetchone()["db_size_bytes"]
             projects_total = connection.execute(
                 "SELECT COUNT(*) FROM projects WHERE archived_at IS NULL"
             ).fetchone()[0]
@@ -841,15 +797,16 @@ class PostgresBackend(SQLiteBackend):
             "db_path": redact_database_url(self.database_url),
             "db_parent_path": database_host(self.database_url),
             "db_exists": True,
-            "db_size_bytes": int(db_size_bytes),
-            "disk_free_bytes": 0,
+            "db_size_bytes": int(storage["db_size_bytes"]),
+            # PostgreSQL reports database size, but the server's free disk space is unknown.
+            "disk_free_bytes": None,
             "schema_version": applied_schema_version,
             "sqlite_user_version": applied_schema_version,
             "busy_timeout_ms": 0,
             "journal_mode": "POSTGRES",
-            "synchronous": "READ COMMITTED",
+            "synchronous": str(storage["isolation_level"]).upper(),
             "write_probe_ok": write_probe_ok,
-            "write_probe_detail": write_probe_detail,
+            "write_probe_detail": mask_storage_error(write_probe_detail),
             "projects_total": int(projects_total),
             "archived_projects_total": int(archived_projects_total),
             "analysis_runs_total": int(analysis_runs_total),
@@ -866,9 +823,27 @@ class PostgresBackend(SQLiteBackend):
 
     def _run_write_probe(self) -> tuple[bool, str]:
         try:
+            # BEGIN succeeds even for a read-only role. Check the columns used by
+            # create_project and update_project without firing triggers or changing
+            # the caller's transaction. Column checks also accept table grants.
             with self._transaction() as connection:
-                connection.execute("BEGIN")
-                connection.execute("ROLLBACK")
+                probe = connection.execute(
+                    """
+                    SELECT current_setting('transaction_read_only') AS read_only,
+                           bool_and(has_column_privilege('projects', field, 'INSERT')) AS can_insert,
+                           bool_and(has_column_privilege('projects', field, 'UPDATE'))
+                               FILTER (WHERE on_update) AS can_update
+                    FROM (VALUES ('id', false), ('project_name', true), ('payload_json', true),
+                                 ('payload_schema_version', true), ('created_at', false), ('updated_at', true))
+                         AS project_fields(field, on_update)
+                    """
+                ).fetchone()
+            if probe["read_only"] != "off":
+                return False, "PostgreSQL transaction is read-only"
+            if not probe["can_insert"]:
+                return False, "Missing INSERT privileges on projects"
+            if not probe["can_update"]:
+                return False, "Missing UPDATE privileges on projects"
             return True, "BEGIN succeeded"
         except Exception as exc:
             return False, str(exc)

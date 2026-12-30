@@ -173,6 +173,34 @@ test("keeps a long imported draft name and its close button on screen", async ({
   await expect(notice).toHaveCount(0, { timeout: 1000 });
 });
 
+test("keeps the current draft when a file has invalid UTF-8 and accepts a valid retry", async ({ page }) => {
+  const draft: ExperimentInput = JSON.parse(readFileSync(new URL("../fixtures/sample-project.json", import.meta.url), "utf8"));
+  const key = "ab-test-research-designer:draft:v1";
+  const savedDraft = () => page.evaluate(key => localStorage.getItem(key), key);
+  await page.goto("/?admin=1");
+  await page.getByRole("button", { name: "Load example" }).click();
+  const title = page.locator("#project-project_name");
+  await title.fill("Current draft");
+  await expect.poll(savedDraft).toContain("Current draft");
+  const before = await savedDraft();
+
+  const input = page.getByLabel("Import draft file");
+  draft.project.project_name = "Draft \uFFFD";
+  const valid = Buffer.from("\uFEFF" + JSON.stringify(draft));
+  const damaged = Buffer.from(valid);
+  const marker = damaged.indexOf("\uFFFD");
+  expect(marker).toBeGreaterThan(0);
+  damaged[marker] = 0xff;
+  const file = { name: "draft.json", mimeType: "application/json" };
+  await input.setInputFiles({ ...file, buffer: damaged });
+  await expect(page.getByRole("alert").filter({ hasText: "Choose a draft file saved in UTF-8. Your current draft is unchanged." }).first()).toBeVisible();
+  await expect(title).toHaveValue("Current draft");
+  expect(await savedDraft()).toBe(before);
+  await input.setInputFiles({ ...file, buffer: valid });
+  await expect(title).toHaveValue(draft.project.project_name);
+  await expect.poll(savedDraft).toContain(draft.project.project_name);
+});
+
 test("keeps the newest draft error visible and earlier errors reachable by keyboard", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 360 });
   await page.goto("/");
@@ -722,7 +750,7 @@ async function expectUncovered(target: Locator) {
   const overlap = () => target.evaluate(el => {
     const box = el.getBoundingClientRect();
     const top = document.querySelector(".topbar")!.getBoundingClientRect().bottom;
-    const notices = Array.from(document.querySelectorAll('[role="alert"][aria-live="polite"] > [role="status"]'));
+    const notices = Array.from(document.querySelectorAll('[role="alert"][aria-live="polite"]:has(> [data-type])'));
     const bottom = Math.min(innerHeight, ...notices.map(notice => notice.getBoundingClientRect())
       .filter(rect => rect.left < box.right && rect.right > box.left).map(rect => rect.top));
     return Math.max(0, top - box.top, -box.top, box.bottom - bottom);
@@ -934,8 +962,12 @@ async function checkLiveWinProbability(page: Page, path: string, sign: "<" | "="
   const toggle = page.getByRole("button", { name: /Live experiment/ });
   if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
   const live = page.getByRole("region", { name: /Live experiment/ });
+  const refresh = live.getByRole("button", { name: "Refresh live stats" });
+  await expect(refresh).toBeEnabled();
+  // The button can have a stable bounding box while the opening accordion still clips it.
+  await expect.poll(() => live.evaluate(region => region.getAnimations().length)).toBe(0);
   const response = page.waitForResponse(`**${path}/live-stats`);
-  await live.getByRole("button", { name: "Refresh live stats" }).click();
+  await refresh.click();
   const probability = (await (await response).json()).comparisons[0].probability_treatment_beats_control;
   const label = (cutoff * 100).toFixed(2);
   expect((probability * 100).toFixed(2)).toBe(label);
@@ -1936,6 +1968,20 @@ for (const theme of ["Light", "Dark"]) {
 test.describe("survival chart on a touchscreen", () => {
   test.use({ hasTouch: true });
 
+  async function lastCurveBounds(chart: Locator) {
+    const curve = chart.locator(".recharts-line-curve").last();
+    let bounds = { x: 0, y: 0, width: 0, height: 0 };
+    // A language change replaces the paths. A detached path reports an empty box.
+    await expect.poll(async () => {
+      bounds = await curve.evaluate(node => {
+        const { x, y, width, height } = (node as SVGGraphicsElement).getBBox();
+        return { x, y, width, height };
+      });
+      return Math.min(bounds.width, bounds.height);
+    }).toBeGreaterThan(0);
+    return bounds;
+  }
+
   test("keeps the values for the tapped time inside the narrow result card", async ({ page }) => {
     const { chart } = await runTenArmSurvivalAnalysis(page);
     await page.setViewportSize({ width: 320, height: 844 });
@@ -1943,11 +1989,8 @@ test.describe("survival chart on a touchscreen", () => {
     await expect(chart.getByRole("application")).toHaveAccessibleName(/Каплана/);
     const plot = chart.getByRole("application");
     const tooltip = chart.locator(".recharts-default-tooltip");
-    const lastCurve = chart.locator(".recharts-line-curve").last();
-    const points = await lastCurve.evaluate(node => {
-      const { x, y, width, height } = (node as SVGGraphicsElement).getBBox();
-      return { first: { x: x + 1, y: y + height / 2 }, last: { x: x + width - 1, y: y + height / 2 } };
-    });
+    const { x, y, width, height } = await lastCurveBounds(chart);
+    const points = { first: { x: x + 1, y: y + height / 2 }, last: { x: x + width - 1, y: y + height / 2 } };
     await plot.tap({ position: points.last });
     await expect(tooltip.locator(".recharts-tooltip-label")).toHaveText("10");
     await expect(tooltip.getByRole("listitem")).toContainText(["Группа 10"]);
@@ -1994,10 +2037,8 @@ test.describe("survival chart on a touchscreen", () => {
     await page.setViewportSize({ width: 320, height: 568 });
     await page.locator("select.lang-select").selectOption("ru");
     await expect(chart.getByRole("application")).toHaveAccessibleName(/Каплана/);
-    const position = await chart.locator(".recharts-line-curve").last().evaluate(curve => {
-      const { x, y, width, height } = (curve as SVGGraphicsElement).getBBox();
-      return { x: x + width / 10, y: y + height / 2 }; // Time 1 of 10.
-    });
+    const { x, y, width, height } = await lastCurveBounds(chart);
+    const position = { x: x + width / 10, y: y + height / 2 }; // Time 1 of 10.
     await chart.getByRole("application").tap({ position });
     const tooltip = chart.locator(".recharts-default-tooltip");
     const time = tooltip.locator(".recharts-tooltip-label");
@@ -2015,13 +2056,17 @@ test.describe("survival chart on a touchscreen", () => {
     await expect(rows.first()).toBeInViewport({ ratio: 1 });
     await expect(rows.last()).not.toBeInViewport({ ratio: 1 });
     const session = await page.context().newCDPSession(page);
+    // Model a drag at 1 px/ms followed by a hold before release. Otherwise the next tap
+    // can stop a fling instead of activating the cell. CDP timestamps are in seconds.
+    const dragStartMs = Date.now() - 500;
     try {
       await session.send("Input.dispatchTouchEvent", {
-        type: "touchStart", touchPoints: [{ x: start.x, y: start.y }]
+        type: "touchStart", touchPoints: [{ x: start.x, y: start.y }], timestamp: dragStartMs / 1000
       });
       for (const distance of [30, 85, 145, 190]) {
         await session.send("Input.dispatchTouchEvent", {
-          type: "touchMove", touchPoints: [{ x: start.x, y: start.y - distance }]
+          type: "touchMove", touchPoints: [{ x: start.x, y: start.y - distance }],
+          timestamp: (dragStartMs + distance) / 1000
         });
       }
       await expect(time).toHaveText("1", { timeout: 3000 });
@@ -3465,7 +3510,7 @@ test("restores one copy when a workspace backup is selected twice during validat
   } finally {
     release();
   }
-  await expect(page.getByText(/Imported workspace backup: 1 project\(s\)/).first()).toBeVisible();
+  await expect(page.getByText(/Imported workspace backup: 1 project,/).first()).toBeVisible();
   await expect(onboarding).toBeEnabled();
   const response = await request.get("/api/v1/projects", { params: { q: name, include_archived: true } });
   expect(response.ok()).toBe(true);
@@ -3522,7 +3567,7 @@ test("does not import a workspace validated under a previous session token", asy
   expect((await result.json()).total).toBe(1);
 });
 
-function workspaceFile(title: string) {
+function workspaceFile(title: string, schemaVersion: number | string = 1) {
   const payload: ExperimentInput = JSON.parse(readFileSync(new URL("../fixtures/sample-project.json", import.meta.url), "utf8"));
   const name = `Demo - ${title}`;
   payload.project.project_name = name;
@@ -3530,12 +3575,111 @@ function workspaceFile(title: string) {
   return {
     name: "restore.json", mimeType: "application/json",
     buffer: Buffer.from(JSON.stringify({
-      schema_version: 1, generated_at: timestamp, analysis_runs: [], export_events: [],
+      schema_version: schemaVersion, generated_at: timestamp, analysis_runs: [], export_events: [],
       projects: [{ id: "original", project_name: name, payload_schema_version: 1, payload,
         created_at: timestamp, updated_at: timestamp }]
     }))
   };
 }
+
+for (const schemaVersion of ["1", "1.0", " +0_1.00 "]) {
+  test(`restores a legacy workspace with string schema version "${schemaVersion}" unchanged`, async ({ page, request }) => {
+    const title = `Legacy schema ${Date.now()}`;
+    const file = workspaceFile(title, schemaVersion);
+    const submissions: (Buffer | null)[] = [];
+    page.on("request", req => {
+      if (req.url().endsWith("/api/v1/workspace/import")) submissions.push(req.postDataBuffer());
+    });
+    await page.goto("/");
+    await expect(page.getByRole("button", { name: "Import project", exact: true })).toBeEnabled();
+    const check = page.waitForResponse("**/api/v1/workspace/validate");
+    await page.getByLabel("Import workspace file").setInputFiles(file);
+    const validated = await check;
+    expect(await validated.json()).toMatchObject({ status: "valid", schema_version: 1 });
+    await expect(page.getByText(/Imported workspace backup: 1 project/).first()).toBeVisible();
+    expect(submissions).toEqual([file.buffer]);
+    const result = await request.get("/api/v1/projects", { params: { q: title } });
+    const { projects, total } = await result.json();
+    expect(total).toBe(1);
+    await expect(await request.delete(`/api/v1/projects/${projects[0].id}`)).toBeOK();
+  });
+}
+
+test("rejects an out-of-range workspace project version and restores the exact SQLite limit", async ({ page, request }) => {
+  const title = `Version boundary ${Date.now()}`;
+  const file = workspaceFile(title);
+  // JavaScript numbers round both of these SQLite boundary values to the same number.
+  const withVersion = (version: string) => ({
+    ...file,
+    buffer: Buffer.from(file.buffer.toString("utf8").replace('"payload_schema_version":1', `"payload_schema_version":${version}`))
+  });
+  let writes = 0;
+  page.on("request", request => {
+    if (request.url().endsWith("/api/v1/workspace/import")) writes++;
+  });
+  await page.goto("/");
+  const picker = page.getByRole("button", { name: "Import project", exact: true });
+  const input = page.getByLabel("Import workspace file");
+  await expect(picker).toBeEnabled();
+  await input.setInputFiles(withVersion("9223372036854775808"));
+  const error = page.getByText(/A project version number is outside the range/);
+  await expect(error.first()).toBeVisible();
+  await expect(picker).toBeEnabled();
+  expect(writes).toBe(0);
+
+  await input.setInputFiles(withVersion("9223372036854775807"));
+  await expect(page.getByText(/Imported workspace backup: 1 project/).first()).toBeVisible();
+  await expect(error).toHaveCount(0);
+  expect(writes).toBe(1);
+  const result = await request.get("/api/v1/projects", { params: { q: title } });
+  const { projects, total } = await result.json();
+  expect(total).toBe(1);
+  expect(await result.text()).toMatch(/"payload_schema_version":\s*9223372036854775807\b/);
+  await expect(await request.delete(`/api/v1/projects/${projects[0].id}`)).toBeOK();
+});
+
+for (const viewport of [{ width: 1280, height: 850 }, { width: 360, height: 740 }]) {
+  test(`keeps workspace buttons reachable under persistent alerts at ${viewport.width}px`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await page.goto("/?admin=1");
+    const picker = page.getByRole("button", { name: "Import workspace JSON", exact: true });
+    await expect(picker).toBeEnabled();
+    const broken = { name: "broken.json", mimeType: "application/json", buffer: Buffer.from("{") };
+    const alerts = page.locator('[role="alert"][data-type="error"]');
+    await page.getByLabel("Import draft file").setInputFiles(broken);
+    await expect(alerts).toHaveCount(1);
+    await page.locator("aside").getByLabel("Import workspace file").setInputFiles(broken);
+    await expect(alerts).toHaveCount(2);
+    await picker.evaluate(el => el.scrollIntoView({ block: "end", behavior: "instant" }));
+    await expectUncovered(picker);
+    await expectUncovered(page.getByRole("button", { name: "Export workspace JSON" }));
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), picker.click()]);
+    await chooser.setFiles([]);
+    await expect(alerts).toHaveCount(2);
+  });
+}
+
+test("keeps the Chinese backup alert dismissible on a narrow screen", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.goto("/?lang=zh");
+  await expect(page.getByRole("button", { name: "导入项目", exact: true })).toBeEnabled();
+  await page.getByLabel("导入工作区文件").setInputFiles({
+    name: "broken.json", mimeType: "application/json", buffer: Buffer.from("{")
+  });
+
+  const alert = page.locator('[role="alert"][aria-live="assertive"]');
+  await expect(alert).toContainText("备份文件的 JSON 格式有误");
+  const close = alert.getByRole("button", { name: "关闭通知" });
+  const size = await close.evaluate(button => {
+    const text = document.createRange();
+    text.selectNodeContents(button);
+    return { lines: text.getClientRects().length, width: button.clientWidth, height: button.clientHeight };
+  });
+  expect(size.lines).toBe(1);
+  expect(Math.min(size.width, size.height)).toBeGreaterThanOrEqual(24);
+  await close.click();
+  await expect(alert).toHaveCount(0);
+});
 
 test("requires a matching workspace validation before writing and reports an unconfirmed import", async ({ page, request }) => {
   const title = `Unconfirmed restore ${Date.now()}`;
@@ -3564,8 +3708,18 @@ test("requires a matching workspace validation before writing and reports an unc
   await expect(page.getByText(/Backup validation could not be confirmed/).first()).toBeVisible();
   await input.setInputFiles(file);
   await expect(page.getByText(/Import could not be confirmed/).first()).toBeVisible();
+  await expect(page.getByText(/Backup validation could not be confirmed/)).toHaveCount(0);
   await expect(page.getByText(/Imported workspace backup:/)).toHaveCount(0);
   await expect(page.getByRole("button", { name: new RegExp(title) })).toBeVisible();
+  // A later preflight failure cannot rule out the earlier committed write.
+  const broken = { name: "broken.json", mimeType: "application/json", buffer: Buffer.from("{") };
+  const alerts = page.locator('[role="alert"][data-type="error"]');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await input.setInputFiles(broken);
+    await expect(picker).toBeEnabled();
+    await expect(alerts.filter({ hasText: "invalid JSON" })).toHaveCount(1);
+    await expect(alerts.filter({ hasText: "Import could not be confirmed" })).toHaveCount(1);
+  }
   expect(writes).toBe(1);
   const result = await request.get("/api/v1/projects", { params: { q: title } });
   const { projects, total } = await result.json();
@@ -3576,6 +3730,7 @@ test("requires a matching workspace validation before writing and reports an unc
 test("resumes rate-limited workspace validation and import only on request", async ({ page, request }) => {
   const title = `Limited restore ${Date.now()}`;
   const file = workspaceFile(title);
+  file.buffer = Buffer.concat([Buffer.from("\uFEFF"), file.buffer]);
   file.name = "workspace-" + "LongFileName".repeat(15) + ".json";
   await page.setViewportSize({ width: 360, height: 780 });
   const attempts: string[] = [];
@@ -3721,7 +3876,7 @@ test("exports the workspace and imports the same bundle back", async ({ page }) 
   });
   await expect(
     page.getByText(
-      new RegExp(`Imported workspace backup: ${String(importedProjectCount)} project\\(s\\)`)
+      `Imported workspace backup: ${importedProjectCount.toLocaleString("en")} ${importedProjectCount === 1 ? "project" : "projects"},`
     ).first()
   ).toBeVisible();
 });
@@ -3884,8 +4039,7 @@ test("keeps translated sequential limits readable in a narrow restored demo", as
     const tooltip = region.locator(".recharts-tooltip-wrapper");
     // A mouse left over the first look must not mask the keyboard selection.
     await plot.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
-    const box = (await plot.boundingBox())!;
-    await page.mouse.move(box.x + 56, box.y + 100);
+    await plot.hover({ position: { x: 56, y: 100 } });
     await expect(tooltip).toContainText(`${labels.look} 1`, { timeout: 3000 });
     if (lang === "ru") {
       await expect(page.getByRole("status").filter({ hasText: /Saved stopping limits/ })).toBeInViewport();
@@ -3939,7 +4093,9 @@ test("keeps translated sequential limits readable in a narrow restored demo", as
       });
     });
     expect.soft(whole, lang).toBe(true);
-    await page.mouse.move(box.x + box.width - 24, box.y + 100);
+    // Arrow-key navigation can scroll the plot to make room for the readout.
+    const width = await plot.evaluate(el => el.getBoundingClientRect().width);
+    await plot.hover({ position: { x: width - 24, y: 100 } });
     await expect(tooltip).toContainText(`${labels.look} 2`, { timeout: 3000 });
     if (lang === "ru" || lang === "ar") {
       await verifyTableArrows(page, region.getByRole("table"), plot, lang === "ar");
@@ -4424,7 +4580,7 @@ test("finds and opens the oldest project after restoring more than one list page
       schema_version: 1, generated_at: projects[50].updated_at, projects, analysis_runs: [legacyRun], export_events: []
     }))
   });
-  await expect(page.getByText(/Imported workspace backup: 51 project\(s\)/).first()).toBeVisible();
+  await expect(page.getByText(/Imported workspace backup: 51 projects,/).first()).toBeVisible();
   const oldest = projects[0].project_name;
   await page.locator("#saved-projects-search").fill(oldest);
   const open = page.getByRole("button", { name: oldest, exact: true });

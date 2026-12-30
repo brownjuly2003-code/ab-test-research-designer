@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
@@ -53,7 +54,7 @@ def _prepare_running_origin(repository: ProjectRepository) -> None:
 
 
 def _downgrade_run_artifacts_to_v2(database_path: Path) -> None:
-    with sqlite3.connect(database_path) as connection, connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.executescript(
             """
             CREATE TABLE run_artifacts_v2 (
@@ -112,7 +113,7 @@ def test_sql_run_store_is_append_only_explicit_and_survives_restart(
     restarted_store = restarted_repository.create_evidence_run_store(artifact_root)
     assert restarted_store.get(run.run_id) == run
 
-    with sqlite3.connect(database_path) as connection:
+    with closing(sqlite3.connect(database_path)) as connection:
         run_columns = {
             str(row[1])
             for row in connection.execute("PRAGMA table_info(evidence_runs)")
@@ -160,7 +161,7 @@ def test_evidence_schema_v3_migrates_existing_runs_and_allows_method_role(
     restarted_store = restarted_repository.create_evidence_run_store(artifact_root)
     assert restarted_store.get(run.run_id) == run
 
-    with sqlite3.connect(database_path) as connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         versions = connection.execute(
             "SELECT version FROM evidence_schema_migrations ORDER BY version"
         ).fetchall()
@@ -248,7 +249,7 @@ def test_sql_run_store_rolls_back_the_whole_record_on_artifact_failure(
     store = repository.create_evidence_run_store(tmp_path / "artifacts")
     _prepare_running_origin(repository)
     run = completed_asos_run()
-    with sqlite3.connect(database_path) as connection, connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute(
             """
             CREATE TRIGGER reject_evidence_estimate
@@ -264,7 +265,7 @@ def test_sql_run_store_rolls_back_the_whole_record_on_artifact_failure(
         store.create(run)
 
     assert store.get(run.run_id) is None
-    with sqlite3.connect(database_path) as connection:
+    with closing(sqlite3.connect(database_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM evidence_runs").fetchone() == (0,)
         assert connection.execute("SELECT COUNT(*) FROM run_artifacts").fetchone() == (0,)
         assert connection.execute("SELECT COUNT(*) FROM evidence_artifacts").fetchone() == (0,)
@@ -279,7 +280,7 @@ def test_sql_run_store_rejects_corrupt_artifact_payloads(tmp_path: Path) -> None
     _prepare_running_origin(repository)
     run = completed_asos_run()
     assert store.create(run) is True
-    with sqlite3.connect(database_path) as connection, connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         storage_key = connection.execute(
             """
             SELECT evidence_artifacts.storage_key
@@ -305,7 +306,7 @@ def test_sql_run_store_rejects_current_ledger_with_partial_schema(
     artifact_root = tmp_path / "artifacts"
     repository.create_evidence_run_store(artifact_root)
     repository.close()
-    with sqlite3.connect(database_path) as connection, connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute("DROP TABLE run_artifacts")
         connection.execute(
             "CREATE TABLE run_artifacts (run_id TEXT NOT NULL, path TEXT NOT NULL)"
@@ -325,7 +326,7 @@ def test_sql_run_store_rejects_a_noncanonical_migration_ledger(
     artifact_root = tmp_path / "artifacts"
     repository.create_evidence_run_store(artifact_root)
     repository.close()
-    with sqlite3.connect(database_path) as connection, connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute(
             "UPDATE evidence_schema_migrations SET name = 'unexpected' WHERE version = 2"
         )

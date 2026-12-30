@@ -37,7 +37,7 @@ class _QualityRollupMixin(_BackendCore):
         Purely diagnostic — it does not change any rollup or verdict. All three are zero when no
         identity links exist, so the indicator is hidden in the common case.
         """
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             if not self._project_exists(connection, experiment_id):
                 return None
             linked = connection.execute(
@@ -109,7 +109,7 @@ class _QualityRollupMixin(_BackendCore):
         block is hidden in the common case. Purely informational — the exclusion already happened in
         the rollup; this reports it.
         """
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             if not self._project_exists(connection, experiment_id):
                 return None
             row = connection.execute(
@@ -182,7 +182,7 @@ class _QualityRollupMixin(_BackendCore):
         ``converted_users``, ``value_sum``, ``value_sq_sum``, ``value_centered_ss``).
         Raw second moment stays for compatibility; ``value_centered_ss`` is the stable two-pass SS.
         """
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             if not self._project_exists(connection, experiment_id):
                 return None
             row = connection.execute(
@@ -224,7 +224,7 @@ class _QualityRollupMixin(_BackendCore):
         Counts are over conversion *events*. Informational only — does not change the primary
         rollup or any verdict. ISO-8601 comparison stays in Python for SQLite/Postgres parity.
         """
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             if not self._project_exists(connection, experiment_id):
                 return None
             rows = connection.execute(
@@ -267,7 +267,7 @@ class _QualityRollupMixin(_BackendCore):
         Surfaces treated vs holdout N under the same contract *before* effect estimation so a
         policy mismatch is visible. Returns ``None`` if the experiment does not exist.
         """
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             if not self._project_exists(connection, experiment_id):
                 return None
             treated_n = connection.execute(
@@ -283,11 +283,11 @@ class _QualityRollupMixin(_BackendCore):
                 (experiment_id,),
             ).fetchone()["n"]
 
-        exclusion = self.get_exclusion_summary(experiment_id, metric_name) or {
-            "manual_filtered": 0,
-            "rate_spike_filtered": 0,
-            "total_filtered": 0,
-        }
+            exclusion = self.get_exclusion_summary(experiment_id, metric_name) or {
+                "manual_filtered": 0,
+                "rate_spike_filtered": 0,
+                "total_filtered": 0,
+            }
         manual = int(exclusion["manual_filtered"] or 0)
         spike = int(exclusion["rate_spike_filtered"] or 0)
         treated_users = int(treated_n or 0)

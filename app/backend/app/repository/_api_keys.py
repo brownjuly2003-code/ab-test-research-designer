@@ -16,7 +16,7 @@ ISSUED_API_KEY_SCOPES: Final[frozenset[str]] = frozenset({"read", "write"})
 
 class _ApiKeysMixin(_BackendCore):
     def has_api_keys(self) -> bool:
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             row = connection.execute(
                 """
                 SELECT 1
@@ -33,7 +33,7 @@ class _ApiKeysMixin(_BackendCore):
             "read": ("read", "write"),
         }
         scopes = scope_filters.get(scope) if scope is not None else None
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             if scopes is None:
                 row = connection.execute(
                     """
@@ -62,37 +62,28 @@ class _ApiKeysMixin(_BackendCore):
         Pre-F-09 keys labeled ``admin`` never received operator privileges; they
         behaved as write keys with a misleading label. Normalization is idempotent.
         """
-        with self._transaction() as connection:
+        with self.audited_write() as connection:
             rows = connection.execute(
-                """
-                SELECT id
-                FROM api_keys
-                WHERE scope = 'admin'
-                """
-            ).fetchall()
-            if not rows:
-                return 0
-            connection.execute(
                 """
                 UPDATE api_keys
                 SET scope = 'write'
                 WHERE scope = 'admin'
+                RETURNING id
                 """
-            )
-        key_ids = [str(row["id"]) for row in rows]
-        log_audit = getattr(self, "log_audit_entry", None)
-        if callable(log_audit):
-            for key_id in key_ids:
-                log_audit(
-                    action="api_key_scope_normalized",
-                    key_id=key_id,
-                    actor="system:schema_migration",
-                    request_id=None,
-                    ip_address=None,
-                    payload_diff={"scope": ["admin", "write"]},
-                    dispatch_webhooks=False,
-                )
-        return len(key_ids)
+            ).fetchall()
+            log_audit = getattr(self, "log_audit_entry", None)
+            if callable(log_audit):
+                for row in rows:
+                    log_audit(
+                        action="api_key_scope_normalized",
+                        key_id=str(row["id"]),
+                        actor="system:schema_migration",
+                        request_id=None,
+                        ip_address=None,
+                        payload_diff={"scope": ["admin", "write"]},
+                        dispatch_webhooks=False,
+                    )
+        return len(rows)
 
     def create_api_key(
         self,
@@ -158,7 +149,7 @@ class _ApiKeysMixin(_BackendCore):
         }
 
     def list_api_keys(self) -> dict[str, Any]:
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             rows = connection.execute(
                 """
                 SELECT
@@ -229,10 +220,12 @@ class _ApiKeysMixin(_BackendCore):
                     error_code="api_key_not_revoked",
                     status_code=409,
                 )
-            connection.execute(
-                "DELETE FROM api_keys WHERE id = ?",
+            cursor = connection.execute(
+                "DELETE FROM api_keys WHERE id = ? AND revoked_at IS NOT NULL",
                 (api_key_id,),
             )
+            if cursor.rowcount == 0:
+                return None
 
         return {
             "id": api_key_id,
@@ -245,30 +238,10 @@ class _ApiKeysMixin(_BackendCore):
         with self._transaction() as connection:
             row = connection.execute(
                 """
-                SELECT
-                    id,
-                    name,
-                    scope,
-                    role,
-                    created_at,
-                    last_used_at,
-                    revoked_at,
-                    rate_limit_requests,
-                    rate_limit_window_seconds
-                FROM api_keys
+                UPDATE api_keys
+                SET last_used_at = ?
                 WHERE key_hash = ? AND revoked_at IS NULL
-                """,
-                (key_hash,),
-            ).fetchone()
-            if row is None:
-                return None
-            connection.execute(
-                "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
-                (last_used_at, row["id"]),
-            )
-            row = connection.execute(
-                """
-                SELECT
+                RETURNING
                     id,
                     name,
                     scope,
@@ -278,10 +251,8 @@ class _ApiKeysMixin(_BackendCore):
                     revoked_at,
                     rate_limit_requests,
                     rate_limit_window_seconds
-                FROM api_keys
-                WHERE id = ?
                 """,
-                (row["id"],),
+                (last_used_at, key_hash),
             ).fetchone()
 
         if row is None:

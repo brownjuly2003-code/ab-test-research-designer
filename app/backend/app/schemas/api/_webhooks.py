@@ -1,8 +1,25 @@
 """Webhook subscription and delivery payloads."""
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+
+def _normalize_event_filter(values: list[str]) -> list[str]:
+    events = [name for value in values if (name := value.strip())]
+    if values and not events:
+        raise ValueError("Provide at least one event name or use [] for all events")
+    return events
+
+
+def _http_response_code(code: int | None) -> int | None:
+    # Some receivers send numbers outside the HTTP range. Keep the original in
+    # the stored diagnostic without making the whole history unreadable to clients.
+    return code if code is not None and 100 <= code <= 599 else None
+
+
+EventFilter = Annotated[list[str], AfterValidator(_normalize_event_filter)]
+ResponseCode = Annotated[int | None, AfterValidator(_http_response_code)]
 
 
 class WebhookSubscriptionCreateRequest(BaseModel):
@@ -12,13 +29,12 @@ class WebhookSubscriptionCreateRequest(BaseModel):
     target_url: str = Field(min_length=1, max_length=2000)
     secret: str = Field(min_length=1, max_length=200)
     format: Literal["generic", "slack"]
-    event_filter: list[str] = Field(default_factory=list)
+    event_filter: EventFilter = Field(default_factory=list)
     scope: Literal["global", "api_key"]
     api_key_id: str | None = None
 
     @model_validator(mode="after")
     def validate_scope(self) -> "WebhookSubscriptionCreateRequest":
-        self.event_filter = [value.strip() for value in self.event_filter if value.strip()]
         if self.scope == "api_key" and not self.api_key_id:
             raise ValueError("api_key_id is required for api_key scope")
         if self.scope == "global" and self.api_key_id is not None:
@@ -30,14 +46,8 @@ class WebhookSubscriptionUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool | None = None
-    event_filter: list[str] | None = None
+    event_filter: EventFilter | None = None
     target_url: str | None = Field(default=None, min_length=1, max_length=2000)
-
-    @model_validator(mode="after")
-    def normalize_event_filter(self) -> "WebhookSubscriptionUpdateRequest":
-        if self.event_filter is not None:
-            self.event_filter = [value.strip() for value in self.event_filter if value.strip()]
-        return self
 
 
 class WebhookSubscriptionRecord(BaseModel):
@@ -68,7 +78,7 @@ class WebhookDeliveryRecord(BaseModel):
     attempt_count: int
     last_attempt_at: str | None = None
     delivered_at: str | None = None
-    response_code: int | None = None
+    response_code: ResponseCode = None
     response_body: str | None = None
     error_message: str | None = None
     next_attempt_at: str | None = None
@@ -94,7 +104,8 @@ class WebhookTestResponse(BaseModel):
 
     delivery_id: str
     status: Literal["delivered", "failed", "retrying", "pending"]
-    response_code: int | None = None
+    response_code: ResponseCode = None
+    last_attempt_at: str | None = None
 
 
 class WebhookDeleteResponse(BaseModel):

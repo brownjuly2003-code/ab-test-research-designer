@@ -58,6 +58,7 @@ export type ProjectStoreValues = {
   healthRetry: RetryDeadline | null;
   diagnosticsRetry: RetryDeadline | null;
   projectError: string;
+  workspaceErrorSource: "export" | "import" | null;
   savedProjects: SavedProject[];
   activeProjectId: string | null;
   savedProjectSnapshot: string | null;
@@ -80,6 +81,8 @@ export type ProjectStoreValues = {
   apiTokenDraft: string;
   apiTokenConfigured: boolean;
   apiTokenStatus: ToastMessage;
+  // Read access can change between two sessions that both have writeSession === null.
+  apiSession: number;
   activeProject: SavedProject | null;
   activeSavedProjects: SavedProject[];
   archivedProjects: SavedProject[];

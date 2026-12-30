@@ -1434,6 +1434,7 @@
       "analysisCompletedSnapshotFailed": "Analyse terminée, mais les métadonnées de l'instantané du projet n'ont pas pu être enregistrées."
     },
     "errors": {
+      "invalidDraftEncoding": "Choisissez un fichier de brouillon enregistré en UTF-8. Le brouillon actuel reste inchangé.",
       "unexpectedDraftImport": "Erreur d'importation de brouillon inattendue"
     }
   },
@@ -1514,10 +1515,11 @@
     "actions": {
       "create": "Créer un webhook",
       "save": "Enregistrer le webhook",
-      "saving": "Économie...",
+      "saving": "Enregistrement…",
       "close": "Fermer",
       "test": "Test",
       "deliveries": "Livraisons",
+      "refreshList": "Actualiser la liste des webhooks",
       "delete": "Supprimer"
     },
     "status": {
@@ -1525,15 +1527,20 @@
       "deleted": "Abonnement Webhook supprimé.",
       "loadFailed": "Abonnements Webhook indisponibles.",
       "createFailed": "La création du webhook a échoué.",
-      "testSuccess": "Livraison du test terminée avec HTTP {{code}}.",
+      "invalidFilter": "Saisissez le nom d’un événement ou laissez le filtre vide pour recevoir tous les événements.",
+      "testSuccess": "Événement de test livré.",
+      "testPending": "Livraison du test en attente.",
+      "testRetrying": "Le serveur réessaiera de livrer l’événement de test.",
+      "testUnconfirmed": "Consultez l’historique des livraisons avant d’envoyer un autre test.",
       "testFailed": "Le test du webhook a échoué.",
       "deliveriesFailed": "Historique de diffusion du webhook indisponible.",
+      "unconfirmed": "Le serveur n’a pas confirmé la modification. Vérifiez la liste des webhooks avant de réessayer.",
       "deleteFailed": "La suppression du webhook a échoué."
     },
     "fields": {
       "name": "Nom",
-      "targetUrl": "Cible URL",
-      "secret": "Secrète",
+      "targetUrl": "URL de destination",
+      "secret": "Secret",
       "format": "Format",
       "scope": "Portée",
       "apiKeyId": "ID de clé API",
@@ -1544,20 +1551,20 @@
       "targetUrl": "https://example.com/webhook",
       "secret": "Secret de signature partagé",
       "apiKeyId": "Collez un ID de clé API existant",
-      "eventFilter": "api_key_created, projet.archive"
+      "eventFilter": "api_key_created, project.archive"
     },
     "formats": {
-      "generic": "générique",
-      "slack": "mou"
+      "generic": "JSON générique",
+      "slack": "Slack"
     },
     "scopes": {
-      "global": "Mondial",
+      "global": "Globale",
       "apiKey": "Clé API"
     },
     "labels": {
       "enabled": "Activé",
       "disabled": "Désactivé",
-      "targetUrl": "Cible URL",
+      "targetUrl": "URL de destination",
       "events": "Événements",
       "allEvents": "Tous les événements",
       "apiKeyId": "ID de clé API",
@@ -1574,6 +1581,12 @@
       "description": "Tentatives de livraison récentes pour cet abonnement.",
       "loading": "Chargement des livraisons...",
       "empty": "Aucune livraison enregistrée pour le moment.",
+      "status": {
+        "pending": "En attente",
+        "delivered": "Livré",
+        "failed": "Échec de l’envoi",
+        "retrying": "Nouvel essai prévu"
+      },
       "labels": {
         "responseCode": "Code de réponse",
         "attempts": "Tentatives",
@@ -1641,6 +1654,42 @@
       "disabled": "Accès administrateur désactivé"
     },
     "workspaceBackup": {
+      "tooLarge": "La sauvegarde dépasse la taille maximale autorisée pour l’importation. Conservez le fichier intact et contactez votre administrateur.",
+      "tooLargeWithLimit": "La sauvegarde dépasse la taille maximale autorisée pour l’importation ({{limit}} octets). Conservez le fichier intact et contactez votre administrateur.",
+      "invalidExportEncoding": "Le serveur a renvoyé une sauvegarde avec un encodage UTF-8 incorrect. Aucun fichier n’a été téléchargé.",
+      "invalidExport": "Le serveur a renvoyé une sauvegarde non valide. Aucun fichier n’a été téléchargé.",
+      "incompatibleExport": "Un projet ou son historique est incompatible avec le format de sauvegarde. Conservez une copie de la base de données source.",
+      "missingProjectAnalysis": "La dernière analyse du projet est introuvable ou appartient à un autre projet. Aucune sauvegarde n’a été créée.",
+      "missingExportAnalysis": "L’historique des exportations renvoie à une analyse introuvable ou liée à un autre projet. Aucune sauvegarde n’a été créée.",
+      "invalidImportEncoding": "L’encodage UTF-8 de la sauvegarde est incorrect. Choisissez un autre fichier exporté.",
+      "invalidJson": "Le fichier de sauvegarde contient du JSON non valide. Aucune donnée n’a été importée.",
+      "invalidFormat": "Le format du fichier ne correspond pas à celui d’une sauvegarde. Sélectionnez le fichier JSON exporté depuis l’espace de travail.",
+      "invalidProjectVersion": "Le numéro de version d’un projet dépasse les limites de cette base de données. Choisissez une autre sauvegarde.",
+      "unsupportedSchema": "Ce serveur ne prend pas en charge cette version de sauvegarde. Vérifiez la compatibilité des versions de l’application.",
+      "missingIntegrity": "Il manque des données pour vérifier l’intégrité de la sauvegarde. Sélectionnez le fichier d’exportation d’origine.",
+      "integrityMismatch": "Le contrôle d’intégrité de la sauvegarde a échoué. Sélectionnez le fichier d’origine sans modification.",
+      "signatureRequired": "Ce serveur exige une sauvegarde signée. Sélectionnez un fichier d’exportation signé.",
+      "signatureMismatch": "La signature de la sauvegarde ne correspond pas. Vérifiez le fichier d’origine et les paramètres de signature des deux serveurs.",
+      "signatureUnavailable": "Ce serveur n’est pas configuré pour vérifier les signatures. Contactez votre administrateur.",
+      "duplicateRecords": "Plusieurs enregistrements de la sauvegarde ont le même identifiant. Sélectionnez une autre sauvegarde.",
+      "invalidLinks": "Les liens entre les projets et leur historique sont incorrects. Sélectionnez une autre sauvegarde.",
+      "exported": "Sauvegarde de l’espace de travail exportée ({{projects}}).",
+      "exportedSigned": "Sauvegarde signée de l’espace de travail exportée ({{projects}}).",
+      "imported": "Sauvegarde vérifiée (schéma v{{schema}}, somme de contrôle {{checksum}}…). Import terminé avec {{projects}}, {{analysisRuns}}, {{exportEvents}} et {{revisions}}.",
+      "importedSigned": "Signature de la sauvegarde vérifiée (schéma v{{schema}}, somme de contrôle {{checksum}}…). Import terminé avec {{projects}}, {{analysisRuns}}, {{exportEvents}} et {{revisions}}.",
+      "revisionsUnavailable": "un nombre inconnu de révisions",
+      "projects_one": "{{total}} projet",
+      "projects_other": "{{total}} projets",
+      "projects_many": "{{total}} projets",
+      "analysisRuns_one": "{{total}} analyse",
+      "analysisRuns_other": "{{total}} analyses",
+      "analysisRuns_many": "{{total}} analyses",
+      "exportEvents_one": "{{total}} événement d’exportation",
+      "exportEvents_other": "{{total}} événements d’exportation",
+      "exportEvents_many": "{{total}} événements d’exportation",
+      "revisions_one": "{{total}} révision",
+      "revisions_other": "{{total}} révisions",
+      "revisions_many": "{{total}} révisions",
       "paused": "Importation en pause.",
       "resume": "Reprendre l’importation",
       "cancel": "Annuler l’importation",
@@ -1648,7 +1697,7 @@
       "importUnconfirmed": "L’importation n’a pas pu être confirmée. Vérifiez vos projets avant de réessayer pour éviter les doublons.",
       "accessChanged": "Importation de l’espace de travail interrompue. Vérifiez vos droits d’écriture et sélectionnez à nouveau le fichier.",
       "title": "Sauvegarde de l'espace de travail",
-      "systemDescription": "Exportez ou importez l'espace de travail complet de SQLite, y compris les projets enregistrés, l'historique, les exportations et les révisions.",
+      "systemDescription": "Exportez ou importez l’espace de travail avec les projets enregistrés, l’historique, les exportations et les révisions.",
       "projectsDescription": "Enregistrez tout votre espace de travail dans un fichier ou restaurez-le depuis une sauvegarde.",
       "exporting": "Exportation...",
       "export": "Exporter l'espace de travail JSON",
@@ -1674,10 +1723,12 @@
         "storage": "Stockage",
         "latestProjectUpdate": "Dernière mise à jour du projet",
         "sqlitePath": "Chemin SQLite",
-        "sqliteParent": "Parent SQLite",
+        "sqliteParent": "Dossier SQLite",
+        "postgresUrl": "URL de PostgreSQL",
+        "postgresHost": "Hôte PostgreSQL",
         "storageFootprint": "Empreinte de stockage",
         "sqliteMode": "Mode SQLite",
-        "sqliteWriteProbe": "Sonde d'écriture SQLite",
+        "writeProbe": "Test d’écriture dans {{database}}",
         "workspaceBackups": "Sauvegardes de l'espace de travail",
         "frontendDist": "Distribution frontale",
         "timingHeaders": "En-têtes de synchronisation",
@@ -1692,11 +1743,13 @@
       },
       "values": {
         "db": "base de données",
-        "freeDisk": "disque libre",
-        "userVersion": "version_utilisateur",
-        "busyTimeout": "délai d'attente occupé",
-        "pass": "passer",
-        "fail": "échouer",
+        "freeDisk": "espace disque libre",
+        "schemaVersion": "schéma v{{version}}",
+        "isolationLevel": "niveau d’isolation par défaut",
+        "userVersion": "user_version",
+        "busyTimeout": "délai d’attente en cas de verrouillage",
+        "pass": "réussi",
+        "fail": "échec",
         "hmacSigned": "signé HMAC",
         "checksumOnly": "somme de contrôle uniquement",
         "enabled": "activé",
@@ -1705,8 +1758,9 @@
         "missing": "manquant",
         "timeout": "temps mort",
         "attempts": "tentatives",
-        "requests": "demandes",
-        "ok": "d'accord",
+        "requests_one": "{{total}} requête",
+        "requests": "{{total}} requêtes",
+        "ok": "réussies",
         "none": "aucun",
         "authRejects": "l'authentification est rejetée",
         "bodyRejects": "le corps rejette",
@@ -1730,7 +1784,7 @@
       "savedCount": "{{count}} enregistrés",
       "withSnapshotsCount": "{{count}} avec instantanés",
       "draftChanged": "Brouillon modifié",
-      "sqliteWritable": "SQLite inscriptible",
+      "writable": "Écriture possible dans {{database}}",
       "readOnlyApi": "Lecture seule API",
       "snapshotCoverage": "{{ready}} prêt | {{withoutSavedAnalysis}} sans analyse enregistrée",
       "exportCoverage_one": "{{count}} exporté au moins une fois",
@@ -1754,11 +1808,11 @@
     },
     "auditLog": {
       "title": "Journal d'audit",
-      "description": "Activité d'écriture récente dans l'espace de travail, avec filtrage facultatif par projet enregistré.",
-      "refreshing": "Rafraîchissant...",
+      "description": "Dernières modifications de l’espace de travail. Sélectionnez un projet pour afficher uniquement ses événements.",
+      "refreshing": "Actualisation en cours…",
       "refresh": "Actualiser le journal d'audit",
-      "export": "Audit export CSV",
-      "projectFilter": "Filtre de projet",
+      "export": "Exporter le journal au format CSV",
+      "projectFilter": "Filtrer par projet",
       "allProjects": "Tous les projets",
       "unavailable": "Journal d'audit indisponible.",
       "loading": "Chargement du journal d'audit...",
@@ -1767,10 +1821,10 @@
       "unknownActor": "inconnu",
       "noEntries": "Aucune entrée d'audit enregistrée pour le moment.",
       "columns": {
-        "time": "Temps",
+        "time": "Heure",
         "action": "Action",
         "project": "Projet",
-        "actor": "Acteur"
+        "actor": "Auteur"
       }
     },
     "activeProject": {
@@ -1895,8 +1949,8 @@
     },
     "status": {
       "readOnlyMode": "Le backend s'exécute en mode lecture seule.",
-      "auditExported": "Journal d'audit exporté sous CSV.",
-      "auditExportFailed": "L'exportation de l'audit a échoué.",
+      "auditExported": "Journal d’audit exporté au format CSV.",
+      "auditExportFailed": "Impossible d’exporter le journal d’audit.",
       "returnedToCurrentResults": "Retour aux résultats actuels de l'analyse en mémoire.",
       "closedSnapshotPreview": "Fermeture de l'aperçu de l'instantané enregistré.",
       "openedSnapshotFromHistory": "Ouverture d'un instantané d'analyse enregistré à partir de l'historique du projet.",
@@ -1925,7 +1979,8 @@
       "unknownWorkspace": "espace de travail",
       "notConfigured": "Définissez l'ID client, le secret client et le signing secret Slack avant l'installation.",
       "readyToInstall": "Prête à être installée dans un espace de travail Slack.",
-      "statusUnavailable": "Statut Slack indisponible."
+      "statusUnavailable": "Statut Slack indisponible.",
+      "sessionRequired": "Pour vérifier le statut de Slack, saisissez un jeton de session API avec accès en lecture ou en écriture dans Système."
     }
   },
   "livePreview": {
@@ -1978,10 +2033,13 @@
       "revoking": "Révocation...",
       "delete": "Supprimer",
       "deleting": "Suppression...",
+      "refreshList": "Actualiser la liste des clés",
       "copyKey": "Copier la clé"
     },
     "status": {
       "loadFailed": "Liste des clés API indisponible.",
+      "unconfirmed": "La modification n’a pas pu être confirmée. Vérifiez la liste des clés avant de réessayer.",
+      "lostSecret": "Si la nouvelle clé apparaît, révoquez-la avant de la remplacer. Son secret ne peut pas être récupéré.",
       "createFailed": "Échec de la création de la clé API.",
       "revokeFailed": "Échec de la révocation de la clé API.",
       "deleteFailed": "Échec de la suppression de la clé API.",

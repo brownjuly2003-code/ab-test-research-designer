@@ -16,7 +16,7 @@ class _MonitoringPlansMixin(_BackendCore):
     ) -> sqlite3.Row | None:
         # SQLite's implicit transaction starts at the first DML. Reserve the writer
         # before reading even when this call finds an existing, matching plan.
-        if self.backend_name == "sqlite":
+        if self.backend_name == "sqlite" and self._scope.writer is None:
             connection.execute("BEGIN IMMEDIATE")
         lock = " FOR NO KEY UPDATE" if self.backend_name == "postgres" else ""
         row: sqlite3.Row | None = connection.execute(
@@ -35,7 +35,7 @@ class _MonitoringPlansMixin(_BackendCore):
         return plan if isinstance(plan, dict) else None
 
     def get_monitoring_plan(self, experiment_id: str) -> dict[str, Any] | None:
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             return self._read_monitoring_plan(connection, experiment_id)
 
     def _write_monitoring_plan(

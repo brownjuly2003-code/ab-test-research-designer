@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -17,9 +18,10 @@ BACKEND_HOST = "127.0.0.1"
 DEFAULT_DIST_DIR = Path("app/frontend/dist")
 LHCI_VERSION = "0.14.0"
 NPX_EXECUTABLE = "npx.cmd" if os.name == "nt" else "npx"
+NPX_REQUIRED = "Lighthouse CI requires npx. Install Node.js with npm and check your PATH."
 
 
-def wait_for_http(url: str, timeout_seconds: float, process: subprocess.Popen[str]) -> None:
+def wait_for_http(url: str, timeout_seconds: float, process: subprocess.Popen[bytes]) -> None:
     deadline = time.monotonic() + timeout_seconds
 
     while time.monotonic() < deadline:
@@ -39,7 +41,7 @@ def wait_for_http(url: str, timeout_seconds: float, process: subprocess.Popen[st
     raise RuntimeError(f"Timed out waiting for {url}")
 
 
-def terminate_process(process: subprocess.Popen[str]) -> None:
+def terminate_process(process: subprocess.Popen[bytes]) -> None:
     if process.poll() is not None:
         return
 
@@ -119,6 +121,10 @@ def main() -> int:
     if not (dist_dir / "index.html").is_file():
         raise RuntimeError(f"Frontend dist is missing: {dist_dir}")
 
+    npx = shutil.which(NPX_EXECUTABLE)
+    if npx is None:
+        raise SystemExit(NPX_REQUIRED)
+
     with tempfile.TemporaryDirectory(prefix="ab-test-lighthouse-") as temp_dir:
         backend_env, lhci_env = child_environments(port, dist_dir, Path(temp_dir))
         base_url = lhci_env["LHCI_URL"]
@@ -144,7 +150,7 @@ def main() -> int:
             wait_for_http(f"{base_url}health", timeout_seconds=30, process=backend_process)
             completed = subprocess.run(
                 [
-                    NPX_EXECUTABLE,
+                    os.path.abspath(npx),
                     "--yes",
                     f"@lhci/cli@{LHCI_VERSION}",
                     "autorun",
@@ -157,7 +163,7 @@ def main() -> int:
             )
             return completed.returncode
         except FileNotFoundError as error:
-            raise SystemExit("Lighthouse CI requires npx. Install Node.js with npm and check your PATH.") from error
+            raise SystemExit(NPX_REQUIRED) from error
         finally:
             terminate_process(backend_process)
 

@@ -60,6 +60,9 @@
 }
 
 .toast-close {
+  flex: none;
+  min-inline-size: 24px;
+  min-block-size: 24px;
   border: none;
   background: transparent;
   color: var(--color-text-secondary);

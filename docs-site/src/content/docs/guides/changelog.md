@@ -5,6 +5,33 @@ editUrl: "https://github.com/brownjuly2003-code/ab-test-research-designer/edit/m
 
 # Changelog
 
+## Trialmark source preview · 2026-12-30.1
+
+[Review a modelled experiment](/ab-test-research-designer/guides/overview/#review-a-modelled-experiment)
+from synthetic counts to an independently verifiable decision.
+
+- Open `/runs` to compare conversion rates with or without refund and
+  support-contact guardrails. Each human decision links to its analysis.
+- Download the review ZIP and check it in Workbench or run
+  `trialmark-verify --review experiment-review.zip` offline. The verifier
+  checks both bundles, the decision link and the report. The example
+  decision is unsigned.
+- If the save response is lost or incomplete, keep the same analysis open
+  and submit the unchanged decision again. The original reviewer gets
+  the same saved record. An edited verdict or rationale is a new submission.
+- Workspace restores check file encoding and integrity before applying
+  changes. Retention preserves queued webhook deliveries. Invalid webhook
+  ports and all-blank event filters are rejected before saving.
+
+**Upgrading from the previous preview.** Back up PostgreSQL and stop older
+webhook workers before starting the new version. After [migration 20](/ab-test-research-designer/guides/production/#schema-and-migrations),
+replicas that expect schema 19 fail readiness checks. Manual webhook tests
+with interrupted deliveries keep their history and lose scheduled retries.
+
+The stable designer remains at v1.3.1. A release tag and container image
+are pending a fix for [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
+and a clean dependency audit.
+
 ## Trialmark source preview · 2026-12-22.1
 
 This preview keeps the stable designer at v1.3.1. The Trialmark CLI and

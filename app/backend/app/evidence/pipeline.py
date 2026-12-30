@@ -950,7 +950,12 @@ def _finding_artifacts(
             "evidence": [{"artifact_digest": protocol_digest}],
             "remediation": {
                 "code": finding.code,
-                "guidance": "Correct the frozen protocol declaration and rerun preflight.",
+                "guidance": (
+                    "Preserve the planned split. Check assignment, filtering and data loss "
+                    "in each group before rerunning preflight."
+                    if finding.code == "ASSIGNMENT_SAMPLE_RATIO_MISMATCH"
+                    else "Correct the frozen protocol declaration and rerun preflight."
+                ),
             },
             "produced_at": _COMPLETED_AT,
             "extensions": {

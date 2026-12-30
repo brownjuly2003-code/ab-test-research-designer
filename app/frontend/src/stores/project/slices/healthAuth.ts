@@ -42,7 +42,9 @@ export function createHealthAuthActions(
   // A rejected storage operation supersedes feedback but leaves the current session valid.
   let tokenAction = 0;
   let sessionVersion = 0;
+  let healthRequest = 0;
   let diagnosticsRequest = 0;
+  let backendRefresh = 0;
 
   // A refresh can update access feedback, but never replace a storage error or a cleared token.
   function refreshTokenStatus(status: () => string) {
@@ -87,27 +89,29 @@ export function createHealthAuthActions(
     getSessionVersion: () => sessionVersion,
     loadBackendHealth: async () => {
       const session = sessionVersion;
+      const request = ++healthRequest;
+      const isCurrent = () => session === sessionVersion && request === healthRequest;
       applyStoreUpdate({ loadingHealth: true });
 
       try {
         const health = await requestHealth();
-        if (session !== sessionVersion) return null;
+        if (!isCurrent()) return null;
         applyStoreUpdate({
+          loadingHealth: false,
           backendHealth: health,
           healthRetry: null,
           healthError: ""
         });
         return health;
       } catch (error) {
-        if (session !== sessionVersion) return null;
+        if (!isCurrent()) return null;
         applyStoreUpdate({
+          loadingHealth: false,
           backendHealth: null,
           healthRetry: retryAfterDeadline(error),
           healthError: resolveErrorMessage(error, "Unexpected backend health error")
         });
         return null;
-      } finally {
-        if (session === sessionVersion) applyStoreUpdate({ loadingHealth: false });
       }
     },
     loadBackendDiagnostics: async () => {
@@ -141,6 +145,7 @@ export function createHealthAuthActions(
     },
     refreshBackendState: async (options = {}) => {
       const session = sessionVersion;
+      const refresh = ++backendRefresh;
       get().clearProjectError();
       const [health, diagnostics] = await Promise.all([
         get().loadBackendHealth(),
@@ -148,10 +153,11 @@ export function createHealthAuthActions(
       ]);
 
       if (session !== sessionVersion) return null;
-      if (options.includeProjects !== false && (health || diagnostics)) {
+      // One check can have succeeded before a newer refresh superseded the pair.
+      if (refresh === backendRefresh && options.includeProjects !== false && (health || diagnostics)) {
         const loaded = await get().refreshProjects();
         if (session !== sessionVersion) return null;
-        if (!loaded && options.suppressProjectErrors) {
+        if (refresh === backendRefresh && !loaded && options.suppressProjectErrors) {
           get().clearProjectError();
         }
       }

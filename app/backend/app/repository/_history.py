@@ -68,11 +68,11 @@ def _observations_match_primary_metric(
 
 class _HistoryMixin(_BackendCore):
     def get_comparison_run(self, project_id: str, run_id: str | None = None) -> dict[str, Any] | None:
-        run = self.get_latest_analysis_run(project_id) if run_id is None else self.get_analysis_run(project_id, run_id)
-        if run is None:
-            return None
+        with self.read_snapshot() as connection:
+            run = self.get_latest_analysis_run(project_id) if run_id is None else self.get_analysis_run(project_id, run_id)
+            if run is None:
+                return None
 
-        with self._transaction() as connection:
             analyzed_revision = self._project_revision_at(connection, project_id, run["created_at"])
             if analyzed_revision is None:
                 run["design"] = None
@@ -124,7 +124,7 @@ class _HistoryMixin(_BackendCore):
         )
 
     def get_project_design_at(self, project_id: str, timestamp: str) -> dict[str, Any] | None:
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             row = self._project_revision_at(connection, project_id, timestamp)
         return decode_json_value(row["payload_json"]) if row is not None else None
 
@@ -142,7 +142,7 @@ class _HistoryMixin(_BackendCore):
         export_limit = self._normalize_history_limit(export_limit)
         export_offset = self._normalize_history_offset(export_offset)
 
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             project_row = connection.execute(
                 "SELECT last_analysis_run_id FROM projects WHERE id = ?",
                 (project_id,),
@@ -212,7 +212,7 @@ class _HistoryMixin(_BackendCore):
         limit = self._normalize_history_limit(limit)
         offset = self._normalize_history_offset(offset)
 
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             project_row = connection.execute(
                 "SELECT 1 FROM projects WHERE id = ?",
                 (project_id,),
@@ -249,7 +249,7 @@ class _HistoryMixin(_BackendCore):
         }
 
     def get_analysis_run(self, project_id: str, analysis_run_id: str) -> dict[str, Any] | None:
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             row = connection.execute(
                 """
                 SELECT id, project_id, analysis_json, created_at
@@ -265,7 +265,7 @@ class _HistoryMixin(_BackendCore):
         return analysis_row_to_record(row)
 
     def get_latest_analysis_run(self, project_id: str) -> dict[str, Any] | None:
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             row = connection.execute(
                 f"""
                 SELECT run.id, run.project_id, run.analysis_json, run.created_at

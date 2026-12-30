@@ -122,8 +122,11 @@ class DiagnosticsRuntimeSummary(BaseModel):
 
 
 class DiagnosticsWebhooksSummary(BaseModel):
-    """Outbox visibility (audit F-09): queue depth per status and how stale the
-    queue head is. A growing oldest_due_age_seconds means the worker is stuck."""
+    """Webhook queue depth, outcomes and age of the oldest scheduled attempt.
+
+    Pending and retrying counts include only deliveries with a scheduled attempt.
+    Delivered and failed counts include all retained outcomes, including manual tests.
+    """
 
     pending: int
     retrying: int
@@ -152,17 +155,18 @@ class DiagnosticsTopologySummary(BaseModel):
 
 
 class DiagnosticsRetentionSummary(BaseModel):
-    """Configured retention windows (days). ``0`` means automatic purge is off."""
+    """Default windows for the purge endpoint. Zero skips that table."""
 
     exposures_days: int = 0
     conversions_days: int = 0
     audit_days: int = 0
     webhook_deliveries_days: int = 0
+    # Preserve the existing API flag, which reports whether any window is set.
     auto_purge_enabled: bool = False
     notes: str = (
-        "Automatic purge is opt-in via AB_RETENTION_*_DAYS. Operators can also call "
-        "POST /api/v1/admin/retention/purge. IP addresses and user ids may be personal "
-        "data — size retention windows to your DSR/policy needs."
+        "auto_purge_enabled means at least one AB_RETENTION_*_DAYS window is set. "
+        "The service does not schedule deletions. POST /api/v1/admin/retention/purge "
+        "previews counts unless dry_run is false. IP addresses and user IDs may be personal data."
     )
 
 

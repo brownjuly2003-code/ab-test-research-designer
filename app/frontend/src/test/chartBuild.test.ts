@@ -1,8 +1,10 @@
 import { build } from "vite";
 import { expect, it } from "vitest";
 
-it("shares the Recharts array helper across the production chart chunks", async () => {
-  const result = await build({ logLevel: "error", build: { write: false } });
+it("shares the Recharts array helper across the production chart chunks", async ({ task }) => {
+  // Vitest names files relative to its root. A nested Vite build otherwise uses the caller's working directory.
+  const root = task.file.filepath.slice(0, -task.file.name.length);
+  const result = await build({ root, logLevel: "error", build: { write: false } });
   if (Array.isArray(result) || !("output" in result)) throw new Error("Expected a single browser build");
 
   const charts = result.output.filter(

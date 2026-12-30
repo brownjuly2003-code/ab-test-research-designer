@@ -10,10 +10,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.background import BackgroundTask, BackgroundTasks
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import RequestResponseEndpoint
 
 from app.backend.app.errors import ApiError
@@ -21,6 +23,7 @@ from app.backend.app.http_utils import (
     AUTH_READ_ONLY_METHODS,
     HTTP_413_BODY_TOO_LARGE,
     PUBLIC_COMPUTE_PATHS,
+    WORKSPACE_BUNDLE_PATHS,
     RequestBodyTooLargeError,
     apply_standard_response_headers,
     buffer_request_body_with_limit,
@@ -111,6 +114,27 @@ def build_runtime_summary(runtime_counters: dict[str, Any]) -> dict[str, Any]:
         "process_time_ms_max": round(time_max, 3) if timed else None,
         "error_rate": error_rate,
     }
+
+
+def require_admin_token(request: Request, settings: "Settings") -> None:
+    """Issued keys never grant operator access, even for a write-scoped session."""
+    if not settings.admin_token:
+        raise ApiError(
+            "Operator endpoints require AB_ADMIN_TOKEN",
+            error_code="admin_token_not_configured",
+            status_code=401,
+        )
+    if getattr(request.state, "admin_authenticated", False):
+        return
+    if getattr(request.state, "auth_source", None) == "api_key" or getattr(
+        request.state, "auth_scope", None
+    ) in {"read", "write"}:
+        raise ApiError(
+            "Operator endpoints require AB_ADMIN_TOKEN; issued API keys have only read or write scope",
+            error_code="admin_token_required",
+            status_code=403,
+        )
+    raise ApiError("Unauthorized", error_code="unauthorized", status_code=401)
 
 
 def register_http_runtime(
@@ -224,29 +248,7 @@ def register_http_runtime(
         raise HTTPException(status_code=401, detail="Unauthorized")
 
     def require_admin_auth(request: Request) -> None:
-        # Operator surfaces (keys/webhooks) accept only the static AB_ADMIN_TOKEN.
-        # Issued DB API keys are never operator credentials (audit F-09).
-        if not settings.admin_token:
-            raise ApiError(
-                "Operator endpoints require AB_ADMIN_TOKEN; issued API keys cannot manage keys or webhooks",
-                error_code="admin_token_not_configured",
-                status_code=401,
-            )
-        if getattr(request.state, "admin_authenticated", False):
-            return
-        if getattr(request.state, "auth_source", None) == "api_key" or getattr(
-            request.state, "auth_scope", None
-        ) in {"read", "write"}:
-            raise ApiError(
-                "Operator endpoints require AB_ADMIN_TOKEN; issued API keys have only read or write scope",
-                error_code="admin_token_required",
-                status_code=403,
-            )
-        raise ApiError(
-            "Unauthorized",
-            error_code="unauthorized",
-            status_code=401,
-        )
+        require_admin_token(request, settings)
 
     @app.middleware("http")
     async def add_request_metadata(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -345,7 +347,10 @@ def register_http_runtime(
 
         if request.method != "OPTIONS" and is_protected_path(request.url.path):
             presented_token = extract_presented_token(request)
-            admin_only_path = request.url.path.startswith("/api/v1/keys") or request.url.path.startswith("/api/v1/webhooks")
+            # Retention also accepts the operator token. An open local install
+            # can still run it without credentials, unlike keys and webhooks.
+            management_path = request.url.path.startswith(("/api/v1/keys", "/api/v1/webhooks"))
+            admin_only_path = management_path or request.url.path == "/api/v1/admin/retention/purge"
             if admin_only_path:
                 if settings.admin_token and presented_token is not None and hmac.compare_digest(presented_token, settings.admin_token):
                     request.state.admin_authenticated = True
@@ -353,7 +358,7 @@ def register_http_runtime(
                     request.state.auth_source = "admin_token"
                     request.state.auth_actor_ref = "admin-operator"
                     request.state.audit_actor = "admin_token"
-            auth_required = admin_only_path or auth_enabled()
+            auth_required = management_path or auth_enabled()
             if auth_required and not request.state.admin_authenticated:
                 if settings.api_token and presented_token is not None and hmac.compare_digest(presented_token, settings.api_token):
                     request.state.auth_scope = "write"
@@ -401,17 +406,14 @@ def register_http_runtime(
                     # Public demo mode: an anonymous visitor gets a read-scope
                     # session instead of a 401 so the hosted demo is browsable
                     # (and its calculators usable) without handing out tokens.
-                    # Admin-only surfaces (keys/webhooks) keep rejecting.
+                    # Operator endpoints keep rejecting anonymous requests.
                     request.state.auth_scope = "read"
                     request.state.auth_source = "anonymous"
                     request.state.auth_actor_ref = "anonymous"
                     request.state.audit_actor = "anonymous"
                 elif admin_only_path and not settings.admin_token:
                     return reject_auth_request(
-                        detail=(
-                            "Operator endpoints require AB_ADMIN_TOKEN; "
-                            "issued API keys cannot manage keys or webhooks"
-                        ),
+                        detail="Operator endpoints require AB_ADMIN_TOKEN",
                         response_status=status.HTTP_401_UNAUTHORIZED,
                         error_code="admin_token_not_configured",
                     )
@@ -623,12 +625,35 @@ def register_exception_handlers(app: FastAPI, *, logger: logging.Logger, setting
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        errors = exc.errors()
+        route_path = getattr(request.scope.get("route"), "path", "")
+        if route_path.startswith(("/api/v1/webhooks", "/api/v1/workspace/")):
+            # A missing field can attach the entire backup or a webhook's
+            # credentials to the error. Keep the field location and reason.
+            errors = [dict(error) for error in errors]
+            for error in errors:
+                if error.get("loc") and error["loc"][0] == "body":
+                    error.pop("input", None)
         return build_error_response(
             request,
-            detail=_json_safe_validation_detail(jsonable_encoder(exc.errors())),
+            detail=_json_safe_validation_detail(jsonable_encoder(errors)),
             error_code="validation_error",
             status_code=422,
         )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_body_parse_error(request: Request, exc: StarletteHTTPException) -> Response:
+        # FastAPI wraps decoder limits and invalid byte sequences before the
+        # workspace routes can validate the original archive.
+        if (
+            exc.status_code == 400
+            and request.url.path in WORKSPACE_BUNDLE_PATHS
+            and isinstance(exc.__cause__, (RecursionError, ValueError))
+        ):
+            return await handle_api_error(
+                request, ApiError("Cannot read the workspace backup as JSON.", error_code="workspace_invalid_record"),
+            )
+        return await http_exception_handler(request, exc)
 
     @app.exception_handler(HTTPException)
     async def handle_http_exception(request: Request, exc: HTTPException) -> JSONResponse:

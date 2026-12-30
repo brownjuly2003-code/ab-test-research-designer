@@ -30,7 +30,7 @@ class _PrimaryRollupMixin(_BackendCore):
         compatibility; ``value_centered_ss`` is the two-pass within-arm centered sum of squares
         used for numerically stable continuous variance.
         """
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             if not self._project_exists(connection, experiment_id):
                 return None
             rows = connection.execute(

@@ -24,6 +24,13 @@ describe("formatUptime", () => {
     expect(formatUptime(90061)).toBe("25h 1m");
   });
 
+  it("uses the selected language for seconds and both parts of longer durations", () => {
+    expect(formatUptime(7.5, "ru")).toBe("7,5\u00a0с");
+    expect(formatUptime(61, "ru")).toBe("1\u00a0мин 1\u00a0с");
+    expect(formatUptime(90061, "ru")).toBe("25\u00a0ч 1\u00a0мин");
+    expect(formatUptime(7.5, "fr")).toBe("7,5s");
+  });
+
   it("treats negative and non-numeric input as zero", () => {
     expect(formatUptime(-1)).toBe("0s");
     expect(formatUptime(Number.NaN)).toBe("0s");
@@ -41,6 +48,14 @@ describe("formatBytes", () => {
   it("drops to one decimal at ten units and up", () => {
     expect(formatBytes(10 * 1024)).toBe("10.0 KB");
     expect(formatBytes(5 * 1024 ** 3)).toBe("5.00 GB");
+  });
+
+  it("localizes scaled sizes and zero bytes without changing the binary thresholds", () => {
+    expect(formatBytes(0, "ru")).toBe("0\u00a0Б");
+    expect(formatBytes(1.5 * 1024 ** 2, "ru")).toBe("1,50\u00a0МБ");
+    expect(formatBytes(10 * 1024 ** 3, "ru")).toBe("10,0\u00a0ГБ");
+    expect(formatBytes(1536, "fr")).toMatch(/^1,50\sko$/);
+    expect(formatBytes(1536, "ar")).toMatch(/^1\.50\s/);
   });
 
   it("stops scaling at terabytes", () => {

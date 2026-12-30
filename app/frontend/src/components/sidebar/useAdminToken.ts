@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { useRetryMessage } from "../../hooks/useRetryMessage";
 import { clearAdminSessionToken, hasAdminSessionToken, listApiKeysRequest, setAdminSessionToken } from "../../lib/api";
+import { ApiFallbackError, ApiHttpError, retryAfterDeadline, type RetryDeadline } from "../../lib/api/client";
 import type { SidebarTab } from "./types";
+
+const verifying = "sidebarPanel.status.verifyingAdminToken";
 
 /**
  * Admin session token. Straddles the shell/tab boundary on purpose: the System tab renders
@@ -13,8 +17,13 @@ export function useAdminToken(activeTab: SidebarTab, setActiveTab: (tab: Sidebar
   const { t } = useTranslation();
   const [draft, setDraft] = useState("");
   const [configured, setConfigured] = useState(hasAdminSessionToken);
-  const [status, setStatus] = useState("");
+  const [sessionVersion, setSessionVersion] = useState(0);
+  const [status, setStatus] = useState<string | ApiHttpError>("");
+  const [retry, setRetry] = useState<RetryDeadline | null>(null);
+  const wait = useRetryMessage(retry);
+  const canSave = !!draft.trim() && status !== verifying && !wait;
   const verification = useRef(0);
+  const pending = useRef(new Map<string, ReturnType<typeof listApiKeysRequest>>());
 
   useEffect(() => () => { verification.current += 1; }, []);
 
@@ -31,34 +40,50 @@ export function useAdminToken(activeTab: SidebarTab, setActiveTab: (tab: Sidebar
     setStatus("");
   }
 
+  function resetSession() {
+    // Old checks must finish against their own map, even for a re-entered token.
+    pending.current = new Map();
+    setSessionVersion(version => version + 1);
+  }
+
   async function onSave() {
+    if (!canSave) return;
     const normalizedToken = draft.trim();
-    if (!normalizedToken) {
-      return;
-    }
-
     const request = ++verification.current;
-    setStatus(t("sidebarPanel.status.verifyingAdminToken"));
+    setStatus(verifying);
 
+    // An edit invalidates the save, but the same token may still be in flight.
+    const checks = pending.current;
+    let check = checks.get(normalizedToken);
+    if (!check) {
+      check = listApiKeysRequest(normalizedToken).finally(() => checks.delete(normalizedToken));
+      checks.set(normalizedToken, check);
+    }
     try {
-      await listApiKeysRequest(normalizedToken);
+      await check;
     } catch (error) {
+      // Retry-After limits the client even if the operator has since edited the draft.
+      const deadline = retryAfterDeadline(error);
+      if (deadline) setRetry(current => current && current.at >= deadline.at ? current : deadline);
       if (request !== verification.current) return;
-      setStatus(error instanceof Error ? error.message : t("sidebarPanel.status.adminTokenVerificationFailed"));
+      setStatus(error instanceof ApiHttpError && deadline?.status !== 429
+        ? error : "sidebarPanel.status.adminTokenVerificationFailed");
       return;
     }
 
     if (request !== verification.current) return;
+    const sameSession = hasAdminSessionToken(normalizedToken);
     try {
       setAdminSessionToken(normalizedToken);
     } catch {
-      setStatus(t("sidebarPanel.status.adminTokenStorageFailed"));
+      setStatus("sidebarPanel.status.adminTokenStorageFailed");
       return;
     }
 
+    if (!sameSession) resetSession();
     setConfigured(true);
     setDraft("");
-    setStatus(t("sidebarPanel.status.adminTokenAccepted"));
+    setStatus("sidebarPanel.status.adminTokenAccepted");
     setActiveTab("apiKeys");
   }
 
@@ -67,16 +92,20 @@ export function useAdminToken(activeTab: SidebarTab, setActiveTab: (tab: Sidebar
     try {
       clearAdminSessionToken();
     } catch {
-      setStatus(t("sidebarPanel.status.adminTokenStorageFailed"));
+      setStatus("sidebarPanel.status.adminTokenStorageFailed");
       return;
     }
 
+    resetSession();
     setConfigured(false);
     setDraft("");
-    setStatus(t("sidebarPanel.status.adminTokenCleared"));
+    setStatus("sidebarPanel.status.adminTokenCleared");
   }
 
-  return { draft, setDraft: changeDraft, configured, status, onSave, onClear };
+  const message = status instanceof ApiFallbackError
+    ? status.formatMessage(t("sidebarPanel.status.adminTokenVerificationFailed"))
+    : status instanceof ApiHttpError ? status.message : status ? t(status) : "";
+  return { draft, setDraft: changeDraft, configured, sessionVersion, status: message, wait, canSave, onSave, onClear };
 }
 
 export type AdminToken = ReturnType<typeof useAdminToken>;

@@ -1040,6 +1040,12 @@ export type MetricsPlanSection = {
   diagnostic: string[];
 };
 
+export type ModelledRunRequest = {
+  example: "synthetic" | "synthetic-guardrails";
+  unit: "assigned_users" | "orders" | "revenue" | "unknown";
+  csv_row: string;
+};
+
 export type MonteCarloSimulationResponse = {
   num_simulations: number;
   percentiles: { [key: string]: number; };
@@ -1220,11 +1226,14 @@ export type PerLookEvents = {
 export type PersistedBundleView = {
   bundle_id: string;
   verdicts: { [key: string]: string; };
+  additional_checks?: { [key: string]: { [key: string]: unknown; }; };
+  coverage?: { [key: string]: { [key: string]: unknown; }; };
 };
 
 export type PersistedDecisionRequest = {
   verdict: "ship" | "hold" | "stop";
   rationale: string;
+  idempotency_key?: string | null;
 };
 
 export type PersistedOverrideRequest = {
@@ -1250,6 +1259,7 @@ export type PersistedRunSummary = {
 export type PersistedRunView = {
   run_id: string;
   protocol_revision_id: string;
+  fixed_modelled_example?: boolean;
   kind: string;
   status: string;
   started_at: string;
@@ -1504,6 +1514,13 @@ export type RetentionPurgeRequest = {
   dry_run?: boolean;
 };
 
+export type ReviewGuardrail = {
+  name: string;
+  status: string;
+  rate: string;
+  limit: string;
+};
+
 export type RisksSection = {
   statistical: string[];
   product: string[];
@@ -1693,6 +1710,18 @@ export type VariantDefinition = {
   description: string;
 };
 
+export type VerifiedReview = {
+  analysis_bundle_id: string;
+  decision_bundle_id: string;
+  human_verdict: string;
+  rationale: string;
+  declared_reviewer: string;
+  signature_present: boolean;
+  estimate_count: number;
+  effect: string;
+  guardrails: ReviewGuardrail[];
+};
+
 export type WarningResponse = {
   code: string;
   severity: string;
@@ -1766,6 +1795,7 @@ export type WebhookTestResponse = {
   delivery_id: string;
   status: "delivered" | "failed" | "retrying" | "pending";
   response_code?: number | null;
+  last_attempt_at?: string | null;
 };
 
 export type WorkspaceAnalysisRunRecord = {

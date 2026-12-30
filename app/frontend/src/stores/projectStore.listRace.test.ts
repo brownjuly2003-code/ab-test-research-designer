@@ -16,6 +16,7 @@ import {
   saveProjectRequest,
   setApiSessionToken
 } from "../lib/api";
+import { ApiHttpError } from "../lib/api/client";
 import { buildApiPayload, cloneInitialState, type SavedProject } from "../lib/experiment";
 import type { ApiDiagnosticsResponse, ApiHealthResponse } from "../lib/types";
 import { downloadFile } from "./project/helpers";
@@ -352,6 +353,72 @@ it.each(["save", "clear"] as const)("never publishes the previous writer's acces
   } finally {
     unsubscribe();
   }
+});
+
+it.each(["pending", "unavailable", "recovered"] as const)(
+  "ignores an older health reply for the same session while the newest check is %s", async outcome => {
+    useProjectStore.setState({ backendDiagnostics: writeAccess });
+    let finishOlder!: () => void;
+    let finishNewer!: () => void;
+    vi.mocked(requestHealth)
+      .mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finishOlder = () => outcome === "recovered"
+          ? reject(new ApiHttpError("Old outage", 503, 60))
+          : resolve({ ...health, version: "obsolete" });
+      }))
+      .mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finishNewer = () => outcome === "unavailable"
+          ? reject(new ApiHttpError("Current outage", 503, 60))
+          : resolve(health);
+      }));
+
+    const older = project().loadBackendHealth();
+    const newer = project().loadBackendHealth();
+    if (outcome !== "pending") {
+      finishNewer();
+      await newer;
+    }
+    const current = project();
+    finishOlder();
+    const stale = await older;
+    const afterOlder = project();
+    if (outcome === "pending") {
+      finishNewer();
+      await newer;
+    }
+
+    expect(afterOlder).toBe(current);
+    expect(stale).toBeNull();
+    expect(project()).toMatchObject({
+      backendHealth: outcome === "unavailable" ? null : health,
+      loadingHealth: false,
+      healthError: outcome === "unavailable" ? "Current outage" : "",
+      healthRetry: outcome === "unavailable" ? { status: 503, at: expect.any(Number) } : null,
+      canUseCompute: outcome !== "unavailable",
+      writeSession: outcome === "unavailable" ? null : expect.any(Number)
+    });
+    expect(requestHealth).toHaveBeenCalledTimes(2);
+  }
+);
+
+it("does not reload the catalog when an older startup check finishes after the newer refresh", async () => {
+  let finishHealth!: (response: ApiHealthResponse) => void;
+  vi.mocked(requestHealth)
+    .mockReturnValueOnce(new Promise(resolve => { finishHealth = resolve; }))
+    .mockResolvedValueOnce(health);
+  vi.mocked(requestDiagnostics).mockResolvedValueOnce(writeAccess).mockResolvedValueOnce(readAccess);
+  vi.mocked(listProjectsRequest).mockResolvedValueOnce([row("current")]).mockResolvedValueOnce([row("obsolete")]);
+
+  const older = project().refreshBackendState();
+  await vi.waitFor(() => expect(project().backendDiagnostics).toBe(writeAccess));
+  await project().refreshBackendState();
+  finishHealth({ ...health, version: "old" });
+  await older;
+
+  expect(listProjectsRequest).toHaveBeenCalledTimes(1);
+  expect(project().savedProjects).toEqual([row("current")]);
+  expect(project().backendDiagnostics).toBe(readAccess);
+  expect(project().backendHealth).toBe(health);
 });
 
 it.each(["pending", "read-only", "unavailable", "recovered"] as const)(

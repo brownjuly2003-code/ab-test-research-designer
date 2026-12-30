@@ -19,6 +19,7 @@
 - run `cd app/frontend && npm.cmd run test:unit`; this suite includes `src/test/a11y-*.test.tsx` as the frontend accessibility gate
 - confirm the a11y gate still targets WCAG 2.1 AA with `0 critical / 0 serious` axe violations across wizard, results, sidebar, and modal states
 - run `cmd /c scripts\verify_all.cmd --with-docker` with a local Docker context when deployment packaging or auth/runtime config changed
+- confirm both MODELLED analyses pass in the isolated Compose project. The probe submits two rows to `POST /api/v2/runs` and checks conversion differences of +5 and +1.5 percentage points. The second example must report a refund breach and a support warning. A 503 for either example calls for checking the frozen protocol in the image.
 - to keep the isolated verification stack for debugging, run `python scripts/verify_docker_compose.py --preserve` and use the printed cleanup command when finished. See the [runbook](RUNBOOK.md#full-verification).
 - ensure backend benchmark passes:
   - `python scripts/benchmark_backend.py --payload binary --assert-ms 100`
@@ -55,9 +56,10 @@ Use this block when a local acceptance pass is already green and the remaining e
   - `CodeQL / analyze (python)`
   - `CodeQL / analyze (javascript-typescript)`
 - after CodeQL completes, confirm the repository has no new open alerts for Python or TypeScript. Known accepted alerts must stay documented in `SECURITY.md` or a release note.
-- if Docker is unavailable on the local workstation, treat the CI `verify-postgres` and `docker` jobs as the required Linux/Docker evidence. On a Docker-capable Mac/Linux host, the equivalent local commands are:
-  - `python -m pytest -p no:schemathesis app/backend/tests/test_postgres_backend.py -q` with `AB_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/abtest`
-  - `python scripts/verify_docker_compose.py`
+- require the CI `verify-postgres` and `docker` jobs for Linux and container evidence. Run `python scripts/verify_docker_compose.py` locally with a local Docker context.
+- for local PostgreSQL checks, set `AB_TEST_POSTGRES_BIN` to the absolute PostgreSQL 16 binary directory containing `initdb`, `postgres` and `pg_ctl`. The fixtures create and stop disposable clusters. Leave `AB_DATABASE_URL` and `AB_TEST_EVIDENCE_POSTGRES_DSN` unset.
+  - Run `python -m pytest -q app/backend/tests/test_postgres_backend.py app/backend/tests/test_postgres_migrations.py app/backend/tests/test_evidence_data_sources.py`.
+  - Confirm that the PostgreSQL restart test and the DuckDB comparison both ran without skips. The restart test records a MODELLED decision, restarts the application, downloads the review with a read-only token and verifies the analysis and decision after shutdown.
 - container publishing is a release gate, not a PR gate. For a release tag or manual publish, require `.github/workflows/docker-publish.yml` to finish after the local single-arch build, Trivy critical-vulnerability scan, and multi-arch GHCR push.
 - Hugging Face is **not** a release or acceptance target. Do not dispatch retired HF workflows, set HF Space secrets for publication, or treat a live Space as evidence. Optional legacy snapshot code in the tree is outside the release gate; use the in-repo unit suite only if touching that code.
 

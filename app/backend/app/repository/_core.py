@@ -8,8 +8,9 @@ without importing one another.
 import sqlite3
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
+from threading import local
 from typing import Any, cast
 
 from app.backend.app.errors import ApiError
@@ -32,8 +33,18 @@ PROJECT_ANALYSIS_RUN_ID_SQL = """COALESCE(projects.last_analysis_run_id, (
 ))"""
 
 
+class _TransactionScope(local):
+    """One backend and synchronous worker. AnyIO copies context variables across threads."""
+
+    snapshot: sqlite3.Connection | None = None
+    writer: sqlite3.Connection | None = None
+    enqueued: bool = False
+
+
 class _BackendCore:
     backend_name = "sqlite"
+    # sqlite3 does not start a read transaction for SELECT on its own.
+    _read_snapshot_sql = "BEGIN"
     schema_version = 16
     payload_schema_version = 1
     workspace_schema_version = 3
@@ -70,6 +81,7 @@ class _BackendCore:
         workspace_signing_key: str | None = None,
     ) -> None:
         self.db_path = Path(db_path)
+        self._scope = _TransactionScope()
         self.busy_timeout_ms = int(busy_timeout_ms)
         self.journal_mode = journal_mode
         self.synchronous = synchronous
@@ -80,15 +92,26 @@ class _BackendCore:
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.db_path)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
-        connection.execute(f"PRAGMA journal_mode = {self.journal_mode}")
-        connection.execute(f"PRAGMA synchronous = {self.synchronous}")
+        try:
+            connection.row_factory = sqlite3.Row
+            # The default SQLite decoder includes stored text in OperationalError.
+            # Decode strictly without echoing the record, including during migrations.
+            connection.text_factory = bytes.decode
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
+            connection.execute(f"PRAGMA journal_mode = {self.journal_mode}")
+            connection.execute(f"PRAGMA synchronous = {self.synchronous}")
+        except BaseException:
+            # The transaction only takes ownership after setup succeeds.
+            connection.close()
+            raise
         return connection
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
+        if self._scope.writer is not None:
+            yield self._scope.writer
+            return
         # sqlite3.Connection's context manager only commits/rolls back — it never
         # closes, leaving the file handle to the GC (ResourceWarning under pytest).
         # The postgres pooled wrapper returns its connection to the pool in
@@ -99,6 +122,57 @@ class _BackendCore:
                 yield connection
         finally:
             connection.close()
+
+    @contextmanager
+    def audited_write(self, *, lock_project: str | None = None) -> Iterator[sqlite3.Connection]:
+        """Commit a synchronous mutation, audit entry and deliveries together. Never span an await."""
+        with self._transaction() as connection:
+            if self._scope.writer is not None:
+                # log_audit_entry also works on its own. Only the outer owner commits and wakes the worker.
+                yield connection
+                return
+            if self.backend_name == "sqlite":
+                # Reserve the write before looking up the project or webhook recipient.
+                connection.execute("BEGIN IMMEDIATE")
+            elif lock_project is not None:
+                # The old name and payload must belong to the version this request actually changes.
+                connection.execute("SELECT id FROM projects WHERE id = ? FOR UPDATE", (lock_project,))
+            self._scope.writer = connection
+            try:
+                yield connection
+                enqueued = self._scope.enqueued
+            finally:
+                self._scope.writer = None
+                self._scope.enqueued = False
+
+        if enqueued and self.webhook_service is not None:
+            try:
+                self.webhook_service.notify_enqueued()
+            except Exception:
+                # Rows are durable. A missed wake-up is recovered by the worker's regular poll.
+                pass
+
+    def read_snapshot(self) -> AbstractContextManager[sqlite3.Connection]:
+        """Share a snapshot for nested synchronous reads. Never span an await."""
+        return self._read_connection(snapshot=True)
+
+    @contextmanager
+    def _read_connection(self, *, snapshot: bool = False) -> Iterator[sqlite3.Connection]:
+        active = self._scope.writer or self._scope.snapshot
+        if active is not None:
+            yield active
+            return
+
+        with self._transaction() as connection:
+            if not snapshot:
+                yield connection
+                return
+            connection.execute(self._read_snapshot_sql)
+            self._scope.snapshot = connection
+            try:
+                yield connection
+            finally:
+                self._scope.snapshot = None
 
     def _init_db(self) -> None:
         with self._transaction() as connection:
@@ -218,6 +292,9 @@ class _BackendCore:
         return row
 
     def _run_write_probe(self) -> tuple[bool, str]:
+        if self._scope.writer is not None:
+            # The caller already acquired the write lock with BEGIN IMMEDIATE.
+            return True, "Active write transaction"
         try:
             with self._transaction() as connection:
                 connection.execute("BEGIN IMMEDIATE")

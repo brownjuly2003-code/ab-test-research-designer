@@ -3,12 +3,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 
 from app.backend.app.errors import ApiError
-from app.backend.app.evidence.abx import BUNDLE_MEDIA_TYPE, BUNDLE_SUFFIX
+from app.backend.app.evidence.abx import BUNDLE_MEDIA_TYPE, BUNDLE_SUFFIX, verify_bundle
 from app.backend.app.evidence.decisions import (
     ApprovalQuorumUnmetError,
     EvidenceFindingNotFoundError,
@@ -17,7 +17,10 @@ from app.backend.app.evidence.decisions import (
     record_human_decision,
 )
 from app.backend.app.evidence.lifecycle_store import LifecycleEvidenceRunStore
+from app.backend.app.evidence.modelled import load_modelled_example
 from app.backend.app.evidence.persisted_workbench import (
+    ModelledRunRequest,
+    PersistedBundleView,
     PersistedDecisionRequest,
     PersistedOverrideRequest,
     PersistedRunPortfolio,
@@ -25,12 +28,19 @@ from app.backend.app.evidence.persisted_workbench import (
     summarize_persisted_run,
     view_persisted_run,
 )
+from app.backend.app.evidence.pipeline import run_protocol
+from app.backend.app.evidence.review_handoff import (
+    VerifiedReview,
+    create_review_handoff,
+    verify_review_archive,
+)
 from app.backend.app.evidence.run_abx import (
     EvidenceRunNotFoundError,
     publish_completed_run_abx,
 )
 from app.backend.app.evidence.runs import CompletedEvidenceRun
 from app.backend.app.evidence.sql_run_store import EvidenceRunConflictError
+from app.backend.app.evidence.storage import JobConflictError
 from app.backend.app.http_runtime import Principal
 from app.backend.app.repository import ProjectRepository
 
@@ -85,6 +95,79 @@ def create_workbench_router(
             runs.append(summarize_persisted_run(require_run(store, run_id)))
         return PersistedRunPortfolio(runs=runs)
 
+    def complete_run(store: LifecycleEvidenceRunStore, run: CompletedEvidenceRun) -> PersistedRunView:
+        view = view_persisted_run(run)
+        store.complete(
+            run,
+            bundle_id=view.bundle.bundle_id,
+            artifact_ref=f"/api/v2/runs/{run.run_id}:bundle",
+        )
+        return view
+
+    @router.post("/api/v2/runs", response_model=PersistedRunView, status_code=201)
+    def start_modelled_run(
+        payload: ModelledRunRequest,
+        principal: Principal = Depends(require_write_auth),  # noqa: B008
+    ) -> PersistedRunView:
+        """Run one aggregate row against a fixed MODELLED protocol from the local examples."""
+        try:
+            csv = payload.aggregate_csv()
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        try:
+            frozen = load_modelled_example(payload.example)
+        except (OSError, ValueError) as error:
+            raise HTTPException(
+                status_code=503, detail="The frozen example is missing or has changed. Restore the original protocol.",
+            ) from error
+        store = run_store()
+        with TemporaryDirectory(prefix="trialmark-modelled-") as directory:
+            source = Path(directory) / "aggregate.csv"
+            source.write_text(csv, encoding="utf-8", newline="\n")
+            try:
+                run = run_protocol(frozen, source, principal=principal, out_store=store)
+            except EvidenceRunConflictError as error:
+                raise HTTPException(status_code=409, detail=str(error)) from error
+            except ValueError as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Check that each group has users and no metric exceeds its group size.",
+                ) from error
+        return complete_run(store, run)
+
+    @router.post(
+        "/api/v2/runs:verify",
+        response_model=PersistedBundleView,
+        dependencies=[Depends(require_write_auth)],
+    )
+    def inspect_run_bundle(
+        payload: Annotated[bytes, Body(media_type="application/octet-stream")],
+    ) -> PersistedBundleView:
+        """Inspect one ABX archive without extracting it or adding a run."""
+        with TemporaryDirectory(prefix="trialmark-inspect-") as directory:
+            archive = Path(directory) / "review.tmk"
+            archive.write_bytes(payload)
+            result = verify_bundle(archive)
+        if not result["valid"]:
+            raise HTTPException(status_code=422, detail="Archive failed base ABX verification.")
+        return PersistedBundleView.from_verification(result)
+
+    @router.post(
+        "/api/v2/runs:verify-review",
+        response_model=VerifiedReview,
+        dependencies=[Depends(require_write_auth)],
+    )
+    def inspect_review(
+        payload: Annotated[bytes, Body(media_type="application/octet-stream")],
+        response: Response,
+    ) -> VerifiedReview:
+        """Verify a modelled review ZIP and its linked evidence without adding runs."""
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return verify_review_archive(payload)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
     @router.get(
         "/api/v2/runs/{run_id}:bundle",
         dependencies=[Depends(require_auth)],
@@ -105,6 +188,33 @@ def create_workbench_router(
             },
         )
 
+    @router.get("/api/v2/runs/{run_id}:review", dependencies=[Depends(require_auth)])
+    def download_review(run_id: str) -> Response:
+        """Export a recorded modelled decision together with its parent analysis."""
+        store = run_store()
+        child = view_persisted_run(require_run(store, run_id))
+        parent_id = child.run.get("parent_run_id")
+        if not isinstance(parent_id, str) or not child.decisions:
+            raise HTTPException(status_code=409, detail="Record a decision on a modelled analysis first.")
+        try:
+            with TemporaryDirectory(prefix="trialmark-review-") as directory:
+                analysis, decision = (Path(directory) / name for name in ("analysis.tmk", "decision.tmk"))
+                publish_completed_run_abx(store, run_id=parent_id, destination=analysis)
+                publish_completed_run_abx(store, run_id=run_id, destination=decision)
+                archive = create_review_handoff(analysis, decision)
+        except EvidenceRunNotFoundError as error:
+            raise HTTPException(status_code=409, detail="Parent analysis is unavailable.") from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        return Response(
+            content=archive,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{run_id}-review.zip"',
+                "Cache-Control": "no-store",
+            },
+        )
+
     @router.post(
         "/api/v2/runs/{run_id}/decisions",
         response_model=PersistedRunView,
@@ -115,6 +225,14 @@ def create_workbench_router(
         payload: PersistedDecisionRequest,
         principal: Principal = Depends(require_write_auth),  # noqa: B008
     ) -> PersistedRunView:
+        """Record a decision or recover a previous submission.
+
+        Send an optional `idempotency_key` of 32 random lowercase hexadecimal characters.
+        For the same actor, role and parent analysis, retrying the same verdict and
+        trimmed rationale with that key returns the original run (HTTP 201).
+        A conflicting decision or an in-progress submission returns HTTP 409.
+        Omitting the key creates an independent decision on each submission.
+        """
         store = run_store()
         try:
             child = record_human_decision(
@@ -123,6 +241,7 @@ def create_workbench_router(
                 payload.verdict,
                 payload.rationale,
                 out_store=store,
+                idempotency_key=payload.idempotency_key,
             )
         except EvidenceRunNotFoundError as error:
             raise HTTPException(
@@ -133,15 +252,14 @@ def create_workbench_router(
             raise _role_not_permitted(error) from error
         except ApprovalQuorumUnmetError as error:
             raise _approval_quorum_unmet(error) from error
-        except EvidenceRunConflictError as error:
+        except JobConflictError as error:
+            raise HTTPException(
+                status_code=409,
+                detail="A save for this decision has already started. Check saved runs before retrying.",
+            ) from error
+        except (EvidenceRunConflictError, ValueError) as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
-        view = view_persisted_run(child)
-        store.complete(
-            child,
-            bundle_id=view.bundle.bundle_id,
-            artifact_ref=f"/api/v2/runs/{child.run_id}:bundle",
-        )
-        return view
+        return complete_run(store, child)
 
     @router.post(
         "/api/v2/runs/{run_id}/findings/{finding_id}:remediate",
@@ -205,13 +323,7 @@ def create_workbench_router(
             raise _role_not_permitted(error) from error
         except (EvidenceRunConflictError, ValueError) as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
-        view = view_persisted_run(child)
-        store.complete(
-            child,
-            bundle_id=view.bundle.bundle_id,
-            artifact_ref=f"/api/v2/runs/{child.run_id}:bundle",
-        )
-        return view
+        return complete_run(store, child)
 
     @router.get(
         "/api/v2/runs/{run_id}",

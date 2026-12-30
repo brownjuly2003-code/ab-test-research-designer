@@ -92,7 +92,7 @@ def test_postgres_diagnostics_summary_never_serializes_the_dsn() -> None:
     entered the payload through `database_url` / `netloc`, both of which are
     computed here, not fetched.
     """
-    counts = {"db_size_bytes": 4096}
+    counts = {"db_size_bytes": 4096, "isolation_level": "read committed"}
 
     class _StubConnection:
         def __enter__(self) -> "_StubConnection":
@@ -119,7 +119,7 @@ def test_postgres_diagnostics_summary_never_serializes_the_dsn() -> None:
         workspace_schema_version=3,
         workspace_signing_key=None,
         _run_write_probe=lambda: (True, "BEGIN succeeded"),
-        _transaction=lambda: _StubConnection(),
+        read_snapshot=lambda: _StubConnection(),
     )
 
     summary = PostgresBackend.get_diagnostics_summary(backend)  # type: ignore[arg-type]

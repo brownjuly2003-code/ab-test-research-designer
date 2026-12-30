@@ -19,6 +19,24 @@ test('generated API curl examples use bash line continuation', async () => {
   }
 });
 
+test('workspace examples save the backup and send it unchanged to validation before import', async () => {
+  const markdown = await readFile(new URL('../../docs/API.md', import.meta.url), 'utf8');
+  const examples = [...markdown.matchAll(/^```bash\r?\n(curl [\s\S]*?)\r?\n```$/gm)]
+    .map(([, example]) => example)
+    .filter((example) => example.includes('/api/v1/workspace/'));
+
+  assert.deepEqual(examples.map((example) => example.match(/workspace\/(\w+)/)[1]), [
+    'export', 'validate', 'import',
+  ]);
+  for (const example of examples) {
+    assert.match(example, /--fail\b/);
+  }
+  assert.match(examples[0], /--output workspace-backup\.json\b/);
+  for (const example of examples.slice(1)) {
+    assert.match(example, /--data-binary @workspace-backup\.json\b/);
+  }
+});
+
 test('the experiment catalog lists only public statistical functions', async (t) => {
   const generator = fileURLToPath(new URL('./gen-experiments.mjs', import.meta.url));
   const docsSite = dirname(dirname(generator));

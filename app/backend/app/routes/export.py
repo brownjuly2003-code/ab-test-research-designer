@@ -63,14 +63,15 @@ def create_export_router(
     )
     def export_comparison(payload: ComparisonExportRequest) -> ExportResponse:
         projects_with_runs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        for project_id in payload.project_ids:
-            project = repository.get_project(project_id)
-            if project is None:
-                raise HTTPException(status_code=404, detail="Project not found")
-            analysis_run = repository.get_comparison_run(project_id, payload.analysis_run_ids.get(project_id))
-            if analysis_run is None:
-                raise HTTPException(status_code=404, detail="Project analysis snapshot not found")
-            projects_with_runs.append((project, analysis_run))
+        with repository.read_snapshot():
+            for project_id in payload.project_ids:
+                project = repository.get_project(project_id)
+                if project is None:
+                    raise HTTPException(status_code=404, detail="Project not found")
+                analysis_run = repository.get_comparison_run(project_id, payload.analysis_run_ids.get(project_id))
+                if analysis_run is None:
+                    raise HTTPException(status_code=404, detail="Project analysis snapshot not found")
+                projects_with_runs.append((project, analysis_run))
 
         comparison = build_multi_project_comparison(projects_with_runs)
         if payload.format == "markdown":

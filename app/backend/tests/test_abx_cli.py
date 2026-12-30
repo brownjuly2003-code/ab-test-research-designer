@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import zipfile
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1038,7 +1039,7 @@ def test_cli_run_reuses_one_durable_job_and_run(
         get_settings.cache_clear()
 
     assert first == second == verify_bundle(destination)
-    with sqlite3.connect(database_path) as connection:
+    with closing(sqlite3.connect(database_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM evidence_jobs").fetchone() == (
             1,
         )
@@ -1090,7 +1091,7 @@ def test_cli_run_persists_a_blocked_preflight_job_and_run(
     assert exit_code == 0
     assert payload == verify_bundle(destination)
     assert payload["valid"] is True
-    with sqlite3.connect(database_path) as connection:
+    with closing(sqlite3.connect(database_path)) as connection:
         assert connection.execute(
             "SELECT kind, status FROM evidence_jobs"
         ).fetchall() == [("analysis", "succeeded")]

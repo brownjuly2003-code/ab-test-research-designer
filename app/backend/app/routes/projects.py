@@ -112,17 +112,18 @@ def create_projects_router(
         dependencies=[Depends(require_write_auth)],
     )
     def create_project(request: Request, payload: ExperimentInput) -> ProjectRecord:
-        project = repository.create_project(payload.model_dump())
-        repository.log_audit_entry(
-            action="project.create",
-            project_id=project["id"],
-            project_name=project["project_name"],
-            key_id=getattr(request.state, "auth_key_id", None),
-            actor=_resolve_audit_actor(request),
-            request_id=getattr(request.state, "request_id", None),
-            ip_address=_request_ip(request),
-        )
-        return ProjectRecord.model_validate(project)
+        with repository.audited_write():
+            project = repository.create_project(payload.model_dump())
+            repository.log_audit_entry(
+                action="project.create",
+                project_id=project["id"],
+                project_name=project["project_name"],
+                key_id=getattr(request.state, "auth_key_id", None),
+                actor=_resolve_audit_actor(request),
+                request_id=getattr(request.state, "request_id", None),
+                ip_address=_request_ip(request),
+            )
+            return ProjectRecord.model_validate(project)
 
     @router.get(
         "/api/v1/projects/compare",
@@ -138,22 +139,23 @@ def create_projects_router(
     ) -> ProjectComparisonResponse:
         if base_id == candidate_id:
             raise ValueError("base_id and candidate_id must be different")
-        base_project = repository.get_project(base_id)
-        if base_project is None:
-            raise HTTPException(status_code=404, detail="Base project not found")
-        candidate_project = repository.get_project(candidate_id)
-        if candidate_project is None:
-            raise HTTPException(status_code=404, detail="Candidate project not found")
-        base_analysis_run = repository.get_comparison_run(base_id, base_run_id)
-        if base_analysis_run is None:
-            if base_run_id is not None:
-                raise HTTPException(status_code=404, detail="Base analysis run not found")
-            raise ValueError("Base project has no saved analysis snapshot")
-        candidate_analysis_run = repository.get_comparison_run(candidate_id, candidate_run_id)
-        if candidate_analysis_run is None:
-            if candidate_run_id is not None:
-                raise HTTPException(status_code=404, detail="Candidate analysis run not found")
-            raise ValueError("Candidate project has no saved analysis snapshot")
+        with repository.read_snapshot():
+            base_project = repository.get_project(base_id)
+            if base_project is None:
+                raise HTTPException(status_code=404, detail="Base project not found")
+            candidate_project = repository.get_project(candidate_id)
+            if candidate_project is None:
+                raise HTTPException(status_code=404, detail="Candidate project not found")
+            base_analysis_run = repository.get_comparison_run(base_id, base_run_id)
+            if base_analysis_run is None:
+                if base_run_id is not None:
+                    raise HTTPException(status_code=404, detail="Base analysis run not found")
+                raise ValueError("Base project has no saved analysis snapshot")
+            candidate_analysis_run = repository.get_comparison_run(candidate_id, candidate_run_id)
+            if candidate_analysis_run is None:
+                if candidate_run_id is not None:
+                    raise HTTPException(status_code=404, detail="Candidate analysis run not found")
+                raise ValueError("Candidate project has no saved analysis snapshot")
         comparison = build_project_comparison(
             base_project,
             base_analysis_run,
@@ -174,14 +176,15 @@ def create_projects_router(
         monte_carlo_simulations: int = Query(default=10000, ge=1000, le=50000),
     ) -> JSONResponse:
         projects_with_runs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        for project_id in payload.project_ids:
-            project = repository.get_project(project_id)
-            if project is None:
-                raise HTTPException(status_code=404, detail="Project not found")
-            analysis_run = repository.get_comparison_run(project_id, payload.analysis_run_ids.get(project_id))
-            if analysis_run is None:
-                raise HTTPException(status_code=404, detail="Project analysis snapshot not found")
-            projects_with_runs.append((project, analysis_run))
+        with repository.read_snapshot():
+            for project_id in payload.project_ids:
+                project = repository.get_project(project_id)
+                if project is None:
+                    raise HTTPException(status_code=404, detail="Project not found")
+                analysis_run = repository.get_comparison_run(project_id, payload.analysis_run_ids.get(project_id))
+                if analysis_run is None:
+                    raise HTTPException(status_code=404, detail="Project analysis snapshot not found")
+                projects_with_runs.append((project, analysis_run))
         comparison = build_multi_project_comparison(projects_with_runs)
         if include_monte_carlo:
             comparison["monte_carlo_distribution"] = simulate_comparison(
@@ -208,18 +211,19 @@ def create_projects_router(
     def report_snapshot(
         project_id: str, analysis_run_id: str | None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        project = repository.get_project(project_id, include_archived=True)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found")
-        analysis_run = (
-            repository.get_latest_analysis_run(project_id)
-            if analysis_run_id is None
-            else repository.get_analysis_run(project_id, analysis_run_id)
-        )
-        if analysis_run is None:
-            raise HTTPException(status_code=404, detail="Project report not found")
+        with repository.read_snapshot():
+            project = repository.get_project(project_id, include_archived=True)
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found")
+            analysis_run = (
+                repository.get_latest_analysis_run(project_id)
+                if analysis_run_id is None
+                else repository.get_analysis_run(project_id, analysis_run_id)
+            )
+            if analysis_run is None:
+                raise HTTPException(status_code=404, detail="Project report not found")
 
-        design: dict[str, Any] | None = repository.get_project_design_at(project_id, analysis_run["created_at"])
+            design: dict[str, Any] | None = repository.get_project_design_at(project_id, analysis_run["created_at"])
         # Older workspaces can lack revision history. Use the current design if it predates the analysis.
         if design is None:
             design = project["payload"] if project["updated_at"] <= analysis_run["created_at"] else {}
@@ -232,8 +236,9 @@ def create_projects_router(
         dependencies=[Depends(require_auth)],
     )
     def get_project_report_pdf(project_id: str, analysis_run_id: str | None = None) -> Response:
-        project, analysis_run = report_snapshot(project_id, analysis_run_id)
-        revisions = repository.get_project_revisions(project_id, limit=8, as_of=analysis_run["created_at"])
+        with repository.read_snapshot():
+            project, analysis_run = report_snapshot(project_id, analysis_run_id)
+            revisions = repository.get_project_revisions(project_id, limit=8, as_of=analysis_run["created_at"])
         filename = f"{_slugify_filename(project['project_name'])}-report.pdf"
         pdf_bytes = generate_report_pdf(
             project,
@@ -278,24 +283,25 @@ def create_projects_router(
         dependencies=[Depends(require_write_auth)],
     )
     def update_project(request: Request, project_id: str, payload: ExperimentInput) -> ProjectRecord:
-        previous = repository.get_project(project_id, include_archived=True)
-        project = repository.update_project(project_id, payload.model_dump())
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found")
-        repository.log_audit_entry(
-            action="project.update",
-            project_id=project["id"],
-            project_name=project["project_name"],
-            key_id=getattr(request.state, "auth_key_id", None),
-            actor=_resolve_audit_actor(request),
-            request_id=getattr(request.state, "request_id", None),
-            ip_address=_request_ip(request),
-            payload_diff=repository.build_payload_diff(
-                previous["payload"] if previous else {},
-                payload.model_dump(),
-            ),
-        )
-        return ProjectRecord.model_validate(project)
+        with repository.audited_write(lock_project=project_id):
+            previous = repository.get_project(project_id, include_archived=True)
+            project = repository.update_project(project_id, payload.model_dump())
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found")
+            repository.log_audit_entry(
+                action="project.update",
+                project_id=project["id"],
+                project_name=project["project_name"],
+                key_id=getattr(request.state, "auth_key_id", None),
+                actor=_resolve_audit_actor(request),
+                request_id=getattr(request.state, "request_id", None),
+                ip_address=_request_ip(request),
+                payload_diff=repository.build_payload_diff(
+                    previous["payload"] if previous else {},
+                    payload.model_dump(),
+                ),
+            )
+            return ProjectRecord.model_validate(project)
 
     @router.get(
         "/api/v1/projects/{project_id}/history",
@@ -352,19 +358,20 @@ def create_projects_router(
         dependencies=[Depends(require_write_auth)],
     )
     def record_project_analysis(request: Request, project_id: str, payload: AnalysisResponse) -> ProjectRecord:
-        project = repository.record_analysis(project_id, payload.model_dump())
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found")
-        repository.log_audit_entry(
-            action="analysis_run_created",
-            project_id=project["id"],
-            project_name=project["project_name"],
-            key_id=getattr(request.state, "auth_key_id", None),
-            actor=_resolve_audit_actor(request),
-            request_id=getattr(request.state, "request_id", None),
-            ip_address=_request_ip(request),
-        )
-        return ProjectRecord.model_validate(project)
+        with repository.audited_write():
+            project = repository.record_analysis(project_id, payload.model_dump())
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found")
+            repository.log_audit_entry(
+                action="analysis_run_created",
+                project_id=project["id"],
+                project_name=project["project_name"],
+                key_id=getattr(request.state, "auth_key_id", None),
+                actor=_resolve_audit_actor(request),
+                request_id=getattr(request.state, "request_id", None),
+                ip_address=_request_ip(request),
+            )
+            return ProjectRecord.model_validate(project)
 
     @router.post(
         "/api/v1/projects/{project_id}/exports",
@@ -372,19 +379,20 @@ def create_projects_router(
         dependencies=[Depends(require_write_auth)],
     )
     def record_project_export(request: Request, project_id: str, payload: ProjectExportMarkRequest) -> ProjectRecord:
-        project = repository.record_export(project_id, payload.format, payload.analysis_run_id)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found")
-        repository.log_audit_entry(
-            action="export_created",
-            project_id=project["id"],
-            project_name=project["project_name"],
-            key_id=getattr(request.state, "auth_key_id", None),
-            actor=_resolve_audit_actor(request),
-            request_id=getattr(request.state, "request_id", None),
-            ip_address=_request_ip(request),
-        )
-        return ProjectRecord.model_validate(project)
+        with repository.audited_write():
+            project = repository.record_export(project_id, payload.format, payload.analysis_run_id)
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found")
+            repository.log_audit_entry(
+                action="export_created",
+                project_id=project["id"],
+                project_name=project["project_name"],
+                key_id=getattr(request.state, "auth_key_id", None),
+                actor=_resolve_audit_actor(request),
+                request_id=getattr(request.state, "request_id", None),
+                ip_address=_request_ip(request),
+            )
+            return ProjectRecord.model_validate(project)
 
     @router.post(
         "/api/v1/projects/{project_id}/archive",
@@ -392,20 +400,21 @@ def create_projects_router(
         dependencies=[Depends(require_write_auth)],
     )
     def archive_project(request: Request, project_id: str) -> ProjectArchiveResponse:
-        project = repository.get_project(project_id, include_archived=True)
-        archived = repository.archive_project(project_id)
-        if not archived:
-            raise HTTPException(status_code=404, detail="Project not found")
-        repository.log_audit_entry(
-            action="project.archive",
-            project_id=project_id,
-            project_name=project["project_name"] if project else None,
-            key_id=getattr(request.state, "auth_key_id", None),
-            actor=_resolve_audit_actor(request),
-            request_id=getattr(request.state, "request_id", None),
-            ip_address=_request_ip(request),
-        )
-        return ProjectArchiveResponse.model_validate(archived)
+        with repository.audited_write(lock_project=project_id):
+            project = repository.get_project(project_id, include_archived=True)
+            archived = repository.archive_project(project_id)
+            if not archived:
+                raise HTTPException(status_code=404, detail="Project not found")
+            repository.log_audit_entry(
+                action="project.archive",
+                project_id=project_id,
+                project_name=project["project_name"] if project else None,
+                key_id=getattr(request.state, "auth_key_id", None),
+                actor=_resolve_audit_actor(request),
+                request_id=getattr(request.state, "request_id", None),
+                ip_address=_request_ip(request),
+            )
+            return ProjectArchiveResponse.model_validate(archived)
 
     @router.delete(
         "/api/v1/projects/{project_id}",
@@ -413,20 +422,21 @@ def create_projects_router(
         dependencies=[Depends(require_write_auth)],
     )
     def delete_project(request: Request, project_id: str) -> ProjectDeleteResponse:
-        project = repository.get_project(project_id, include_archived=True)
-        deleted = repository.delete_project(project_id)
-        if not deleted:
-            raise HTTPException(status_code=404, detail="Project not found")
-        repository.log_audit_entry(
-            action="project.delete",
-            project_id=project_id,
-            project_name=project["project_name"] if project else None,
-            key_id=getattr(request.state, "auth_key_id", None),
-            actor=_resolve_audit_actor(request),
-            request_id=getattr(request.state, "request_id", None),
-            ip_address=_request_ip(request),
-        )
-        return ProjectDeleteResponse.model_validate(deleted)
+        with repository.audited_write(lock_project=project_id):
+            project = repository.get_project(project_id, include_archived=True)
+            deleted = repository.delete_project(project_id)
+            if not deleted:
+                raise HTTPException(status_code=404, detail="Project not found")
+            repository.log_audit_entry(
+                action="project.delete",
+                project_id=project_id,
+                project_name=project["project_name"] if project else None,
+                key_id=getattr(request.state, "auth_key_id", None),
+                actor=_resolve_audit_actor(request),
+                request_id=getattr(request.state, "request_id", None),
+                ip_address=_request_ip(request),
+            )
+            return ProjectDeleteResponse.model_validate(deleted)
 
     @router.post(
         "/api/v1/projects/{project_id}/restore",
@@ -434,18 +444,19 @@ def create_projects_router(
         dependencies=[Depends(require_write_auth)],
     )
     def restore_project(request: Request, project_id: str) -> ProjectRecord:
-        project = repository.restore_project(project_id)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found")
-        repository.log_audit_entry(
-            action="project.restore",
-            project_id=project["id"],
-            project_name=project["project_name"],
-            key_id=getattr(request.state, "auth_key_id", None),
-            actor=_resolve_audit_actor(request),
-            request_id=getattr(request.state, "request_id", None),
-            ip_address=_request_ip(request),
-        )
-        return ProjectRecord.model_validate(project)
+        with repository.audited_write():
+            project = repository.restore_project(project_id)
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found")
+            repository.log_audit_entry(
+                action="project.restore",
+                project_id=project["id"],
+                project_name=project["project_name"],
+                key_id=getattr(request.state, "auth_key_id", None),
+                actor=_resolve_audit_actor(request),
+                request_id=getattr(request.state, "request_id", None),
+                ip_address=_request_ip(request),
+            )
+            return ProjectRecord.model_validate(project)
 
     return router

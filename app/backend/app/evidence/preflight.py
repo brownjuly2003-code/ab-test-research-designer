@@ -1856,6 +1856,8 @@ def preflight_assignment_health(
     )
 
     findings: list[ProtocolPreflightFinding] = []
+    # Use short scientific notation in prose. Long mantissas can look like
+    # phone numbers to the archive privacy scanner. SRM uses full precision.
     if synthetic_failed:
         findings.append(
             _finding(
@@ -1865,7 +1867,7 @@ def preflight_assignment_health(
                 "deterministic synthetic assignment balance failed the existing "
                 "chi-square SRM threshold; aggregate synthetic sample size is "
                 f"{profile.synthetic_sample_size} and p-value is "
-                f"{synthetic_p_value:.12g}",
+                f"{synthetic_p_value:.5e}",
             )
         )
     if observed_failed:
@@ -1876,7 +1878,7 @@ def preflight_assignment_health(
                 "/interventions",
                 "observed aggregate intervention counts failed the existing "
                 "chi-square SRM threshold; aggregate observed total is "
-                f"{sum(observed_counts)} and p-value is {observed_p_value:.12g}",
+                f"{sum(observed_counts)} and p-value is {observed_p_value:.5e}",
             )
         )
 

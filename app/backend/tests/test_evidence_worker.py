@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -326,7 +327,7 @@ def test_atomic_run_commit_rolls_back_before_the_job_is_failed(tmp_path: Path) -
     artifact_root = tmp_path / "artifacts"
     job = _create_job(repository, tmp_path, job_id="job_worker_atomic_finalize")
     repository.create_evidence_run_store(artifact_root)
-    with sqlite3.connect(database_path) as connection, connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute(
             """
             CREATE TRIGGER reject_worker_run
@@ -350,7 +351,7 @@ def test_atomic_run_commit_rolls_back_before_the_job_is_failed(tmp_path: Path) -
     assert terminal.status == "failed"
     assert terminal.failure is not None
     assert terminal.failure.code == "run_publication_failed"
-    with sqlite3.connect(database_path) as connection:
+    with closing(sqlite3.connect(database_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM evidence_runs").fetchone() == (
             0,
         )

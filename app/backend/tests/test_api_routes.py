@@ -2,6 +2,7 @@ import json
 import logging
 import sys
 import uuid
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -2327,6 +2328,123 @@ def test_webhook_routes_require_admin_auth(monkeypatch) -> None:
     get_settings.cache_clear()
 
 
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+def test_webhook_blank_filter_does_not_subscribe_to_all_events(monkeypatch, tmp_path: Path, method: str) -> None:
+    monkeypatch.delenv("AB_DATABASE_URL", raising=False)
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "filters.sqlite3"))
+    monkeypatch.setenv("AB_ADMIN_TOKEN", "admin-secret-token")
+    monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
+    get_settings.cache_clear()
+    url = "/api/v1/webhooks"
+    payload = {
+        "name": "Partner alerts",
+        "target_url": "https://example.invalid/webhook",
+        "secret": "filter-test-secret",
+        "format": "generic",
+        "scope": "global",
+    }
+    blanks = ["", " \t", "\u00a0"]
+
+    try:
+        with TestClient(create_app(), headers={"Authorization": "Bearer admin-secret-token"}) as client:
+            if method == "POST":
+                rejected = client.post(url, json={**payload, "event_filter": blanks})
+                assert client.get(url).json()["subscriptions"] == []
+                all_events = client.post(url, json=payload)
+            else:
+                created = client.post(url, json={**payload, "event_filter": [" project.archive ", ""]})
+                assert created.json()["event_filter"] == ["project.archive"]
+                item = f"{url}/{created.json()['id']}"
+                rejected = client.patch(item, json={"event_filter": blanks, "enabled": False})
+                existing = client.get(item).json()
+                assert existing["event_filter"] == ["project.archive"]
+                assert existing["enabled"] is True
+                all_events = client.patch(item, json={"event_filter": []})
+
+            assert rejected.status_code == 422
+            assert rejected.json()["detail"][0]["loc"] == ["body", "event_filter"]
+            assert payload["secret"] not in rejected.text
+            assert all_events.status_code == 200
+            assert all_events.json()["event_filter"] == []
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+def test_webhook_validation_errors_keep_locations_without_echoing_credentials(
+    monkeypatch, tmp_path: Path, method: str
+) -> None:
+    monkeypatch.delenv("AB_DATABASE_URL", raising=False)
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "validation.sqlite3"))
+    monkeypatch.setenv("AB_ADMIN_TOKEN", "admin-secret-token")
+    monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
+    get_settings.cache_clear()
+    url = "/api/v1/webhooks"
+    target = "https://example.invalid/hooks/private-hook-path"
+    secret = "private-signing-value"
+    try:
+        with TestClient(create_app(), headers={"Authorization": "Bearer admin-secret-token"}) as client:
+            if method == "POST":
+                response = client.post(url, json={
+                    "name": "Partner alerts",
+                    "target_url": target,
+                    "secret": secret,
+                    "format": "generic",
+                    "scope": "api_key",
+                })
+                locations = [["body"]]
+            else:
+                response = client.patch(
+                    f"{url}/example", json={"target_url": target + "x" * 2000, "secret": secret}
+                )
+                locations = [["body", "target_url"], ["body", "secret"]]
+
+            assert response.status_code == 422
+            assert response.json()["error_code"] == "validation_error"
+            errors = response.json()["detail"]
+            assert [error["loc"] for error in errors] == locations
+            assert all(error["type"] and error["msg"] for error in errors)
+            assert secret not in response.text
+            assert target not in response.text
+    finally:
+        get_settings.cache_clear()
+
+
+def test_invalid_webhook_target_rejected_before_create_or_update(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("AB_DATABASE_URL", raising=False)
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "webhook-targets.sqlite3"))
+    monkeypatch.setenv("AB_ADMIN_TOKEN", "admin-secret-token")
+    monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
+    get_settings.cache_clear()
+    url = "/api/v1/webhooks"
+    payload = {
+        "name": "Partner alerts",
+        "target_url": "https://example.invalid:8443/hooks/accepted",
+        "secret": "private-signing-value",
+        "format": "generic",
+        "scope": "global",
+    }
+    try:
+        with TestClient(create_app(), headers={"Authorization": "Bearer admin-secret-token"}) as client:
+            created = client.post(url, json=payload)
+            assert created.status_code == 200
+            item = f"{url}/{created.json()['id']}"
+            for authority in ("example.invalid:typo", "example.invalid:65536", "example.invalid:0", ":443"):
+                target = f"https://{authority}/private-path"
+                for response in (
+                    client.post(url, json={**payload, "target_url": target}),
+                    client.patch(item, json={"target_url": target, "enabled": False}),
+                ):
+                    assert response.status_code == 400
+                    assert response.json()["error_code"] == "bad_request"
+                    assert "private-path" not in response.text and payload["secret"] not in response.text
+            assert client.get(url).json()["total"] == 1
+            saved = client.get(item).json()
+            assert saved["target_url"] == payload["target_url"] and saved["enabled"] is True
+    finally:
+        get_settings.cache_clear()
+
+
 def test_webhook_routes_support_crud_and_hide_secret_after_create(monkeypatch) -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
     temp_dir.mkdir(exist_ok=True)
@@ -2998,7 +3116,7 @@ def test_saved_export_sensitivity_uses_the_design_at_analysis_time(
             edited = client.put(f"/api/v1/projects/{project_id}", json=project)
             assert edited.status_code == 200, edited.text
         if history != "revision":
-            with sqlite3.connect(db_path) as connection:
+            with closing(sqlite3.connect(db_path)) as connection, connection:
                 connection.execute("DELETE FROM project_revisions WHERE project_id = ?", (project_id,))
 
         exports = {ext: client.get(f"/api/v1/projects/{project_id}/report/{ext}") for ext in ("csv", "xlsx", "pdf")}

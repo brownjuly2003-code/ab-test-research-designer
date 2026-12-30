@@ -64,7 +64,10 @@ def test_migration_versions_are_unique_and_ascending() -> None:
 def test_every_migration_statement_is_idempotent() -> None:
     """A migration must be safe on a fresh database, where _init_db already built the objects."""
     idempotent_markers = ("IF NOT EXISTS", "IS NULL", "SET NOT NULL", "IF EXISTS")
-    no_op_on_current_schema_predicates = ("WHERE scope = 'admin'",)
+    no_op_on_current_schema_predicates = (
+        "WHERE scope = 'admin'",
+        "SET next_attempt_at = NULL, lease_expires_at = NULL FROM audit_log AS a WHERE d.next_attempt_at IS NOT NULL",
+    )
 
     for migration in POSTGRES_MIGRATIONS:
         for statement in migration.statements:
@@ -128,11 +131,11 @@ def test_apply_pending_migrations_takes_and_releases_the_advisory_lock() -> None
 
     apply_pending_migrations(connection, applied_at="2026-07-12T00:00:00+00:00")
 
-    lock_calls = [(sql, params) for sql, params in connection.statements if "advisory" in sql]
-    assert lock_calls == [
-        ("SELECT pg_advisory_lock(?)", (MIGRATION_ADVISORY_LOCK_KEY,)),
-        ("SELECT pg_advisory_unlock(?)", (MIGRATION_ADVISORY_LOCK_KEY,)),
-    ]
+    # Protect creation of the migration table too. PostgreSQL releases the
+    # transaction lock only when other replicas can see the committed version.
+    lock = ("SELECT pg_advisory_xact_lock(?)", (MIGRATION_ADVISORY_LOCK_KEY,))
+    assert connection.statements[0] == lock
+    assert [call for call in connection.statements if "advisory" in call[0]] == [lock]
 
 
 def test_advisory_lock_is_released_even_when_a_migration_fails() -> None:
@@ -148,12 +151,14 @@ def test_advisory_lock_is_released_even_when_a_migration_fails() -> None:
 
     try:
         apply_pending_migrations(connection, applied_at="2026-07-12T00:00:00+00:00")
-    except RuntimeError:
-        pass
+    except RuntimeError as error:
+        assert str(error) == "relation does not exist"
     else:  # pragma: no cover - the stub always raises
         raise AssertionError("the failing migration should have propagated")
 
-    assert ("SELECT pg_advisory_unlock(?)", (MIGRATION_ADVISORY_LOCK_KEY,)) in connection.statements
+    # No SQL can run after a failed statement. Rollback must release the lock.
+    assert connection.statements[0] == ("SELECT pg_advisory_xact_lock(?)", (MIGRATION_ADVISORY_LOCK_KEY,))
+    assert "pg_advisory_unlock" not in connection.sql_text()
 
 
 def test_next_migration_widens_conversions_value_to_double_precision() -> None:

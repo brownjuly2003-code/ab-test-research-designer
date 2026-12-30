@@ -24,9 +24,9 @@ PostgreSQL `AB_DATABASE_URL` *and* auth material that can gate writes. It refuse
   `get_settings()` raises `ValueError` unless at least one of `AB_API_TOKEN`, `AB_ADMIN_TOKEN`,
   `AB_API_KEYS_ONLY=true` or `AB_ALLOW_INSECURE_PRODUCTION=true` is set. A readonly token or
   `AB_PUBLIC_DEMO` alone is not enough — the error names the variables and never echoes a value.
-- **Startup storage probe** (`app/backend/app/main.py`): in production the app confirms the backend
-  resolved to PostgreSQL and that a live write-probe succeeds before serving; a missing or unwritable
-  database raises `RuntimeError` with the probe detail instead of silently degrading.
+- **Startup storage probe** (`app/backend/app/main.py`) checks that the backend uses PostgreSQL,
+  the transaction allows writes and the database role has the project write privileges described
+  [below](#health-and-readiness). A failed probe stops startup with the reason in a `RuntimeError`.
 - **Startup auth gate** (`app/backend/app/main.py`): in production the app refuses to serve with no
   auth material, because every mutating endpoint would then accept anonymous callers. With
   `AB_API_KEYS_ONLY=true` and no `AB_ADMIN_TOKEN`, this gate requires at least one active
@@ -42,8 +42,8 @@ Any **one** of these satisfies the startup auth gate — each ends with anonymou
 | Bootstrap | What it gives you |
 | --- | --- |
 | `AB_API_TOKEN` | The write-scoped shared token. Simplest single-secret deployment. |
-| `AB_ADMIN_TOKEN` | Operator/bootstrap credential only. It unlocks `/api/v1/keys` and `/api/v1/webhooks` and issues the first write-scoped API key. Issued DB keys are never operator credentials — they are only `read` or `write`. Until a write key exists, mutating endpoints answer `401` — they are closed, not open. A write key may also carry `role`, the approval role its holder decides under; a decision recorded through it says `role_source: credential`, which is the only role provenance the service verifies. |
-| `AB_API_KEYS_ONLY=true` + an active **write**-scoped API key already in the database | The steady state after the admin token has been retired, now declared explicitly. Write keys cannot manage keys/webhooks; keep or re-introduce `AB_ADMIN_TOKEN` for operator recovery. |
+| `AB_ADMIN_TOKEN` | Operator credential for keys, webhooks and [retention](#retention-and-backup). Use it to issue the first write-scoped API key. Until a write key exists, project mutations answer `401`. A write key may also carry `role`, the approval role its holder decides under. A decision recorded through it says `role_source: credential`, which is the only role provenance the service verifies. |
+| `AB_API_KEYS_ONLY=true` + an active **write**-scoped API key already in the database | Use this mode after retiring the admin token. Restore `AB_ADMIN_TOKEN` to manage keys or webhooks, preview retention or purge rows. |
 
 A read-only token (`AB_READONLY_API_TOKEN`) or `AB_PUBLIC_DEMO` **alone** does not satisfy the gate.
 Nothing would be open, but nothing could be written either — that is a broken production config, not a
@@ -80,7 +80,7 @@ that would normally refuse to boot.
 | `AB_HOST` / `AB_PORT` | `0.0.0.0` / `8008` | Bind address and port the container exposes. |
 | `AB_API_TOKEN` | long random secret (≥ 24 chars in production) | Write-scoped token. Required unless you bootstrap through `AB_ADMIN_TOKEN`, or declare `AB_API_KEYS_ONLY=true` with an existing write API key — see the auth gate above. |
 | `AB_READONLY_API_TOKEN` | long random secret (≥ 24 chars in production) | Optional read-only token for diagnostics. Does not satisfy the auth gate on its own. |
-| `AB_ADMIN_TOKEN` | long random secret (≥ 24 chars in production) | Static operator/bootstrap secret for `/api/v1/keys` and `/api/v1/webhooks`. Issued API keys support only `read`/`write` scopes and never replace this token. Satisfies the auth gate. Without it, operator endpoints return `401` / `admin_token_not_configured`. |
+| `AB_ADMIN_TOKEN` | long random secret (≥ 24 chars in production) | Static operator secret for `/api/v1/keys`, `/api/v1/webhooks` and `/api/v1/admin/retention/purge`. Satisfies the auth gate. Without it, operator endpoints return `401` / `admin_token_not_configured`. Issued keys have only `read` or `write` scope. |
 | `AB_API_KEYS_ONLY` | `false` | Declares the keys-only bootstrap: auth comes from database API keys. `true` makes `AB_API_TOKEN` a configuration error (keep or use `AB_ADMIN_TOKEN` for recovery) and startup requires an active write-scoped key. Auth then stays enabled whatever the key table holds. |
 | `AB_ALLOW_INSECURE_PRODUCTION` | `false` | Escape hatch. `true` starts production with no auth material — mutating endpoints open to anyone — and logs a `WARNING` every boot. |
 | `AB_WORKSPACE_SIGNING_KEY` | long random secret (≥ 16 chars) | Signs workspace backups so they cannot be tampered with. |
@@ -108,11 +108,13 @@ export AB_DB_POOL_SIZE=10
 
 ### Schema and migrations
 
-On startup the app creates any missing objects and then applies every migration the database has
-not seen yet, under a PostgreSQL advisory lock (so two replicas booting at once serialise instead
-of racing the same `ALTER`). The version that was actually applied is recorded in the
-`schema_migrations` table — it is read back, not assumed, which is what lets `/readyz` tell a
-current database apart from one that is behind (`503`, `pending migration`).
+At startup the app creates missing tables and indexes, then applies pending migrations.
+Both steps use the same PostgreSQL advisory lock. Each transaction holds the lock until it
+commits or rolls back. Replicas starting together can safely initialize an empty schema,
+and the next replica sees the committed version in `schema_migrations`.
+
+If startup fails, the app closes its connection pool. For a lock timeout, check for
+long-running writes to the affected table and retry startup once those writes finish.
 
 Migrations are defined in `app/backend/app/repository/_migrations.py`. Each is idempotent, so a
 restart never re-applies one, and a fresh install and a legacy upgrade converge on the same schema.
@@ -120,13 +122,19 @@ CI runs both paths: `verify-postgres` provisions a fresh database, and the upgra
 `test_postgres_backend.py` rewinds a real database to its pre-`occurred_at` shape, seeds rows,
 reopens it with the current build, and asserts the rows survived.
 
-**Back up before upgrading.** Migrations run automatically at startup, so the deploy *is* the
-migration. Rolling back the image does not roll back an applied `ALTER`:
+**Back up before upgrading.** Take a [PostgreSQL backup](#retention-and-backup) before
+starting the first new replica. Rolling back the image leaves the migrated database in place.
+After migration 20 a build that expects schema 19 returns HTTP 503 from
+`/readyz` with `schema_version=20 expected=19`. Migration 20 cancels scheduled
+replays of [manual webhook tests](RUNBOOK.md#webhook-troubleshooting). It
+cannot recall requests that earlier workers already sent.
 
-```bash
-pg_dump "$AB_DATABASE_URL" > backup-$(date +%F).sql   # before the deploy
-psql "$AB_DATABASE_URL" < backup-2026-07-12.sql       # to roll back, restore it
-```
+For a rollback, stop the application replicas and restore the pre-upgrade backup to a
+separate empty database. Keep the upgraded database intact. Reconcile writes and webhook
+deliveries since the backup before starting the older build. Its worker starts automatically
+and can resend events that were pending at backup time. Point the older build's
+`AB_DATABASE_URL` at the restored database and check that `/readyz` returns HTTP 200
+before routing traffic to it.
 
 ## Health and readiness
 
@@ -138,13 +146,21 @@ psql "$AB_DATABASE_URL" < backup-2026-07-12.sql       # to roll back, restore it
 
 ```bash
 curl https://<host>/health
-curl https://<host>/readyz
+curl -H "Authorization: Bearer $AB_READONLY_API_TOKEN" https://<host>/readyz
 ```
 
-Use `/readyz` as the container/orchestrator readiness probe so traffic is only routed once the
-PostgreSQL checks pass. It compares the schema version recorded in the database against the version
-this build requires (`503` while a migration is pending) and performs a real (rolled-back) write, so
-it catches a database that is unreachable, read-only, or behind the code.
+Route traffic only after `/readyz` returns `200`. The example uses a configured read-only API
+token. A read-only API session can inspect the application's database connection.
+
+`postgres_write_probe` checks the current transaction's `transaction_read_only` setting and the
+role's `INSERT` and `UPDATE` privileges on the columns in `projects` used to create and edit a
+project. Table grants and equivalent column grants both work. The probe reads PostgreSQL
+metadata without modifying rows. Row security policies, triggers, disk capacity and permissions
+on related tables can still affect an actual save.
+
+A read-only transaction, missing project write privileges or a schema version mismatch makes
+`/readyz` return `503`. If reads still work, `/api/v1/diagnostics` can return `200` with
+`storage.write_probe_ok=false`. Check `storage.write_probe_detail` for the reason.
 
 `/readyz` also reports `auth_mode`. The `startup` and `http_request_auth` log events use the
 same modes. Check the logs if your credentials cannot access the probe.
@@ -220,7 +236,7 @@ The **data plane** can still be external:
 | HTTP rate limit / auth throttle | in-process | put a gateway in front for multi-replica |
 | RED counters (`/api/v1/diagnostics.runtime`) | in-process | scrape each instance, or aggregate at the edge |
 | Projects / events / outbox | SQLite file or PostgreSQL | PostgreSQL for production |
-| Webhook delivery claims | DB lease rows | safe across restarts; not multi-writer app pods |
+| Webhook delivery claims | One 60-second database lease per event | Workers can share the queue during a restart. See [how to handle retries after a crash](RUNBOOK.md#webhook-troubleshooting). |
 
 Diagnostics declare this explicitly:
 
@@ -257,35 +273,64 @@ Diagnostics declare this explicitly:
 - **PostgreSQL.** Use managed automated backups or schedule `pg_dump`.
 
   ```bash
-  pg_dump "$AB_DATABASE_URL" --format=custom --file "abtest-$(date +%F).dump"
+  pg_dump --dbname "$AB_DATABASE_URL" --format=custom --file "abtest-$(date +%F).dump"
   ```
 
-  Restore with `pg_restore --clean --dbname "$AB_DATABASE_URL" abtest-YYYY-MM-DD.dump`.
-- **Retention.** Exposures, conversions, audit rows, and terminal webhook deliveries can accumulate.
-  Configure optional windows (days; `0` = off) and purge via admin API:
-
-  | Env | Table |
-  | --- | --- |
-  | `AB_RETENTION_EXPOSURES_DAYS` | `exposures` |
-  | `AB_RETENTION_CONVERSIONS_DAYS` | `conversions` |
-  | `AB_RETENTION_AUDIT_DAYS` | `audit_log` (includes request IP) |
-  | `AB_RETENTION_WEBHOOK_DELIVERIES_DAYS` | terminal `webhook_deliveries` only |
+  To restore, create a separate empty database and set `RESTORE_DATABASE_URL` to its
+  connection string. Use the actual archive filename in the following command. The restore
+  runs in a single transaction so an error rolls back the entire operation.
 
   ```bash
-  # Count what would be deleted under the configured windows (or override days in the body)
-  curl -X POST -H "Authorization: Bearer $AB_ADMIN_TOKEN" \
-    -H "Content-Type: application/json" \
-    -d '{"dry_run": true}' \
-    https://<host>/api/v1/admin/retention/purge
-
-  # Apply purge for a 90-day exposures window only
-  curl -X POST -H "Authorization: Bearer $AB_ADMIN_TOKEN" \
-    -H "Content-Type: application/json" \
-    -d '{"exposures_days": 90, "dry_run": false}' \
-    https://<host>/api/v1/admin/retention/purge
+  pg_restore --single-transaction --exit-on-error \
+    --dbname "${RESTORE_DATABASE_URL:?Set the URL of the empty database}" abtest-YYYY-MM-DD.dump
   ```
 
-  Configured windows are also visible under `diagnostics.retention`. User identifiers and audit IPs
+  Check the latest version in `schema_migrations` and compare the restored data with the
+  backup before [switching application versions](#schema-and-migrations).
+- **Retention.** The service applies retention windows only when you call the purge endpoint.
+  Setting a window does not schedule deletion. Both preview and deletion require `AB_ADMIN_TOKEN`
+  in production. A shared write token or issued key cannot authorize either operation.
+
+  | Default window | Request field | Rows older than the cutoff |
+  | --- | --- | --- |
+  | `AB_RETENTION_EXPOSURES_DAYS` | `exposures_days` | Exposures by creation time |
+  | `AB_RETENTION_CONVERSIONS_DAYS` | `conversions_days` | Conversions by creation time |
+  | `AB_RETENTION_AUDIT_DAYS` | `audit_days` | Audit events with no remaining deliveries |
+  | `AB_RETENTION_WEBHOOK_DELIVERIES_DAYS` | `webhook_deliveries_days` | `delivered` and `failed` attempts by last attempt time, falling back to delivery time |
+
+  Use whole days. Omitted or `null` windows inherit the environment settings.
+  **Set every table you want to skip to `0`.** Invalid fields and out-of-range windows
+  return `422` before deletion. A row exactly at the cutoff stays.
+
+  Pending, retrying and undated deliveries stay in the queue or history. An event stays in
+  the audit log while any recipient still has a delivery record. When both windows apply,
+  the same request can remove the last expired delivery and its expired event.
+
+  Take a database backup and set `BASE_URL` to the service origin. To keep 90 days of
+  exposures and leave the other tables untouched, first review the counts in `purged`.
+  A request with no body previews the environment defaults instead.
+
+  ```bash
+  # Preview
+  curl -fsS -X POST -H "Authorization: Bearer $AB_ADMIN_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"exposures_days":90,"conversions_days":0,"audit_days":0,"webhook_deliveries_days":0,"dry_run":true}' \
+    "$BASE_URL/api/v1/admin/retention/purge"
+  ```
+
+  After checking the counts, repeat the request with `dry_run` set to the JSON boolean
+  `false`. The server recalculates the cutoff and reads current data on each request.
+
+  ```bash
+  # Delete only expired exposures
+  curl -fsS -X POST -H "Authorization: Bearer $AB_ADMIN_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"exposures_days":90,"conversions_days":0,"audit_days":0,"webhook_deliveries_days":0,"dry_run":false}' \
+    "$BASE_URL/api/v1/admin/retention/purge"
+  ```
+
+  Under `diagnostics.retention`, the legacy `auto_purge_enabled` flag means at least one
+  default window is positive. User identifiers and audit IPs
   may be personal data — align windows with your DSR/policy. Archive or delete whole experiments you
   no longer analyse when you need design metadata gone as well as events.
 - **Workspace exports.** `AB_WORKSPACE_SIGNING_KEY` lets you export and re-import a signed workspace
@@ -300,9 +345,18 @@ Process-local request counters and latency live on `GET /api/v1/diagnostics` →
 - **Errors** — `client_error_responses`, `server_error_responses`, `error_rate`
 - **Duration** — `process_time_ms_avg`, `process_time_ms_max` (from completed requests)
 
-Webhook queue depth and head age are on `diagnostics.webhooks` (durable outbox). There is no
-Prometheus exporter in-process; scrape diagnostics or put metrics at the reverse proxy for multi-host
-views. `X-Request-Id` / `X-Process-Time-Ms` response headers remain the per-request ground truth.
+In `GET /api/v1/diagnostics`, add `webhooks.pending` and `webhooks.retrying` to get the queue
+depth. Both counts include scheduled deliveries, even while a worker holds a lease. Interrupted
+manual tests without a scheduled attempt remain visible in delivery history. The `delivered`
+and `failed` counts include all retained outcomes, including manual tests.
+
+`webhooks.oldest_due_age_seconds` measures how long the earliest scheduled attempt is overdue.
+It is zero when all attempts are scheduled for the future and `null` when the queue is empty
+or the earliest timestamp cannot be read.
+
+For multi-host monitoring, scrape diagnostics or collect metrics at the reverse proxy. The app
+has no built-in Prometheus exporter. Use the `X-Request-Id` and `X-Process-Time-Ms` response
+headers to investigate individual requests.
 
 ## Pre-flight checklist
 

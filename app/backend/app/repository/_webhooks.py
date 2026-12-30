@@ -1,24 +1,36 @@
 """Webhook subscriptions and their delivery attempts."""
 
+import sqlite3
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+from app.backend.app.constants import WEBHOOK_RESPONSE_PREVIEW_CHARS
 from app.backend.app.errors import ApiError
 from app.backend.app.repository._core import _BackendCore
 from app.backend.app.repository._rows import (
     webhook_delivery_row_to_record,
     webhook_subscription_row_to_record,
 )
-from app.backend.app.repository._utils import JsonParam
+from app.backend.app.repository._utils import JsonParam, _parse_iso
 
+_SUBSCRIPTION_COLUMNS = """
+    id, name, target_url, secret, format, event_filter, scope, api_key_id,
+    created_at, updated_at, last_delivered_at, last_error_at, enabled
+"""
+
+# Concurrent edits and deliveries can finish in a different order from their timestamps.
+_KEEP_LATEST_UPDATE = "updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END"
+
+# Older successful deliveries recorded only delivered_at. Expose the same
+# attempt time that history ordering and retention use, without rewriting rows.
 _DELIVERY_COLUMNS = """
     id,
     subscription_id,
     event_id,
     status,
     attempt_count,
-    last_attempt_at,
+    COALESCE(last_attempt_at, delivered_at) AS last_attempt_at,
     delivered_at,
     response_code,
     response_body,
@@ -48,17 +60,22 @@ class _WebhooksMixin(_BackendCore):
         subscription_id = str(uuid.uuid4())
         timestamp = datetime.now(UTC).isoformat()
         normalized_event_filter = [value for value in event_filter if value]
+        params = [
+            subscription_id, name, target_url, secret, format, JsonParam(normalized_event_filter),
+            scope, api_key_id, timestamp, timestamp,
+        ]
+        # A missing key produces no subscription. Protect the reference until
+        # commit if a concurrent request is deleting the key.
+        source = ""
+        if api_key_id is not None:
+            source = "FROM api_keys WHERE id = ?"
+            if self.backend_name == "postgres":
+                source += " FOR KEY SHARE"
+            params.append(api_key_id)
 
         with self._transaction() as connection:
-            if api_key_id is not None:
-                key_row = connection.execute(
-                    "SELECT 1 FROM api_keys WHERE id = ?",
-                    (api_key_id,),
-                ).fetchone()
-                if key_row is None:
-                    raise ApiError("API key not found", error_code="api_key_not_found", status_code=404)
-            connection.execute(
-                """
+            row = connection.execute(
+                f"""
                 INSERT INTO webhook_subscriptions (
                     id,
                     name,
@@ -74,29 +91,21 @@ class _WebhooksMixin(_BackendCore):
                     last_error_at,
                     enabled
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1)
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1
+                {source}
+                RETURNING {_SUBSCRIPTION_COLUMNS}
                 """,
-                (
-                    subscription_id,
-                    name,
-                    target_url,
-                    secret,
-                    format,
-                    JsonParam(normalized_event_filter),
-                    scope,
-                    api_key_id,
-                    timestamp,
-                    timestamp,
-                ),
-            )
+                params,
+            ).fetchone()
 
-        subscription = self.get_webhook_subscription(subscription_id, include_secret=True)
-        if subscription is None:
+        if row is None:
+            if api_key_id is not None:
+                raise ApiError("API key not found", error_code="api_key_not_found", status_code=404)
             raise ApiError("Webhook subscription not found", error_code="webhook_not_found", status_code=404)
-        return subscription
+        return webhook_subscription_row_to_record(row, include_secret=True)
 
     def list_webhook_subscriptions(self, *, include_secret: bool = False) -> dict[str, Any]:
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             rows = connection.execute(
                 """
                 SELECT
@@ -127,26 +136,17 @@ class _WebhooksMixin(_BackendCore):
             "total": len(subscriptions),
         }
 
-    def get_webhook_subscription(self, subscription_id: str, *, include_secret: bool = False) -> dict[str, Any] | None:
-        with self._transaction() as connection:
+    def get_webhook_subscription(
+        self, subscription_id: str, *, include_secret: bool = False, for_delivery: bool = False,
+    ) -> dict[str, Any] | None:
+        lock = "FOR KEY SHARE" if for_delivery and self.backend_name == "postgres" else ""
+        with self._read_connection() as connection:
             row = connection.execute(
-                """
-                SELECT
-                    id,
-                    name,
-                    target_url,
-                    secret,
-                    format,
-                    event_filter,
-                    scope,
-                    api_key_id,
-                    created_at,
-                    updated_at,
-                    last_delivered_at,
-                    last_error_at,
-                    enabled
+                f"""
+                SELECT {_SUBSCRIPTION_COLUMNS}
                 FROM webhook_subscriptions
                 WHERE id = ?
+                {lock}
                 """,
                 (subscription_id,),
             ).fetchone()
@@ -180,23 +180,20 @@ class _WebhooksMixin(_BackendCore):
             return self.get_webhook_subscription(subscription_id)
 
         timestamp = datetime.now(UTC).isoformat()
-        updates.append("updated_at = ?")
-        params.append(timestamp)
-        params.append(subscription_id)
+        updates.append(_KEEP_LATEST_UPDATE)
+        params.extend((timestamp, timestamp, subscription_id))
 
         with self._transaction() as connection:
-            cursor = connection.execute(
+            row = connection.execute(
                 f"""
                 UPDATE webhook_subscriptions
                 SET {", ".join(updates)}
                 WHERE id = ?
+                RETURNING {_SUBSCRIPTION_COLUMNS}
                 """,
                 params,
-            )
-            if cursor.rowcount == 0:
-                return None
-
-        return self.get_webhook_subscription(subscription_id)
+            ).fetchone()
+        return webhook_subscription_row_to_record(row) if row is not None else None
 
     def delete_webhook_subscription(self, subscription_id: str) -> dict[str, Any] | None:
         with self._transaction() as connection:
@@ -215,54 +212,53 @@ class _WebhooksMixin(_BackendCore):
         event_type: str,
         key_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        with self._transaction() as connection:
-            rows = connection.execute(
-                """
-                SELECT
-                    id,
-                    name,
-                    target_url,
-                    secret,
-                    format,
-                    event_filter,
-                    scope,
-                    api_key_id,
-                    created_at,
-                    updated_at,
-                    last_delivered_at,
-                    last_error_at,
-                    enabled
-                FROM webhook_subscriptions
-                WHERE enabled = 1
-                ORDER BY created_at ASC, id ASC
-                """
-            ).fetchall()
+        with self._read_connection() as connection:
+            rows = self._matching_webhook_rows(connection, event_type=event_type, key_id=key_id, for_delivery=False)
+        return [webhook_subscription_row_to_record(row, include_secret=True) for row in rows]
 
-        subscriptions: list[dict[str, Any]] = []
-        for row in rows:
-            subscription = webhook_subscription_row_to_record(row, include_secret=True)
-            event_filter = subscription["event_filter"]
-            if event_filter and event_type not in event_filter:
-                continue
-            if subscription["scope"] == "api_key":
-                if key_id is None or subscription["api_key_id"] != key_id:
-                    continue
-            subscriptions.append(subscription)
-        return subscriptions
+    def _matching_webhook_rows(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        event_type: str,
+        key_id: str | None,
+        for_delivery: bool,
+    ) -> list[sqlite3.Row]:
+        # Match in SQL so an enqueue protects only its recipients from concurrent
+        # deletion until the FK insert commits. SQLite already holds the writer lock.
+        columns = "id" if for_delivery else _SUBSCRIPTION_COLUMNS
+        if self.backend_name == "postgres":
+            matches_event = "event_filter = '[]'::jsonb OR jsonb_exists(event_filter, ?)"
+            lock = "FOR KEY SHARE" if for_delivery else ""
+        else:
+            matches_event = "json_array_length(event_filter) = 0 OR ? IN (SELECT value FROM json_each(event_filter))"
+            lock = ""
+        return connection.execute(
+            f"""
+            SELECT {columns}
+            FROM webhook_subscriptions
+            WHERE enabled = 1
+              AND (scope <> 'api_key' OR api_key_id = ?)
+              AND ({matches_event})
+            ORDER BY created_at ASC, id ASC
+            {lock}
+            """,
+            (key_id, event_type),
+        ).fetchall()
 
     def _insert_webhook_delivery(
         self,
-        connection: Any,
+        connection: sqlite3.Connection,
         *,
         subscription_id: str,
         event_id: int,
         status: str,
         next_attempt_at: str | None,
-    ) -> str:
+    ) -> sqlite3.Row:
         """Insert an outbox row on an existing connection (transactional enqueue)."""
         delivery_id = str(uuid.uuid4())
-        connection.execute(
-            """
+        row: sqlite3.Row | None = connection.execute(
+            f"""
             INSERT INTO webhook_deliveries (
                 id,
                 subscription_id,
@@ -278,10 +274,13 @@ class _WebhooksMixin(_BackendCore):
                 lease_expires_at
             )
             VALUES (?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, ?, NULL)
+            RETURNING {_DELIVERY_COLUMNS}
             """,
             (delivery_id, subscription_id, event_id, status, next_attempt_at),
-        )
-        return delivery_id
+        ).fetchone()
+        if row is None:
+            raise ApiError("Webhook delivery not found", error_code="webhook_delivery_not_found", status_code=404)
+        return row
 
     def create_webhook_delivery(
         self,
@@ -298,7 +297,7 @@ class _WebhooksMixin(_BackendCore):
         if next_attempt_at is None and enqueue:
             next_attempt_at = datetime.now(UTC).isoformat()
         with self._transaction() as connection:
-            delivery_id = self._insert_webhook_delivery(
+            row = self._insert_webhook_delivery(
                 connection,
                 subscription_id=subscription_id,
                 event_id=event_id,
@@ -306,13 +305,10 @@ class _WebhooksMixin(_BackendCore):
                 next_attempt_at=next_attempt_at,
             )
 
-        delivery = self.get_webhook_delivery(delivery_id)
-        if delivery is None:
-            raise ApiError("Webhook delivery not found", error_code="webhook_delivery_not_found", status_code=404)
-        return delivery
+        return webhook_delivery_row_to_record(row)
 
     def get_webhook_delivery(self, delivery_id: str) -> dict[str, Any] | None:
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             row = connection.execute(
                 f"""
                 SELECT {_DELIVERY_COLUMNS}
@@ -333,55 +329,54 @@ class _WebhooksMixin(_BackendCore):
         lease_expires_at: str,
         limit: int = 10,
     ) -> list[dict[str, Any]]:
-        """Atomically claim due outbox rows by taking a lease on each.
-
-        The claim is a per-row conditional UPDATE, so it is safe on both backends
-        without FOR UPDATE SKIP LOCKED: a row whose lease another worker won first
-        updates zero rows here and is skipped. Expired leases (a worker died
-        mid-attempt) become claimable again once lease_expires_at passes.
+        """Lease the earliest available deliveries, including expired claims."""
+        due = """
+            status IN ('pending', 'retrying')
+            AND next_attempt_at <= ?
+            AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
         """
-        claimed_ids: list[str] = []
+        lock = "FOR UPDATE SKIP LOCKED" if self.backend_name == "postgres" else ""
         with self._transaction() as connection:
-            candidates = connection.execute(
-                """
-                SELECT id
-                FROM webhook_deliveries
-                WHERE status IN ('pending', 'retrying')
-                  AND next_attempt_at IS NOT NULL
-                  AND next_attempt_at <= ?
-                  AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
-                ORDER BY next_attempt_at, id
-                LIMIT ?
-                """,
-                (now, now, max(1, int(limit))),
-            ).fetchall()
-            for candidate in candidates:
-                cursor = connection.execute(
-                    """
-                    UPDATE webhook_deliveries
-                    SET lease_expires_at = ?
-                    WHERE id = ?
-                      AND status IN ('pending', 'retrying')
-                      AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
-                    """,
-                    (lease_expires_at, candidate["id"], now),
+            if self.backend_name == "sqlite":
+                # Even an empty UPDATE needs SQLite's only writer slot. Keep
+                # idle polls read-only and recheck eligibility in the UPDATE.
+                ready = connection.execute(
+                    f"SELECT 1 FROM webhook_deliveries WHERE {due} LIMIT 1", (now, now),
+                ).fetchone()
+                if ready is None:
+                    return []
+            rows = connection.execute(
+                f"""
+                UPDATE webhook_deliveries
+                SET lease_expires_at = ?
+                WHERE id IN (
+                    SELECT id
+                    FROM webhook_deliveries
+                    WHERE {due}
+                    ORDER BY next_attempt_at, id
+                    LIMIT ? {lock}
                 )
-                if cursor.rowcount == 1:
-                    claimed_ids.append(str(candidate["id"]))
-
-        claimed = []
-        for delivery_id in claimed_ids:
-            delivery = self.get_webhook_delivery(delivery_id)
-            if delivery is not None:
-                claimed.append(delivery)
-        return claimed
+                RETURNING {_DELIVERY_COLUMNS}
+                """,
+                (lease_expires_at, now, now, max(1, int(limit))),
+            ).fetchall()
+        # RETURNING does not guarantee the order of the selected rows.
+        rows.sort(key=lambda row: (row["next_attempt_at"], row["id"]))
+        return [webhook_delivery_row_to_record(row) for row in rows]
 
     def get_webhook_queue_stats(self) -> dict[str, Any]:
-        """Outbox visibility for diagnostics: per-status counts and the oldest due row."""
+        """Report scheduled work, completed deliveries and the oldest due time."""
         now = datetime.now(UTC)
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
+            # Interrupted manual tests can stay pending or retrying in history
+            # without ever giving the worker anything to send.
             rows = connection.execute(
-                "SELECT status, COUNT(*) AS n FROM webhook_deliveries GROUP BY status"
+                """
+                SELECT status, COUNT(*) AS n
+                FROM webhook_deliveries
+                WHERE next_attempt_at IS NOT NULL OR status IN ('delivered', 'failed')
+                GROUP BY status
+                """
             ).fetchall()
             oldest_due = connection.execute(
                 """
@@ -393,12 +388,9 @@ class _WebhooksMixin(_BackendCore):
 
         counts = {str(row["status"]): int(row["n"]) for row in rows}
         oldest_due_age_seconds: float | None = None
-        oldest_raw = oldest_due["oldest"] if oldest_due is not None else None
-        if oldest_raw:
-            try:
-                oldest_due_age_seconds = max(0.0, round((now - datetime.fromisoformat(str(oldest_raw))).total_seconds(), 3))
-            except ValueError:
-                oldest_due_age_seconds = None
+        due_at = _parse_iso(oldest_due["oldest"]) if oldest_due is not None else None
+        if due_at is not None:
+            oldest_due_age_seconds = max(0.0, round((now - due_at).total_seconds(), 3))
         return {
             "pending": counts.get("pending", 0),
             "retrying": counts.get("retrying", 0),
@@ -417,15 +409,23 @@ class _WebhooksMixin(_BackendCore):
         response_body: str | None = None,
         error_message: str | None = None,
         next_attempt_at: str | None = None,
+        expected_lease_expires_at: str | None = None,
     ) -> dict[str, Any] | None:
         timestamp = datetime.now(UTC).isoformat()
-        truncated_body = response_body[:2048] if response_body else None
+        truncated_body = response_body[:WEBHOOK_RESPONSE_PREVIEW_CHARS] if response_body else None
 
         with self._transaction() as connection:
-            # Recording an attempt outcome always releases the lease: the row is
-            # either terminal or waits for next_attempt_at before the next claim.
-            cursor = connection.execute(
-                """
+            if self.backend_name == "postgres":
+                # Match the lock order of ON DELETE CASCADE: subscription before delivery.
+                parent = connection.execute(
+                    "SELECT id FROM webhook_subscriptions WHERE id = ? FOR KEY SHARE", (subscription_id,),
+                ).fetchone()
+                if parent is None:
+                    return None
+            # Only the current owner can release a lease or change subscription
+            # timestamps. Synchronous test requests own rows without a lease.
+            row = connection.execute(
+                f"""
                 UPDATE webhook_deliveries
                 SET
                     status = ?,
@@ -437,7 +437,8 @@ class _WebhooksMixin(_BackendCore):
                     error_message = ?,
                     next_attempt_at = ?,
                     lease_expires_at = NULL
-                WHERE id = ?
+                WHERE id = ? AND subscription_id = ? AND lease_expires_at IS NOT DISTINCT FROM ?
+                RETURNING {_DELIVERY_COLUMNS}
                 """,
                 (
                     status,
@@ -448,30 +449,39 @@ class _WebhooksMixin(_BackendCore):
                     error_message,
                     next_attempt_at,
                     delivery_id,
+                    subscription_id,
+                    expected_lease_expires_at,
                 ),
-            )
-            if cursor.rowcount == 0:
+            ).fetchone()
+            if row is None:
                 return None
-            if status == "delivered":
+            if status in {"delivered", "failed", "retrying"}:
+                field = "last_delivered_at" if status == "delivered" else "last_error_at"
                 connection.execute(
-                    """
+                    f"""
                     UPDATE webhook_subscriptions
-                    SET last_delivered_at = ?, updated_at = ?
+                    SET {field} = CASE WHEN {field} > ? THEN {field} ELSE ? END,
+                        {_KEEP_LATEST_UPDATE}
                     WHERE id = ?
                     """,
-                    (timestamp, timestamp, subscription_id),
-                )
-            elif status in {"failed", "retrying"}:
-                connection.execute(
-                    """
-                    UPDATE webhook_subscriptions
-                    SET last_error_at = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (timestamp, timestamp, subscription_id),
+                    (timestamp, timestamp, timestamp, timestamp, subscription_id),
                 )
 
-        return self.get_webhook_delivery(delivery_id)
+        return webhook_delivery_row_to_record(row)
+
+    def update_webhook_response_body(
+        self, delivery_id: str, *, attempt_count: int, response_body: str,
+    ) -> None:
+        """Attach the preview only while this is still the latest completed attempt."""
+        with self._transaction() as connection:
+            connection.execute(
+                """
+                UPDATE webhook_deliveries
+                SET response_body = ?
+                WHERE id = ? AND attempt_count = ? AND lease_expires_at IS NULL
+                """,
+                (response_body[:WEBHOOK_RESPONSE_PREVIEW_CHARS], delivery_id, attempt_count),
+            )
 
     def list_webhook_deliveries(
         self,
@@ -488,7 +498,7 @@ class _WebhooksMixin(_BackendCore):
             params.append(status)
         where_sql = f"WHERE {' AND '.join(where_clauses)}"
 
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             total = int(
                 connection.execute(
                     f"SELECT COUNT(*) FROM webhook_deliveries {where_sql}",
@@ -500,7 +510,7 @@ class _WebhooksMixin(_BackendCore):
                 SELECT {_DELIVERY_COLUMNS}
                 FROM webhook_deliveries
                 {where_sql}
-                ORDER BY COALESCE(last_attempt_at, delivered_at) DESC, id DESC
+                ORDER BY last_attempt_at DESC NULLS LAST, event_id DESC, id DESC
                 LIMIT ?
                 """,
                 [*params, normalized_limit],

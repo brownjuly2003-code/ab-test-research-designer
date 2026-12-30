@@ -1445,6 +1445,7 @@
       "analysisCompletedSnapshotFailed": "Анализ завершён, но метаданные снимка проекта сохранить не удалось."
     },
     "errors": {
+      "invalidDraftEncoding": "Выберите файл черновика в кодировке UTF-8. Текущий черновик не изменился.",
       "unexpectedDraftImport": "Непредвиденная ошибка импорта черновика"
     }
   },
@@ -1521,7 +1522,7 @@
   },
   "webhooks": {
     "title": "Вебхуки",
-    "description": "Отправляйте audit-события в Slack или generic HTTP endpoint.",
+    "description": "Отправляйте события журнала аудита в Slack или на другой HTTP-адрес.",
     "loading": "Загрузка подписок на вебхуки...",
     "empty": "Подписок на вебхуки пока нет.",
     "actions": {
@@ -1531,6 +1532,7 @@
       "close": "Закрыть",
       "test": "Тест",
       "deliveries": "Доставки",
+      "refreshList": "Обновить список вебхуков",
       "delete": "Удалить"
     },
     "status": {
@@ -1538,9 +1540,14 @@
       "deleted": "Подписка на вебхук удалена.",
       "loadFailed": "Не удалось загрузить вебхуки.",
       "createFailed": "Не удалось создать вебхук.",
-      "testSuccess": "Тестовая доставка завершилась с HTTP {{code}}.",
+      "invalidFilter": "Укажите имя события или оставьте фильтр пустым, чтобы получать все события.",
+      "testSuccess": "Тестовое событие доставлено.",
+      "testPending": "Тестовое событие ожидает доставки.",
+      "testRetrying": "Сервер повторит попытку доставки тестового события.",
+      "testUnconfirmed": "Перед повторной отправкой теста проверьте историю доставок.",
       "testFailed": "Тест вебхука завершился ошибкой.",
       "deliveriesFailed": "Недоступна история доставок вебхука.",
+      "unconfirmed": "Сервер не подтвердил изменение. Перед повторной попыткой проверьте список вебхуков.",
       "deleteFailed": "Не удалось удалить вебхук."
     },
     "fields": {
@@ -1560,11 +1567,11 @@
       "eventFilter": "api_key_created, project.archive"
     },
     "formats": {
-      "generic": "generic",
-      "slack": "slack"
+      "generic": "Обычный JSON",
+      "slack": "Slack"
     },
     "scopes": {
-      "global": "Глобально",
+      "global": "Все источники",
       "apiKey": "API-ключ"
     },
     "labels": {
@@ -1580,13 +1587,19 @@
     },
     "createDialog": {
       "title": "Создать вебхук",
-      "description": "Настройте Slack incoming webhook или generic JSON endpoint."
+      "description": "Настройте входящий вебхук Slack или укажите адрес для получения событий в формате JSON."
     },
     "drawer": {
       "title": "Доставки: {{name}}",
       "description": "Последние попытки доставки для этой подписки.",
       "loading": "Загрузка доставок...",
       "empty": "История доставок пока пуста.",
+      "status": {
+        "pending": "Ожидает доставки",
+        "delivered": "Доставлено",
+        "failed": "Ошибка доставки",
+        "retrying": "Ожидает повтора"
+      },
       "labels": {
         "responseCode": "HTTP-код",
         "attempts": "Попытки",
@@ -1623,7 +1636,8 @@
       "unknownWorkspace": "workspace",
       "notConfigured": "Перед установкой задайте Slack client ID, client secret и signing secret.",
       "readyToInstall": "Готово к установке в Slack workspace.",
-      "statusUnavailable": "Статус Slack недоступен."
+      "statusUnavailable": "Статус Slack недоступен.",
+      "sessionRequired": "Чтобы проверить статус Slack, на вкладке «Система» введите сессионный API-токен с правом чтения или записи."
     },
     "backendStatus": {
       "title": "Статус backend",
@@ -1668,6 +1682,46 @@
       "disabled": "Админ-доступ выключен"
     },
     "workspaceBackup": {
+      "tooLarge": "Размер резервной копии превышает лимит импорта. Оставьте файл без изменений и обратитесь к администратору.",
+      "tooLargeWithLimit": "Размер резервной копии превышает лимит импорта ({{limit}} Б). Оставьте файл без изменений и обратитесь к администратору.",
+      "invalidExportEncoding": "Сервер вернул резервную копию с ошибкой кодировки UTF-8. Файл не скачан.",
+      "invalidExport": "Сервер вернул некорректную резервную копию. Файл не скачан.",
+      "incompatibleExport": "Проект или его история не соответствуют формату резервной копии. Сохраните копию исходной базы данных.",
+      "missingProjectAnalysis": "Последний расчёт проекта отсутствует или относится к другому проекту. Резервная копия не создана.",
+      "missingExportAnalysis": "В истории экспорта указан расчёт, которого нет или который относится к другому проекту. Резервная копия не создана.",
+      "invalidImportEncoding": "Не удалось прочитать резервную копию в UTF-8. Выберите другую копию.",
+      "invalidJson": "В файле резервной копии ошибка JSON. Импорт не начался.",
+      "invalidFormat": "Файл не соответствует формату резервной копии. Выберите JSON-файл, полученный при экспорте рабочего пространства.",
+      "invalidProjectVersion": "Номер версии проекта выходит за допустимый для этой базы данных диапазон. Выберите другую резервную копию.",
+      "unsupportedSchema": "Сервер не поддерживает эту версию резервной копии. Проверьте совместимость версий приложения.",
+      "missingIntegrity": "В копии не хватает данных для проверки целостности. Выберите исходный файл экспорта.",
+      "integrityMismatch": "Проверка целостности не пройдена. Выберите исходный файл экспорта без изменений.",
+      "signatureRequired": "Для импорта на этот сервер нужна подписанная резервная копия. Выберите файл с подписью.",
+      "signatureMismatch": "Подпись копии не совпадает. Проверьте исходный файл и настройки подписи на обоих серверах.",
+      "signatureUnavailable": "На сервере не настроена проверка подписи. Обратитесь к администратору.",
+      "duplicateRecords": "В резервной копии повторяются идентификаторы записей. Выберите другую копию.",
+      "invalidLinks": "В резервной копии нарушены связи между проектами и их историей. Выберите другую копию.",
+      "exported": "Сохранена резервная копия. В ней {{projects}}.",
+      "exportedSigned": "Сохранена подписанная резервная копия. В ней {{projects}}.",
+      "imported": "Резервная копия проверена (схема v{{schema}}, контрольная сумма {{checksum}}…). Результат импорта — {{projects}}, {{analysisRuns}}, {{exportEvents}} и {{revisions}}.",
+      "importedSigned": "Подпись резервной копии проверена (схема v{{schema}}, контрольная сумма {{checksum}}…). Результат импорта — {{projects}}, {{analysisRuns}}, {{exportEvents}} и {{revisions}}.",
+      "revisionsUnavailable": "неизвестное число версий проекта",
+      "projects_one": "{{total}} проект",
+      "projects_few": "{{total}} проекта",
+      "projects_many": "{{total}} проектов",
+      "projects_other": "{{total}} проекта",
+      "analysisRuns_one": "{{total}} расчёт",
+      "analysisRuns_few": "{{total}} расчёта",
+      "analysisRuns_many": "{{total}} расчётов",
+      "analysisRuns_other": "{{total}} расчёта",
+      "exportEvents_one": "{{total}} запись об экспорте",
+      "exportEvents_few": "{{total}} записи об экспорте",
+      "exportEvents_many": "{{total}} записей об экспорте",
+      "exportEvents_other": "{{total}} записи об экспорте",
+      "revisions_one": "{{total}} версия проекта",
+      "revisions_few": "{{total}} версии проекта",
+      "revisions_many": "{{total}} версий проекта",
+      "revisions_other": "{{total}} версии проекта",
       "paused": "Импорт приостановлен.",
       "resume": "Продолжить импорт",
       "cancel": "Отменить импорт",
@@ -1675,7 +1729,7 @@
       "importUnconfirmed": "Не удалось подтвердить импорт. Проверьте список проектов перед повторной попыткой, чтобы избежать дубликатов.",
       "accessChanged": "Импорт остановлен. Проверьте права на запись и выберите файл ещё раз.",
       "title": "Резервная копия рабочего пространства",
-      "systemDescription": "Экспортируйте или импортируйте полное SQLite-рабочее пространство, включая сохранённые проекты, историю, экспорты и ревизии.",
+      "systemDescription": "Экспортируйте или импортируйте рабочее пространство с сохранёнными проектами, историей, экспортами и версиями проектов.",
       "projectsDescription": "Сохраните всё рабочее пространство в файл или восстановите его из резервной копии.",
       "exporting": "Экспорт...",
       "export": "Экспортировать workspace JSON",
@@ -1688,8 +1742,8 @@
       "archiving": "Архивация..."
     },
     "diagnostics": {
-      "title": "Диагностика рантайма",
-      "description": "Лёгкая наблюдаемость для хранилища, frontend-раздачи, настроек orchestrator и uptime.",
+      "title": "Диагностика сервера",
+      "description": "Состояние базы данных и веб-интерфейса, время работы сервера и настройки API.",
       "refreshing": "Обновление...",
       "refresh": "Обновить диагностику",
       "online": "Диагностика доступна",
@@ -1701,53 +1755,60 @@
         "storage": "Хранилище",
         "latestProjectUpdate": "Последнее обновление проекта",
         "sqlitePath": "Путь к SQLite",
-        "sqliteParent": "Родительская папка SQLite",
+        "sqliteParent": "Папка базы SQLite",
+        "postgresUrl": "Адрес базы PostgreSQL",
+        "postgresHost": "Сервер PostgreSQL",
         "storageFootprint": "Размер хранилища",
         "sqliteMode": "Режим SQLite",
-        "sqliteWriteProbe": "Проба записи SQLite",
-        "workspaceBackups": "Резервные копии workspace",
-        "frontendDist": "Frontend-сборка",
-        "timingHeaders": "Заголовки timing",
-        "llmAdapter": "LLM-адаптер",
-        "logging": "Логирование",
-        "runtimeCounters": "Счётчики рантайма",
-        "lastRuntimeError": "Последняя ошибка рантайма",
-        "apiAuth": "API-авторизация",
+        "writeProbe": "Проверка записи в {{database}}",
+        "workspaceBackups": "Резервные копии рабочего пространства",
+        "frontendDist": "Сборка веб-интерфейса",
+        "timingHeaders": "Заголовки со временем обработки",
+        "llmAdapter": "Адаптер языковой модели",
+        "logging": "Журналирование",
+        "runtimeCounters": "Статистика запросов",
+        "lastRuntimeError": "Последняя ошибка сервера",
+        "apiAuth": "Авторизация API",
         "authHeaders": "Заголовки авторизации",
-        "securityGuards": "Защитные ограничители",
-        "bodyLimits": "Лимиты тела запроса"
+        "securityGuards": "Защита API",
+        "bodyLimits": "Лимиты размера запроса"
       },
       "values": {
-        "db": "db",
+        "db": "база данных",
         "freeDisk": "свободно на диске",
+        "schemaVersion": "версия схемы {{version}}",
+        "isolationLevel": "уровень изоляции по умолчанию",
         "userVersion": "user_version",
-        "busyTimeout": "busy timeout",
-        "pass": "ok",
-        "fail": "fail",
+        "busyTimeout": "ожидание блокировки",
+        "pass": "успешно",
+        "fail": "ошибка",
         "hmacSigned": "подписано HMAC",
         "checksumOnly": "только контрольная сумма",
         "enabled": "включено",
         "disabled": "выключено",
         "present": "есть",
         "missing": "отсутствует",
-        "timeout": "timeout",
-        "attempts": "попытки",
-        "requests": "запросов",
-        "ok": "ok",
+        "timeout": "время ожидания",
+        "attempts": "попыток",
+        "requests_one": "{{total}} запрос",
+        "requests_few": "{{total}} запроса",
+        "requests_many": "{{total}} запросов",
+        "requests_other": "{{total}} запроса",
+        "ok": "успешных",
         "none": "нет",
-        "authRejects": "отклонено по auth",
-        "bodyRejects": "отклонено по body",
+        "authRejects": "отклонено при авторизации",
+        "bodyRejects": "отклонено по размеру запроса",
         "writeToken": "токен записи",
         "noWriteToken": "нет токена записи",
         "readOnlyToken": "токен только для чтения",
         "noReadOnlyToken": "нет токена только для чтения",
-        "readMethods": "read methods",
+        "readMethods": "методы чтения",
         "headersOn": "заголовки включены",
         "headersOff": "заголовки выключены",
-        "rateLimit": "rate limit",
-        "authThrottle": "auth throttle",
+        "rateLimit": "лимит запросов",
+        "authThrottle": "лимит ошибок авторизации",
         "general": "общий",
-        "workspace": "workspace"
+        "workspace": "для рабочего пространства"
       }
     },
     "workspaceStatus": {
@@ -1762,7 +1823,7 @@
       "withSnapshotsCount_many": "со снимками: {{count}}",
       "withSnapshotsCount_other": "со снимками: {{count}}",
       "draftChanged": "Черновик изменён",
-      "sqliteWritable": "SQLite доступен для записи",
+      "writable": "Запись в {{database}} доступна",
       "readOnlyApi": "API только для чтения",
       "snapshotCoverage": "{{ready}} готово | без сохранённого анализа: {{withoutSavedAnalysis}}",
       "exportCoverage_one": "экспортирован {{count}} раз",
@@ -1789,27 +1850,27 @@
       }
     },
     "auditLog": {
-      "title": "Аудит-лог",
-      "description": "Недавняя активность записи во всём workspace с опциональной фильтрацией по сохранённому проекту.",
+      "title": "Журнал аудита",
+      "description": "Последние изменения в рабочей области. Выберите проект, чтобы увидеть только его события.",
       "refreshing": "Обновление...",
-      "refresh": "Обновить аудит-лог",
-      "export": "Экспортировать audit CSV",
-      "projectFilter": "Фильтр по проекту",
+      "refresh": "Обновить журнал",
+      "export": "Скачать журнал в CSV",
+      "projectFilter": "Проект",
       "allProjects": "Все проекты",
-      "unavailable": "Аудит-лог недоступен.",
-      "loading": "Загрузка аудит-лога...",
-      "showingEntries_one": "Показана {{visible}} из {{total}} записи.",
-      "showingEntries_few": "Показано {{visible}} из {{total}} записей.",
-      "showingEntries_many": "Показано {{visible}} из {{total}} записей.",
-      "showingEntries_other": "Показано {{visible}} из {{total}} записей.",
-      "workspace": "Workspace",
-      "unknownActor": "неизвестно",
-      "noEntries": "Записей аудита пока нет.",
+      "unavailable": "Журнал аудита недоступен.",
+      "loading": "Загрузка журнала аудита…",
+      "showingEntries_one": "В журнале {{total}} запись. Показано {{visible}}.",
+      "showingEntries_few": "В журнале {{total}} записи. Показано {{visible}}.",
+      "showingEntries_many": "В журнале {{total}} записей. Показано {{visible}}.",
+      "showingEntries_other": "Показано {{visible}} из {{total}}.",
+      "workspace": "Рабочая область",
+      "unknownActor": "неизвестен",
+      "noEntries": "В журнале пока нет записей.",
       "columns": {
         "time": "Время",
         "action": "Действие",
         "project": "Проект",
-        "actor": "Источник"
+        "actor": "Инициатор"
       }
     },
     "activeProject": {
@@ -1947,8 +2008,8 @@
     },
     "status": {
       "readOnlyMode": "Backend работает в режиме только для чтения.",
-      "auditExported": "Аудит-лог экспортирован в CSV.",
-      "auditExportFailed": "Не удалось экспортировать аудит.",
+      "auditExported": "Журнал аудита выгружен в CSV.",
+      "auditExportFailed": "Не удалось выгрузить журнал аудита.",
       "returnedToCurrentResults": "Вы вернулись к текущим результатам из памяти.",
       "closedSnapshotPreview": "Просмотр сохранённого снимка закрыт.",
       "openedSnapshotFromHistory": "Открыт сохранённый снимок анализа из истории проекта.",
@@ -2018,10 +2079,13 @@
       "revoking": "Отзыв...",
       "delete": "Удалить",
       "deleting": "Удаление...",
+      "refreshList": "Обновить список ключей",
       "copyKey": "Копировать ключ"
     },
     "status": {
       "loadFailed": "Список API-ключей недоступен.",
+      "unconfirmed": "Сервер не подтвердил изменение. Перед повторной попыткой проверьте список ключей.",
+      "lostSecret": "Если новый ключ есть в списке, отзовите его перед созданием замены. Восстановить секрет невозможно.",
       "createFailed": "Не удалось создать API-ключ.",
       "revokeFailed": "Не удалось отозвать API-ключ.",
       "deleteFailed": "Не удалось удалить API-ключ.",

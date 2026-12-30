@@ -9,14 +9,11 @@ This repository contains two tracks.
 repository [ab-test-research-designer](https://github.com/brownjuly2003-code/ab-test-research-designer).
 Seven UI locales. CI is green on the release tag.
 
-**Trialmark source preview.** The persisted application,
-Workbench, statistical preflight, sequential design, allocation-aware sizing,
-independent oracle, method guarantee profile, and DSSE decision statements are
-implemented through phase C. The local E/F/G track also implements optional
-signer-trust verification, durable job execution, bounded artifact cleanup,
-an ABX conformance kit, and interoperability profiles. External validation
-remains gated; these engineering features do not establish practitioner adoption.
-**Not a stable release; backward compatibility is not guaranteed.**
+**Trialmark source preview.** [Review a modelled experiment](#review-a-modelled-experiment)
+in Workbench. Start with synthetic conversion counts, inspect the guardrails,
+record a human decision and download a ZIP that another reader can verify
+offline. The CLI and bundle format are experimental. External validation
+is still pending.
 
 Start with the [documentation map](docs/README.md). Target architecture:
 [docs/architecture/TRIALMARK_ARCHITECTURE.md](docs/architecture/TRIALMARK_ARCHITECTURE.md).
@@ -58,7 +55,7 @@ It combines:
 ## Project status
 
 The experimental Trialmark source is available on
-[`release/trialmark-preview-2026-12-22.1`](https://github.com/brownjuly2003-code/ab-test-research-designer/tree/release/trialmark-preview-2026-12-22.1).
+[`release/trialmark-preview-2026-12-30.1`](https://github.com/brownjuly2003-code/ab-test-research-designer/tree/release/trialmark-preview-2026-12-30.1).
 The release tag and container image are pending a patched version of Pillow
 for [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
 and a passing dependency audit.
@@ -67,6 +64,69 @@ Trialmark's CLI and bundle interfaces may change. The examples use synthetic
 data and a published ASOS benchmark. External practitioner adoption has yet
 to be validated. See the [ASOS walkthrough](docs/article/trialmark-asos-tamper-demo.md)
 and [changelog](CHANGELOG.md).
+
+## Review a modelled experiment
+
+Start the [local app](#local-setup) from this checkout and open `/runs`.
+The two modelled examples assume unique assigned users, a 14-day horizon
+and a 50/50 split. Count each user once per metric. Use synthetic counts only.
+The Workbench cannot detect repeat users, overlap, missing events or a
+retrospectively chosen plan from a single row.
+
+1. Choose **Conversion** and declare **Unique assigned users**. Enter
+   `2000,240,2000,340` as control users, control conversions, treatment
+   users and treatment conversions. **Run analysis** shows 12% versus 17%,
+   a difference of +5 percentage points. A sample ratio mismatch stops
+   analysis and points to assignment and export checks.
+2. For a review with competing risks choose **Conversion with guardrails**.
+   The example appends control and treatment refund counts, then control
+   and treatment support-contact counts. Review both absolute treatment
+   rates against their limits before choosing a verdict and entering a
+   rationale. Each decision gets its own run and preserves the analysis.
+3. **Download review .zip** includes `review.md`, `analysis.tmk` and
+   `decision.tmk`. Send the original ZIP to a colleague. On `/runs`, they
+   can select it under **Check an archive** to see the effect, guardrails,
+   recorded decision and rationale. Workbench sends the file to its backend
+   for inspection without adding a run. If authentication is enabled,
+   uploading a file requires write access. The recipient needs neither
+   the original CSV nor access to the sender's database.
+4. For read-only access or to keep the file on the recipient's machine,
+   install this version of Trialmark and its dependencies. Run the offline
+   verifier with the downloaded filename. The review ZIP and its
+   uncompressed contents must each fit within 1 MiB.
+
+```text
+trialmark-verify --review experiment-review.zip
+```
+
+Exit code 0 means both bundles passed design and replay checks, the
+decision cites the analysis and the report matches the pair. Exit code 1
+identifies a missing or inconsistent component. The example decision is
+unsigned. Verification cannot authenticate the declared reviewer. Compare
+both bundle IDs with a record obtained separately from the sender.
+
+For a previously extracted review, run
+`python -m app.backend.app.evidence.review_handoff .` from the folder
+containing all three files. **Check an archive** also accepts an individual
+`.tmk` file and shows each check separately. An intact archive can still
+fail statistical replay.
+
+Workbench checks the filename extension and size before uploading. It skips
+empty files, files without a `.tmk` or `.zip` extension and review ZIPs over
+1 MiB. The server sets the upload limit for `.tmk` bundles.
+
+If the connection drops during verification, **Retry verification** sends
+the same file again. Select the file again if you replaced it on disk.
+If **Save not confirmed** appears when recording a decision, keep the
+original tab open. With the same account, verdict and rationale, press
+**Record human decision** again. If the first request succeeded, Workbench
+opens that decision with its original timestamp and bundle ID. Otherwise it
+records the decision once. Workbench never resubmits it automatically.
+
+Check **saved runs** in a new tab before changing the decision, reloading
+the page or leaving the analysis. Those actions can start a new submission.
+The retry key stays in memory only. Formal overrides still require checking
+the saved record before retrying.
 
 ## Trialmark persisted evidence CLI
 
@@ -81,7 +141,7 @@ protocol declares:
 | `extensions` key | Source | Used by |
 | --- | --- | --- |
 | `trialmark.asos` | aggregate ASOS Parquet | the public benchmark and the demo |
-| `trialmark.aggregate-binary` | one-row aggregate CSV | external pilots |
+| `trialmark.aggregate-binary` | one-row aggregate CSV | modelled examples and the historical pilot format |
 
 A protocol must declare exactly one of them.
 
@@ -141,6 +201,19 @@ Verify the archive without network or source access:
 ```text
 python -m app.backend.app.evidence.cli verify analysis.tmk --offline --policy strict
 ```
+
+ABX 0.1 keeps design conformance and statistical replay in
+`additional_checks`. Base verification can exit 0 even when replay fails.
+To require both checks for a supported analysis, run
+
+```text
+python -m app.backend.app.evidence.cli verify analysis.tmk --offline --policy strict --require-design-conformance --require-statistical-replay
+```
+
+Each required check must pass. A preflight-only report has no estimate to
+replay. Inspect its findings separately. Successful replay confirms a
+calculation from the supplied aggregates. Source quality and the human
+rollout decision remain separate questions.
 
 An installed wheel also exposes the verification-only entry point
 `trialmark-verify analysis.tmk`. The repository-local
@@ -775,6 +848,15 @@ curl -X POST http://127.0.0.1:8008/api/v1/webhooks \
   -d '{"name":"Slack alerts","target_url":"https://hooks.slack.com/services/XXX/YYY/ZZZ","secret":"rotate-me","format":"slack","event_filter":["api_key_created","api_key_revoked","analysis_run_created","workspace_imported","project.archive"],"scope":"global"}'
 ```
 
+Use exact audit action names in `event_filter`. On creation, omitting the field
+or sending `[]` subscribes to all events in the selected scope. On update,
+omitting the field keeps the current filter. Send `[]` to clear it. Both
+endpoints return HTTP 422 without saving changes if every entry in a nonempty
+list is blank. For HTTP 422, use `detail[].loc` and `detail[].msg` to identify
+the problem. The response omits `input` to protect the signing secret and
+delivery URL. A missing host or an invalid port in `target_url` returns HTTP
+400. Specify a port from 1 to 65535 or omit it to use the default.
+
 Fire a test delivery:
 
 ```bash
@@ -782,7 +864,9 @@ curl -X POST http://127.0.0.1:8008/api/v1/webhooks/WEBHOOK_ID/test \
   -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN"
 ```
 
-Generic endpoints receive JSON plus `X-AB-Signature: sha256=...`; Slack subscriptions receive an incoming-webhook payload without signature validation.
+Generic endpoints receive JSON plus `X-AB-Signature: sha256=...`. Slack subscriptions receive an incoming-webhook payload without a signature.
+Each manual test makes a single attempt. For background retries and the
+meaning of delivery statuses, see [Webhook troubleshooting](docs/RUNBOOK.md#webhook-troubleshooting).
 
 For the two-way Slack App, create an app from `slack/app-manifest.yml`, set `AB_SLACK_CLIENT_ID`, `AB_SLACK_CLIENT_SECRET`, and `AB_SLACK_SIGNING_SECRET`, then open `/slack/install`. Use `/ab-test projects` to find project IDs and `/ab-test status <project_id>` to see a summary of the saved analysis. `/ab-test run <project_id>` directs you to **Review → Run analysis** in the web app.
 
@@ -939,7 +1023,7 @@ The runner builds the frontend by default. Add `-- --skip-build` to reuse
 the current build. Regular and admin tests run against separate local backends
 with their own ports, SQLite databases and artifact directories. Find the logs
 and Playwright output under `archive/e2e-runs/`.
-The default limit for Playwright is 20 minutes. See the
+The default limit for the full Playwright run is 35 minutes. See the
 [runbook](docs/RUNBOOK.md#full-verification) to change it.
 
 ## Lighthouse

@@ -45,6 +45,7 @@ export function createInitialProjectValues(): ProjectStoreValues {
     healthRetry: null,
     diagnosticsRetry: null,
     projectError: "",
+    workspaceErrorSource: null,
     savedProjects: [],
     activeProjectId: null,
     savedProjectSnapshot: null,
@@ -65,6 +66,7 @@ export function createInitialProjectValues(): ProjectStoreValues {
     ...initialProjectComparison,
     apiTokenDraft: "",
     apiTokenConfigured: hasApiSessionToken(),
+    apiSession: 0,
     apiTokenStatus: ""
   };
 

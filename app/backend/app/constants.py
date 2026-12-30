@@ -86,6 +86,9 @@ MAX_SURVIVAL_ARMS = 10
 DEFAULT_CORS_METHODS = ("GET", "POST", "PUT", "DELETE", "OPTIONS")
 DEFAULT_CORS_HEADERS = ("Accept", "Content-Type")
 
+# Stored characters, including any marker for an incomplete or truncated response.
+WEBHOOK_RESPONSE_PREVIEW_CHARS = 2048
+
 # --- Decision Readout (live ship / no-ship synthesis) ---------------------------------------
 # Minimum Bayesian P(treatment > control) required to call a positive, frequentist-significant
 # result a "ship". 0.95 mirrors the default 95% credibility the planner uses elsewhere.

@@ -8,9 +8,9 @@ import { useSlackStatus } from "./useSlackStatus";
 const ApiKeyManager = lazyPanel(() => import("../ApiKeyManager"));
 const WebhookManager = lazyPanel(() => import("../WebhookManager"));
 
-export default function ApiKeysTab() {
+export default function ApiKeysTab({ adminSession }: { adminSession?: number }) {
   const { t } = useTranslation();
-  const { status: slackStatus, error: slackStatusError, loading: slackStatusLoading } = useSlackStatus();
+  const { status: slackStatus, loading, sessionRequired, wait, retry } = useSlackStatus();
 
   return (
     <>
@@ -20,7 +20,7 @@ export default function ApiKeysTab() {
           <p className="muted" role="status">{t("sidebarPanel.apiKeysFallback.loading")}</p>
         </div>
       }>
-        <ApiKeyManager />
+        <ApiKeyManager key={adminSession} />
       </Suspense>
       <div className="card" data-testid="slack-app-tile">
         <div className="section-heading">
@@ -28,42 +28,55 @@ export default function ApiKeysTab() {
             <h3>{t("sidebarPanel.slackApp.title")}</h3>
             <p className="muted">{t("sidebarPanel.slackApp.description")}</p>
           </div>
-          <span className="pill">
-            {slackStatusLoading
-              ? t("sidebarPanel.slackApp.checking")
-              : slackStatus?.installed
-                ? t("sidebarPanel.slackApp.installed")
-                : t("sidebarPanel.slackApp.notInstalled")}
-          </span>
+          {(loading || slackStatus) && (
+            <span className="pill" role="status">
+              {loading
+                ? t("sidebarPanel.slackApp.checking")
+                : slackStatus?.installed
+                  ? t("sidebarPanel.slackApp.installed")
+                  : t("sidebarPanel.slackApp.notInstalled")}
+            </span>
+          )}
         </div>
-        {slackStatusError ? <div className="status">{slackStatusError}</div> : null}
-        {slackStatus?.installed ? (
-          <p className="muted">
-            {t("sidebarPanel.slackApp.installedWorkspace", {
-              workspace: slackStatus.team_name || slackStatus.team_id || t("sidebarPanel.slackApp.unknownWorkspace")
-            })}
-          </p>
-        ) : (
-          <p className="muted">
-            {slackStatus?.configured === false
-              ? t("sidebarPanel.slackApp.notConfigured")
-              : t("sidebarPanel.slackApp.readyToInstall")}
-          </p>
+        {!loading && !slackStatus && (
+          <>
+            <div className="status" role="status">
+              {t("sidebarPanel.slackApp.statusUnavailable")} {sessionRequired ? t("sidebarPanel.slackApp.sessionRequired") : wait}
+            </div>
+            {!sessionRequired && (
+              <div className="actions">
+                <button className="btn secondary" type="button" disabled={!!wait} onClick={retry}>
+                  {t("errorBoundary.retry")}
+                </button>
+              </div>
+            )}
+          </>
         )}
-        <div className="actions">
-          <button
-            className="btn secondary"
-            type="button"
-            disabled={slackStatus?.configured === false}
-            onClick={() => {
-              window.location.assign(slackInstallUrl());
-            }}
-          >
-            {slackStatus?.installed
-              ? t("sidebarPanel.slackApp.reinstall")
-              : t("sidebarPanel.slackApp.install")}
-          </button>
-        </div>
+        {slackStatus && (
+          <>
+            <p className="muted">
+              {slackStatus.installed
+                ? t("sidebarPanel.slackApp.installedWorkspace", {
+                    workspace: slackStatus.team_name || slackStatus.team_id || t("sidebarPanel.slackApp.unknownWorkspace")
+                  })
+                : slackStatus.configured
+                  ? t("sidebarPanel.slackApp.readyToInstall")
+                  : t("sidebarPanel.slackApp.notConfigured")}
+            </p>
+            <div className="actions">
+              <button
+                className="btn secondary"
+                type="button"
+                disabled={!slackStatus.configured}
+                onClick={() => window.location.assign(slackInstallUrl())}
+              >
+                {slackStatus.installed
+                  ? t("sidebarPanel.slackApp.reinstall")
+                  : t("sidebarPanel.slackApp.install")}
+              </button>
+            </div>
+          </>
+        )}
       </div>
       <Suspense fallback={
         <div className="card">
@@ -71,7 +84,7 @@ export default function ApiKeysTab() {
           <p className="muted" role="status">{t("webhooks.loading")}</p>
         </div>
       }>
-        <WebhookManager />
+        <WebhookManager key={adminSession} />
       </Suspense>
     </>
   );

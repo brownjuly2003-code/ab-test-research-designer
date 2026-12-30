@@ -12,11 +12,11 @@ vi.mock("../../lib/api", async (importOriginal) => {
   };
 });
 
-import { hasAdminSessionToken, listApiKeysRequest, listAuditLogRequest, setAdminSessionToken } from "../../lib/api";
+import { exportAuditLogRequest, hasAdminSessionToken, listApiKeysRequest, listAuditLogRequest, setAdminSessionToken, setApiSessionToken } from "../../lib/api";
 import type { AuditLogResponse } from "../../lib/types";
 import { useAnalysisStore } from "../../stores/analysisStore";
 import { useProjectStore } from "../../stores/projectStore";
-import { changeValue, click, findButton, flushEffects, renderIntoDocument } from "../../test/dom";
+import { changeValue, click, findButton, flushEffects, mockBlobDownloadGlobals, renderIntoDocument, waitForSelector } from "../../test/dom";
 import SidebarPanel from "../SidebarPanel";
 
 const initialAnalysisState = useAnalysisStore.getState();
@@ -171,6 +171,71 @@ describe("SidebarPanel tab state", () => {
     }
   });
 
+  it.each([429, 503])("blocks duplicate admin checks while pending and until HTTP %i Retry-After expires", async status => {
+    vi.useFakeTimers();
+    const check = delayTokenVerification();
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await submitAdminToken(view.container, "pending-test-token");
+      const save = findButton(view.container, "Save admin token");
+      const input = view.container.querySelector<HTMLInputElement>("#api-admin-token")!;
+      expect.soft(save.disabled).toBe(true);
+      await click(save);
+      expect.soft(check.keyRequests).toHaveLength(1);
+      await act(async () => check.finish(Response.json({}, { status, headers: { "Retry-After": "30" } })));
+      expect.soft(view.container.textContent).toContain(status === 429 ? "Too many requests." : "Service temporarily unavailable.");
+      expect.soft(save.disabled).toBe(true);
+      expect(input.value).toBe("pending-test-token");
+      expect(input.disabled).toBe(false);
+      expect(findButton(view.container, "Clear admin token").disabled).toBe(false);
+      await changeValue(input, "new-test-token");
+      await act(async () => { vi.advanceTimersByTime(29_999); });
+      expect.soft(save.disabled).toBe(true);
+      await act(async () => { vi.advanceTimersByTime(1); });
+      expect(save.disabled).toBe(false);
+      expect(check.keyRequests).toEqual(["Bearer pending-test-token"]);
+      await click(save);
+      expect(check.keyRequests[1]).toBe("Bearer new-test-token");
+      expect(hasAdminSessionToken()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      await view.unmount();
+    }
+  });
+
+  it.each([
+    { status: 429, clear: false, message: "Too many requests." },
+    { status: 503, clear: true, message: "Service temporarily unavailable." }
+  ])("honors a late HTTP $status delay without restoring the previous admin draft", async ({ status, clear, message }) => {
+    vi.useFakeTimers();
+    const check = delayTokenVerification();
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await submitAdminToken(view.container, "pending-test-token");
+      const input = view.container.querySelector<HTMLInputElement>("#api-admin-token")!;
+      const save = findButton(view.container, "Save admin token");
+      if (clear) await click(findButton(view.container, "Clear admin token"));
+      await changeValue(input, "new-test-token");
+      await act(async () => check.finish(Response.json({ detail: "Previous check" }, {
+        status, headers: { "Retry-After": "30" }
+      })));
+
+      expect(input.value).toBe("new-test-token");
+      expect(view.container.textContent).not.toContain("Previous check");
+      expect(view.container.textContent).toContain(message);
+      expect(save.disabled).toBe(true);
+      await act(async () => { vi.advanceTimersByTime(30_000); });
+      expect(save.disabled).toBe(false);
+      expect(check.keyRequests).toEqual(["Bearer pending-test-token"]);
+      expect(hasAdminSessionToken()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      await view.unmount();
+    }
+  });
+
   it("uses the candidate only for verification and keeps the latest accepted admin token", async () => {
     setAdminSessionToken("existing-test-token");
     const check = delayTokenVerification();
@@ -188,6 +253,57 @@ describe("SidebarPanel tab state", () => {
       await listApiKeysRequest();
       expect(check.keyRequests[check.keyRequests.length - 1]).toBe("Bearer new-test-token");
       expect(view.container.textContent).not.toContain("Rejected previous token");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each([true, false])("isolates the open managers when verification finishes (token changed: %s)", async changed => {
+    setAdminSessionToken("existing-test-token");
+    let finishCheck!: (response: Response) => void;
+    let finishList!: (response: Response) => void;
+    const check = new Promise<Response>(resolve => { finishCheck = resolve; });
+    const oldList = new Promise<Response>(resolve => { finishList = resolve; });
+    const key = { id: "k1", name: "Original key", scope: "read", created_at: "2026-12-01T00:00:00Z" };
+    const subscription = {
+      id: "s1", name: "Original subscription", format: "generic", scope: "global",
+      target_url: "https://example.com/hook", created_at: key.created_at, updated_at: key.created_at
+    };
+    let keyReads = 0;
+    let slackReads = 0;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const replaced = new Headers(init?.headers).get("Authorization") === "Bearer new-test-token";
+      if (url.endsWith("/api/v1/keys")) {
+        if (++keyReads === 1) return check;
+        return Response.json({ keys: [replaced ? { ...key, name: "Replacement key" } : key] });
+      }
+      if (url.endsWith("/api/v1/webhooks")) {
+        return replaced ? Response.json({ subscriptions: [{ ...subscription, name: "Replacement subscription" }] }) : oldList;
+      }
+      if (url.endsWith("/api/v1/slack/status")) slackReads += 1;
+      return Response.json({ configured: false, installed: false });
+    });
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await submitAdminToken(view.container, changed ? "new-test-token" : " existing-test-token ");
+      await click(findButton(view.container, "API keys"));
+      expect(await waitForSelector('[data-testid="webhook-manager"]')).toBeTruthy();
+      expect(await waitForSelector("aside h4")).toBeTruthy();
+      expect(view.container.textContent).toContain("Original key");
+      await click(findButton(view.container, "Create new"));
+      const input = view.container.querySelector<HTMLInputElement>("#api-key-name")!;
+      await changeValue(input, "Unsubmitted name");
+
+      await act(async () => finishCheck(Response.json({ keys: [] })));
+      await act(async () => finishList(Response.json({ subscriptions: [subscription] })));
+
+      expect(view.container.textContent).toContain(changed ? "Replacement key" : "Original key");
+      expect(view.container.textContent).toContain(changed ? "Replacement subscription" : "Original subscription");
+      expect(view.container.textContent).not.toContain(changed ? "Original subscription" : "Replacement subscription");
+      expect(view.container.querySelector<HTMLInputElement>("#api-key-name")?.value).toBe(changed ? undefined : "Unsubmitted name");
+      expect(keyReads).toBe(changed ? 3 : 2);
+      expect(slackReads).toBe(1);
     } finally {
       await view.unmount();
     }
@@ -371,6 +487,124 @@ describe("SidebarPanel tab state", () => {
       expect(auditFilter(view.container).value).toBe("p-1");
     } finally {
       await view.unmount();
+    }
+  });
+
+  it("keeps the audit filter and CSV scoped to a project removed from the saved list", async () => {
+    mockBlobDownloadGlobals();
+    vi.mocked(listAuditLogRequest).mockResolvedValueOnce(auditPage("p-2")).mockResolvedValueOnce(auditPage("p-1"));
+    vi.mocked(exportAuditLogRequest).mockResolvedValueOnce({ blob: new Blob(["history"]), filename: "audit-log.csv" });
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await changeValue(auditFilter(view.container), "p-1");
+      await act(async () => useProjectStore.setState(state => ({
+        savedProjects: state.savedProjects.filter(project => project.id !== "p-1")
+      })));
+      const filter = auditFilter(view.container);
+      expect(filter.value).toBe("p-1");
+      expect(filter.selectedOptions[0].textContent).toContain("p-1");
+      expect(view.container.textContent).toContain("actor-p-1");
+      await click(findButton(view.container, "Export audit CSV"));
+      expect(exportAuditLogRequest).toHaveBeenCalledWith({ projectId: "p-1" });
+      await changeValue(filter, "");
+      expect(listAuditLogRequest).toHaveBeenLastCalledWith({});
+      expect(filter.querySelector('option[value="p-1"]')).toBeNull();
+    } finally {
+      await view.unmount();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each(["clear", "replace"])("discards audit rows, filter and pending refresh on token %s", async action => {
+    setApiSessionToken("first-session");
+    useProjectStore.setState({ apiTokenConfigured: true });
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 401 }));
+    const earlier = pendingAuditPage();
+    const current = pendingAuditPage();
+    vi.mocked(listAuditLogRequest)
+      .mockResolvedValueOnce(auditPage("p-2"))
+      .mockResolvedValueOnce(auditPage("p-1", 42))
+      .mockReturnValueOnce(earlier.promise)
+      .mockReturnValueOnce(current.promise);
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await changeValue(auditFilter(view.container), "p-1");
+      await click(findButton(view.container, "Refresh audit log"));
+      expect(view.container.textContent).toContain("actor-p-1");
+      await act(async () => {
+        const project = useProjectStore.getState();
+        if (action === "clear") await project.clearRuntimeApiToken();
+        else {
+          project.updateApiTokenDraft("second-session");
+          await project.saveRuntimeApiToken();
+        }
+      });
+      expect(view.container.textContent).not.toContain("actor-p-1");
+      expect(view.container.textContent).not.toContain("Showing 1 of 42");
+      expect(view.container.textContent).toContain("Loading audit log...");
+      expect(listAuditLogRequest).toHaveBeenCalledTimes(4);
+      expect(listAuditLogRequest).toHaveBeenLastCalledWith({});
+
+      await act(async () => current.resolve(auditPage("current")));
+      await act(async () => earlier.resolve(auditPage("late")));
+      await act(async () => seedProjects());
+      expect(auditFilter(view.container).value).toBe("");
+      expect(view.container.textContent).toContain("actor-current");
+      expect(view.container.textContent).not.toContain("actor-late");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps the audit filter and page when the browser rejects a replacement token", async () => {
+    vi.mocked(listAuditLogRequest).mockResolvedValueOnce(auditPage("p-2")).mockResolvedValueOnce(auditPage("p-1"));
+    const view = await renderIntoDocument(<SidebarPanel />);
+    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+      throw new DOMException("Blocked", "SecurityError");
+    });
+    try {
+      await click(findButton(view.container, "System"));
+      await changeValue(auditFilter(view.container), "p-1");
+      await changeValue(view.container.querySelector<HTMLInputElement>("#api-session-token")!, "replacement");
+      await click(findButton(view.container, "Save token"));
+      expect(view.container.textContent).toContain("Could not update the API token");
+      expect(auditFilter(view.container).value).toBe("p-1");
+      expect(view.container.textContent).toContain("actor-p-1");
+      expect(listAuditLogRequest).toHaveBeenCalledTimes(2);
+    } finally {
+      write.mockRestore();
+      await view.unmount();
+    }
+  });
+
+  it.each(["success", "failure"])("ignores an audit export's late %s after a session change", async outcome => {
+    mockBlobDownloadGlobals();
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 401 }));
+    let finish!: () => void;
+    vi.mocked(exportAuditLogRequest).mockReturnValueOnce(new Promise((resolve, reject) => {
+      finish = () => outcome === "success"
+        ? resolve({ blob: new Blob(["old session"]), filename: "old.csv" })
+        : reject(new Error("Old export failed"));
+    }));
+    const view = await renderIntoDocument(<SidebarPanel />);
+    try {
+      await click(findButton(view.container, "System"));
+      await changeValue(auditFilter(view.container), "p-1");
+      await click(findButton(view.container, "Export audit CSV"));
+      expect(exportAuditLogRequest).toHaveBeenCalledWith({ projectId: "p-1" });
+      await act(async () => {
+        await useProjectStore.getState().clearRuntimeApiToken();
+        useAnalysisStore.getState().showStatus("Current session");
+        finish();
+      });
+      expect(URL.createObjectURL).not.toHaveBeenCalled();
+      expect(useAnalysisStore.getState().statusMessage).toBe("Current session");
+      expect(useAnalysisStore.getState().error).toBe("");
+    } finally {
+      await view.unmount();
+      vi.restoreAllMocks();
     }
   });
 

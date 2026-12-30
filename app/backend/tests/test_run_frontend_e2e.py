@@ -1,12 +1,14 @@
+from __future__ import annotations
+
 import os
 import socket
 import subprocess
 import sys
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, tzinfo
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Protocol, Self, TextIO
 
 import pytest
 import yaml
@@ -42,10 +44,10 @@ def test_playwright_timeout_terminates_the_worker_below_the_launcher() -> None:
 
 
 def test_full_suite_deadline_covers_serial_browser_scenarios(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A green 96-case serial run already took 697 seconds on the native Windows runner.
+    # Running 184 scenarios in series took 1,626 seconds on Windows, excluding npm startup and teardown.
     monkeypatch.setattr(sys, "argv", ["run_frontend_e2e.py"])
     options, _ = run_frontend_e2e.parse_args()
-    assert options.timeout_seconds >= 900
+    assert options.timeout_seconds >= 30 * 60
 
     monkeypatch.setattr(sys, "argv", ["run_frontend_e2e.py", "--timeout-seconds", "90", "--grep", "smoke"])
     options, extra = run_frontend_e2e.parse_args()
@@ -73,8 +75,18 @@ def test_rejects_invalid_deadline_before_build_or_startup(monkeypatch: pytest.Mo
     assert rejected.value.code == 2
 
 
+class _ProcessRecord(Protocol):
+    command: list[str]
+    env: dict[str, str]
+    log: Path
+    log_marker: str
+
+
+type Launcher = tuple[Path, Callable[[*tuple[str, ...]], list[_ProcessRecord]]]
+
+
 @pytest.fixture
-def launcher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def launcher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Launcher:
     root = tmp_path / "checkout with spaces"
     frontend = root / "app" / "frontend"
     dist = frontend / "dist"
@@ -86,27 +98,27 @@ def launcher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
     class FixedDateTime(datetime):
         @classmethod
-        def now(cls, tz=None):
+        def now(cls, tz: tzinfo | None = None) -> Self:
             return cls(2026, 12, 2, 14, 48, 48, tzinfo=tz)
 
     monkeypatch.setattr(run_frontend_e2e, "datetime", FixedDateTime)
-    bound_ports = set()
+    bound_ports: set[int | None] = set()
 
     class PortSocket:
-        def __init__(self, family, kind):
-            self.port = None
+        def __init__(self, family: int, kind: int) -> None:
+            self.port: int | None = None
 
-        def __enter__(self):
+        def __enter__(self) -> Self:
             return self
 
-        def __exit__(self, *args):
+        def __exit__(self, *args: object) -> None:
             bound_ports.remove(self.port)
 
-        def bind(self, address):
+        def bind(self, address: tuple[str, int]) -> None:
             self.port = next(port for port in (8010, 8011) if port not in bound_ports)
             bound_ports.add(self.port)
 
-        def getsockname(self):
+        def getsockname(self) -> tuple[str, int | None]:
             return run_frontend_e2e.BACKEND_HOST, self.port
 
     monkeypatch.setattr(
@@ -114,16 +126,16 @@ def launcher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         "socket",
         SimpleNamespace(
             socket=PortSocket,
-            AF_INET=run_frontend_e2e.socket.AF_INET,
-            SOCK_STREAM=run_frontend_e2e.socket.SOCK_STREAM,
+            AF_INET=socket.AF_INET,
+            SOCK_STREAM=socket.SOCK_STREAM,
         ),
     )
     monkeypatch.setattr(run_frontend_e2e, "wait_for_http", lambda *args, **kwargs: None)
-    processes = []
+    processes: list[_ProcessRecord] = []
 
     class SuccessfulProcess:
-        def __init__(self, command, *, env, stdout, **kwargs):
-            self.return_code = None
+        def __init__(self, command: list[str], *, env: dict[str, str], stdout: TextIO, **kwargs: object) -> None:
+            self.return_code: int | None = None
             self.command = command
             self.env = env
             self.log = Path(stdout.name)
@@ -131,20 +143,20 @@ def launcher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             stdout.write(self.log_marker)
             processes.append(self)
 
-        def poll(self):
+        def poll(self) -> int | None:
             return self.return_code
 
-        def terminate(self):
+        def terminate(self) -> None:
             self.return_code = -1
 
-        def wait(self, timeout):
+        def wait(self, timeout: float) -> int:
             if self.return_code is None:
                 self.return_code = 0
             return self.return_code
 
-    monkeypatch.setattr(run_frontend_e2e.subprocess, "Popen", SuccessfulProcess)
+    monkeypatch.setattr(subprocess, "Popen", SuccessfulProcess)
 
-    def launch(*args):
+    def launch(*args: str) -> list[_ProcessRecord]:
         start = len(processes)
         monkeypatch.setattr(sys, "argv", ["run_frontend_e2e.py", "--skip-build", *args])
         assert run_frontend_e2e.main() == 0
@@ -153,7 +165,7 @@ def launcher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     return root, launch
 
 
-def test_e2e_backends_use_distinct_ports(launcher) -> None:
+def test_e2e_backends_use_distinct_ports(launcher: Launcher) -> None:
     _, launch = launcher
     backend, admin, playwright = launch()
 
@@ -162,26 +174,28 @@ def test_e2e_backends_use_distinct_ports(launcher) -> None:
     assert playwright.env["AB_E2E_ADMIN_BASE_URL"] == f"http://127.0.0.1:{admin.env['AB_PORT']}"
 
 
-def test_e2e_terminates_anonymous_backend_if_admin_startup_fails(launcher, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_e2e_terminates_anonymous_backend_if_admin_startup_fails(
+    launcher: Launcher, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _, launch = launcher
-    successful_popen = run_frontend_e2e.subprocess.Popen
-    started = []
+    successful_popen = subprocess.Popen
+    started: list[subprocess.Popen[str]] = []
 
-    def popen(command, *, env, **kwargs):
+    def popen(command: list[str], *, env: dict[str, str], **kwargs: Any) -> subprocess.Popen[str]:
         if "AB_ADMIN_TOKEN" in env:
             raise OSError("admin backend startup failed")
-        process = successful_popen(command, env=env, **kwargs)
+        process: subprocess.Popen[str] = successful_popen(command, env=env, **kwargs)
         started.append(process)
         return process
 
-    monkeypatch.setattr(run_frontend_e2e.subprocess, "Popen", popen)
+    monkeypatch.setattr(subprocess, "Popen", popen)
     with pytest.raises(OSError, match="admin backend startup failed"):
         launch()
     assert len(started) == 1
     assert started[0].poll() == -1
 
 
-def test_e2e_launcher_isolates_artifacts_for_runs_started_in_the_same_second(launcher) -> None:
+def test_e2e_launcher_isolates_artifacts_for_runs_started_in_the_same_second(launcher: Launcher) -> None:
     root, launch = launcher
     first = launch()
     second = launch()
@@ -201,7 +215,7 @@ def test_e2e_launcher_isolates_artifacts_for_runs_started_in_the_same_second(lau
         assert Path(playwright.command[output_index + 1]) == run_dir / "playwright"
 
 
-def test_e2e_backends_ignore_the_parent_workspace_database(launcher, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_e2e_backends_ignore_the_parent_workspace_database(launcher: Launcher, monkeypatch: pytest.MonkeyPatch) -> None:
     _, launch = launcher
     monkeypatch.setenv("AB_DATABASE_URL", "postgresql://unused.invalid/other_workspace")
     backend, admin, playwright = launch()
@@ -211,7 +225,7 @@ def test_e2e_backends_ignore_the_parent_workspace_database(launcher, monkeypatch
         assert Path(process.env["AB_DB_PATH"]).parent == process.log.parent
 
 
-def test_e2e_uses_its_own_auth_and_service_settings(launcher, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_e2e_uses_its_own_auth_and_service_settings(launcher: Launcher, monkeypatch: pytest.MonkeyPatch) -> None:
     _, launch = launcher
     inherited = {
         "AB_API_KEYS_ONLY": "true",
@@ -237,7 +251,7 @@ def test_e2e_uses_its_own_auth_and_service_settings(launcher, monkeypatch: pytes
 
 
 def test_e2e_allows_a_deep_history_retry_in_one_request_window(
-    launcher: tuple[Path, Callable[[], list[Any]]], monkeypatch: pytest.MonkeyPatch
+    launcher: Launcher, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, launch = launcher
     monkeypatch.setenv("AB_RATE_LIMIT_REQUESTS", "1")
@@ -250,7 +264,9 @@ def test_e2e_allows_a_deep_history_retry_in_one_request_window(
     assert "AB_RATE_LIMIT_REQUESTS" not in playwright.env
 
 
-def test_e2e_keeps_anonymous_and_admin_artifacts_in_the_run(launcher, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_e2e_keeps_anonymous_and_admin_artifacts_in_the_run(
+    launcher: Launcher, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _, launch = launcher
     monkeypatch.setenv("AB_ARTIFACT_ROOT", "operator-artifacts")
     backend, admin, playwright = launch()
@@ -261,7 +277,7 @@ def test_e2e_keeps_anonymous_and_admin_artifacts_in_the_run(launcher, monkeypatc
 
 
 @pytest.mark.parametrize("output", [("--output", "custom reports"), ("--output=custom reports",)])
-def test_e2e_launcher_preserves_the_explicit_playwright_output(launcher, output) -> None:
+def test_e2e_launcher_preserves_the_explicit_playwright_output(launcher: Launcher, output: tuple[str, ...]) -> None:
     _, launch = launcher
     *_, playwright = launch("e2e-scenarios.spec.ts", *output)
     config_index = playwright.command.index("playwright.config.ts")

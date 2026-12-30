@@ -160,62 +160,63 @@ def create_execution_router(
         Returns ``(project_payload, live_stats)``. Raises 404 when the experiment (or its
         aggregates) is missing.
         """
-        project = repository.get_project(experiment_id, include_archived=True)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Experiment not found")
-        payload = project["payload"]
-        metrics = payload.get("metrics", {})
-        metric_name = metrics.get("primary_metric_name", "")
-        aggregates = repository.get_experiment_analysis_aggregates(experiment_id, metric_name)
-        if aggregates is None:
-            raise HTTPException(status_code=404, detail="Experiment not found")
-        cuped_aggregates = repository.get_cuped_aggregates(experiment_id, metric_name)
-        # Post-stratification (F3b): per-(stratum, variation) rollup over users that carry a stratum.
-        stratified_aggregates = repository.get_stratified_aggregates(experiment_id, metric_name)
-        # Ratio metrics (R = numerator/denominator) roll up two ingested conversion metrics per
-        # user; the executor reads them only when the design's metric_type is "ratio".
-        ratio_aggregates = None
-        if metrics.get("metric_type") == "ratio":
-            numerator = metrics.get("numerator_metric_name")
-            denominator = metrics.get("denominator_metric_name")
-            if numerator and denominator:
-                ratio_aggregates = repository.get_ratio_aggregates(
-                    experiment_id, numerator, denominator
-                )
-        # Guardrail metrics (F4): each declared guardrail's outcome rides the ordinary conversion
-        # stream under its own metric name, so it rolls up through the same per-variation analysis
-        # aggregates as the primary — one lookup per guardrail, keyed by name for the live block.
-        guardrail_aggregates = {
-            name: repository.get_experiment_analysis_aggregates(experiment_id, name)
-            for metric in (metrics.get("guardrail_metrics") or [])
-            if (name := metric.get("name"))
-        }
-        # Holdout groups (F5): the held-back (variation_index = -1) rollup feeds the cumulative
-        # treated-vs-holdout read on the primary metric; the pooled treated arms come from the main
-        # aggregates above, so this is a single extra lookup for the held-back tail.
-        holdout_aggregates = repository.get_holdout_aggregates(experiment_id, metric_name)
-        # Event-time diagnostics (P4.2): classify conversions on the primary metric as in-window /
-        # late / out-of-order relative to each user's exposure, using the P4.1 occurred_at column.
-        event_timing_summary = repository.get_event_timing_summary(
-            experiment_id, metric_name, ATTRIBUTION_HORIZON_DAYS
-        )
-        # Identity resolution (P4.3): counts for the indicator. The resolution itself already happened
-        # inside the primary rollup above (anonymous → canonical fold); this is just the informational
-        # summary of how many links are active and how much they touched the data.
-        identity_resolution_summary = repository.get_identity_resolution_summary(experiment_id)
-        # Bot / fraud filter (P4.4): counts for the indicator. The exclusion (manual deny-list +
-        # rate-spike) already happened inside the primary rollup above; this is the informational
-        # summary of how many exposed users were filtered, split by reason.
-        exclusion_summary = repository.get_exclusion_summary(experiment_id, metric_name)
-        population_diagnostics = repository.get_analytical_population_diagnostics(
-            experiment_id, metric_name
-        )
-        # The plan the experiment is read against: bound at exposure ingestion and kept while
-        # the sizing inputs are unchanged, so a sizing change in a later release does not move
-        # the look counts of a running experiment. The read itself stores nothing (a read-scope
-        # session must not change stored state); without a stored plan for this design the
-        # block is computed for this read and says so (``sequential.plan_stored``).
-        monitoring_plan = repository.get_monitoring_plan(experiment_id)
+        with repository.read_snapshot():
+            project = repository.get_project(experiment_id, include_archived=True)
+            if project is None:
+                raise HTTPException(status_code=404, detail="Experiment not found")
+            payload = project["payload"]
+            metrics = payload.get("metrics", {})
+            metric_name = metrics.get("primary_metric_name", "")
+            aggregates = repository.get_experiment_analysis_aggregates(experiment_id, metric_name)
+            if aggregates is None:
+                raise HTTPException(status_code=404, detail="Experiment not found")
+            cuped_aggregates = repository.get_cuped_aggregates(experiment_id, metric_name)
+            # Post-stratification (F3b): per-(stratum, variation) rollup over users that carry a stratum.
+            stratified_aggregates = repository.get_stratified_aggregates(experiment_id, metric_name)
+            # Ratio metrics (R = numerator/denominator) roll up two ingested conversion metrics per
+            # user; the executor reads them only when the design's metric_type is "ratio".
+            ratio_aggregates = None
+            if metrics.get("metric_type") == "ratio":
+                numerator = metrics.get("numerator_metric_name")
+                denominator = metrics.get("denominator_metric_name")
+                if numerator and denominator:
+                    ratio_aggregates = repository.get_ratio_aggregates(
+                        experiment_id, numerator, denominator
+                    )
+            # Guardrail metrics (F4): each declared guardrail's outcome rides the ordinary conversion
+            # stream under its own metric name, so it rolls up through the same per-variation analysis
+            # aggregates as the primary — one lookup per guardrail, keyed by name for the live block.
+            guardrail_aggregates = {
+                name: repository.get_experiment_analysis_aggregates(experiment_id, name)
+                for metric in (metrics.get("guardrail_metrics") or [])
+                if (name := metric.get("name"))
+            }
+            # Holdout groups (F5): the held-back (variation_index = -1) rollup feeds the cumulative
+            # treated-vs-holdout read on the primary metric; the pooled treated arms come from the main
+            # aggregates above, so this is a single extra lookup for the held-back tail.
+            holdout_aggregates = repository.get_holdout_aggregates(experiment_id, metric_name)
+            # Event-time diagnostics (P4.2): classify conversions on the primary metric as in-window /
+            # late / out-of-order relative to each user's exposure, using the P4.1 occurred_at column.
+            event_timing_summary = repository.get_event_timing_summary(
+                experiment_id, metric_name, ATTRIBUTION_HORIZON_DAYS
+            )
+            # Identity resolution (P4.3): counts for the indicator. The resolution itself already happened
+            # inside the primary rollup above (anonymous → canonical fold); this is just the informational
+            # summary of how many links are active and how much they touched the data.
+            identity_resolution_summary = repository.get_identity_resolution_summary(experiment_id)
+            # Bot / fraud filter (P4.4): counts for the indicator. The exclusion (manual deny-list +
+            # rate-spike) already happened inside the primary rollup above; this is the informational
+            # summary of how many exposed users were filtered, split by reason.
+            exclusion_summary = repository.get_exclusion_summary(experiment_id, metric_name)
+            population_diagnostics = repository.get_analytical_population_diagnostics(
+                experiment_id, metric_name
+            )
+            # The plan the experiment is read against: bound at exposure ingestion and kept while
+            # the sizing inputs are unchanged, so a sizing change in a later release does not move
+            # the look counts of a running experiment. The read itself stores nothing (a read-scope
+            # session must not change stored state); without a stored plan for this design the
+            # block is computed for this read and says so (``sequential.plan_stored``).
+            monitoring_plan = repository.get_monitoring_plan(experiment_id)
         live_stats = build_live_stats(
             experiment_id,
             payload,

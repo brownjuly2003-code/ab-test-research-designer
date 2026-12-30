@@ -223,22 +223,16 @@ curl -X POST "http://127.0.0.1:8008/api/v1/projects/compare?include_monte_carlo=
 
 ## Workspace
 
+Choose a new filename for each export. On the destination server, validate the unchanged file.
+Check that `status` is `valid` and that `counts` match the source backup before importing.
+Each import creates new copies of the projects.
+
 ### `GET /api/v1/workspace/export`
 
 Export Workspace
 
 ```bash
-curl http://127.0.0.1:8008/api/v1/workspace/export
-```
-
-### `POST /api/v1/workspace/import`
-
-Import Workspace
-
-```bash
-curl -X POST http://127.0.0.1:8008/api/v1/workspace/import \
-  -H "Content-Type: application/json" \
-  -d @workspace-backup.json
+curl --fail --output workspace-backup.json http://127.0.0.1:8008/api/v1/workspace/export
 ```
 
 ### `POST /api/v1/workspace/validate`
@@ -246,9 +240,19 @@ curl -X POST http://127.0.0.1:8008/api/v1/workspace/import \
 Validate Workspace
 
 ```bash
-curl -X POST http://127.0.0.1:8008/api/v1/workspace/validate \
+curl --fail http://127.0.0.1:8008/api/v1/workspace/validate \
   -H "Content-Type: application/json" \
-  -d @workspace-backup.json
+  --data-binary @workspace-backup.json
+```
+
+### `POST /api/v1/workspace/import`
+
+Import Workspace
+
+```bash
+curl --fail http://127.0.0.1:8008/api/v1/workspace/import \
+  -H "Content-Type: application/json" \
+  --data-binary @workspace-backup.json
 ```
 
 ## Report export
@@ -273,11 +277,24 @@ curl -X POST http://127.0.0.1:8008/api/v1/export/markdown \
 
 Purge Retention
 
-Admin-only retention purge (audit F-12).
+Preview or apply retention windows.
 
-When ``body`` is omitted, cutoffs are derived from ``AB_RETENTION_*_DAYS``.
-A window of 0 days is a no-op for that table. ``dry_run`` defaults to true
-(counts only); pass an explicit ``dry_run=false`` to actually delete rows.
+Requires `AB_ADMIN_TOKEN` except on an open local installation. An omitted
+body previews the configured windows. Only the JSON boolean `"dry_run": false`
+deletes rows. The `purged` object gives counts per table in both modes.
+
+Set `exposures_days`, `conversions_days`, `audit_days` and
+`webhook_deliveries_days` to nonnegative integers. Omitted or null fields
+use their `AB_RETENTION_*_DAYS` defaults. Set a field to `0` to skip that
+table. Unknown fields and invalid windows return `422`.
+
+Only completed deliveries older than the cutoff qualify. An audit event
+stays until all its deliveries have been removed.
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8008/api/v1/admin/retention/purge \
+  -H "Authorization: Bearer YOUR_AB_ADMIN_TOKEN"
+```
 
 ### `POST /api/v1/assignment/preview`
 
@@ -480,6 +497,17 @@ Update Webhook
 
 List Webhook Deliveries
 
+List deliveries by the time of their latest attempt, newest first.
+
+For older deliveries with only a success time, `last_attempt_at` returns
+`delivered_at`. Entries without a timestamp come last. When timestamps
+match or are both missing, higher event IDs come first.
+
+The server filters by `status` before applying `limit` (default 50,
+maximum 200). The `total` field counts all matching history entries.
+Only `pending` and `retrying` entries with a non-null `next_attempt_at`
+count toward the queue depth in `GET /api/v1/diagnostics`.
+
 ### `POST /api/v1/webhooks/{subscription_id}/test`
 
 Test Webhook
@@ -488,6 +516,12 @@ Test Webhook
 
 List Runs
 
+### `POST /api/v2/runs`
+
+Start Modelled Run
+
+Run one aggregate row against a fixed MODELLED protocol from the local examples.
+
 ### `GET /api/v2/runs/{run_id}`
 
 Get Run
@@ -495,6 +529,14 @@ Get Run
 ### `POST /api/v2/runs/{run_id}/decisions`
 
 Record Persisted Decision
+
+Record a decision or recover a previous submission.
+
+Send an optional `idempotency_key` of 32 random lowercase hexadecimal characters.
+For the same actor, role and parent analysis, retrying the same verdict and
+trimmed rationale with that key returns the original run (HTTP 201).
+A conflicting decision or an in-progress submission returns HTTP 409.
+Omitting the key creates an independent decision on each submission.
 
 ### `POST /api/v2/runs/{run_id}/findings/{finding_id}:override`
 
@@ -507,6 +549,24 @@ Remediate Persisted Finding
 ### `GET /api/v2/runs/{run_id}:bundle`
 
 Download Persisted Bundle
+
+### `GET /api/v2/runs/{run_id}:review`
+
+Download Review
+
+Export a recorded modelled decision together with its parent analysis.
+
+### `POST /api/v2/runs:verify`
+
+Inspect Run Bundle
+
+Inspect one ABX archive without extracting it or adding a run.
+
+### `POST /api/v2/runs:verify-review`
+
+Inspect Review
+
+Verify a modelled review ZIP and its linked evidence without adding runs.
 
 ### `POST /slack/commands`
 
@@ -538,8 +598,9 @@ Slack Oauth Callback
 - domain errors return structured `400`
 - when `AB_API_TOKEN`, `AB_READONLY_API_TOKEN`, or database-backed API keys are configured, protected runtime routes still accept `Authorization: Bearer` or `X-API-Key`
 - `/docs`, `/redoc`, and `/openapi.json` remain public even when auth is enabled; only protected API routes and `/readyz` require a token
-- `AB_READONLY_API_TOKEN` is valid only for `GET`, `HEAD`, and `OPTIONS`; mutating routes still require `AB_API_TOKEN`
-- `/api/v1/keys*` and `/api/v1/webhooks*` require static `AB_ADMIN_TOKEN` (operator/bootstrap only). Without it they return `401` / `admin_token_not_configured`; a read/write issued key attempting them returns `403` / `admin_token_required`
+- read-only credentials allow reads and stateless calculations. Project mutations require write access
+- managing keys or webhooks requires the static `AB_ADMIN_TOKEN`. Retention previews and deletions require the same token except on an open local installation
+- a missing operator configuration returns `401` / `admin_token_not_configured`. With an admin token configured, a write key attempting an operator action receives `403` / `admin_token_required`
 - issued database API keys support only `read` or `write` scope (never `admin`); they are stored as SHA-256 hashes, the plaintext secret is returned only once at creation time, and revoked keys are rejected
 - per-key rate-limit overrides apply only to requests authenticated with a database API key; legacy shared tokens continue to use the global limiter
 - all API responses include `X-Request-ID` and `X-Process-Time-Ms` headers

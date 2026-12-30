@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import math
 import os
 import re
 import shlex
@@ -21,6 +22,18 @@ EXPECTED_ASOS_PROTOCOL_IDS = {
     "asos-public-benchmark-26bd38",
     "asos-public-benchmark-834947",
     "asos-public-benchmark-d53f0e",
+}
+MODELLED_RUNS: dict[str, tuple[str, str, float, dict[str, tuple[str, str]]]] = {
+    "synthetic": ("2000,240,2000,340", "synthetic-checkout", 0.05, {}),
+    "synthetic-guardrails": (
+        "2000,240,2000,270,10,40,100,110",
+        "synthetic-guardrails",
+        0.015,
+        {
+            "metric_refund_rate": ("REFUND_HARM", "breached"),
+            "metric_support_contact_rate": ("SUPPORT_CONTACT_HARM", "warning"),
+        },
+    ),
 }
 
 
@@ -116,6 +129,7 @@ def http_request(
     port: int,
     token: str | None = None,
     payload: dict[str, object] | None = None,
+    timeout: float = 5,
 ) -> tuple[int, str]:
     headers: dict[str, str] = {}
     if token:
@@ -126,7 +140,7 @@ def http_request(
         data = json.dumps(payload).encode("utf-8")
 
     # Connect directly. Never forward credentials via a proxy or HTTP redirect.
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request(method, path, body=data, headers=headers)
         with connection.getresponse() as response:
@@ -271,6 +285,49 @@ def assert_b08_runtime_contract(env: dict[str, str], port: int) -> None:
     print("[docker-verify] Trialmark CLI, build identity, and startup seed passed")
 
 
+def assert_modelled_run_response(example: str, status: int, body: str) -> None:
+    label = f"MODELLED example {example}"
+    if status != 201:
+        raise SystemExit(f"{label} failed POST /api/v2/runs: {status} {body}")
+
+    _, expected_protocol, expected_effect, expected_guardrails = MODELLED_RUNS[example]
+    try:
+        payload = json.loads(body)
+        protocol = payload["protocol"]["protocol"]["protocol_id"]
+        run_status = payload["run"]["status"]
+        estimates = payload["estimates"]
+        by_metric = {estimate["lineage"]["metric"]["metric_id"]: estimate for estimate in estimates}
+        checkout = by_metric.pop("metric_checkout_conversion")
+        effect_matches = math.isclose(
+            checkout["point_estimate"], expected_effect, rel_tol=0.0, abs_tol=1e-6,
+        )
+        guardrails = {}
+        for metric, estimate in by_metric.items():
+            details = estimate["extensions"]["trialmark.guardrail"]
+            guardrails[metric] = (details["code"], details["status"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise SystemExit(f"{label} returned an invalid run response") from error
+
+    if protocol != expected_protocol or run_status != "succeeded":
+        raise SystemExit(f"{label} returned protocol {protocol!r} with status {run_status!r}")
+    if not effect_matches:
+        raise SystemExit(f"{label} returned an unexpected checkout conversion effect")
+    if len(estimates) != 1 + len(expected_guardrails) or guardrails != expected_guardrails:
+        raise SystemExit(f"{label} returned unexpected guardrail outcomes: {guardrails}")
+
+
+def assert_modelled_runs(port: int, token: str) -> None:
+    """Submit two analysis runs to the disposable verification database."""
+    for example, (row, _, _, _) in MODELLED_RUNS.items():
+        status, body = http_request(
+            "POST", "/api/v2/runs", port=port, token=token,
+            payload={"example": example, "unit": "assigned_users", "csv_row": row},
+            timeout=30,
+        )
+        assert_modelled_run_response(example, status, body)
+        print(f"[docker-verify] MODELLED example {example} passed")
+
+
 def wait_for_health(timeout_seconds: float, port: int) -> None:
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
@@ -312,6 +369,7 @@ def main() -> int:
         wait_for_health(args.timeout_seconds, port)
         assert_runtime_is_unprivileged(env)
         assert_b08_runtime_contract(env, port)
+        assert_modelled_runs(port, env["AB_API_TOKEN"])
 
         readonly_ready_status, readonly_ready_body = http_request(
             "GET",

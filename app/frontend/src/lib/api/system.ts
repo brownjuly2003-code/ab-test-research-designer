@@ -85,9 +85,25 @@ export async function listAuditLogRequest(options: AuditLogRequestOptions = {}):
     params.set("action", options.action);
   }
   const path = params.size > 0 ? `/api/v1/audit?${params.toString()}` : "/api/v1/audit";
-  return apiJsonRequest<AuditLogResponse>(path, {
+  const data = await apiJsonRequest<AuditLogResponse>(path, {
     errorFallback: "Audit log request failed"
   });
+  // The first page can be shorter than the total, but a positive total always has rows.
+  if (
+    !Array.isArray(data?.entries) || !Number.isSafeInteger(data.total) ||
+    data.total < data.entries.length || (!data.entries.length && data.total !== 0) ||
+    !data.entries.every(entry =>
+      Number.isSafeInteger(entry?.id) && typeof entry.ts === "string" && Number.isFinite(Date.parse(entry.ts)) &&
+      typeof entry.action === "string" && entry.action.trim() &&
+      [entry.actor, entry.project_id, entry.project_name].every(value => value == null || typeof value === "string") &&
+      (!options.projectId || entry.project_id === options.projectId) &&
+      (!options.action || entry.action === options.action)
+    ) ||
+    new Set(data.entries.map(entry => entry.id)).size !== data.entries.length
+  ) {
+    throw new SyntaxError("Invalid audit log response");
+  }
+  return data;
 }
 
 export async function exportAuditLogRequest(
@@ -101,8 +117,14 @@ export async function exportAuditLogRequest(
     params.set("action", options.action);
   }
   const path = params.size > 0 ? `/api/v1/audit/export?${params.toString()}` : "/api/v1/audit/export";
-  return apiBlobRequest(path, {
+  const file = await apiBlobRequest(path, {
     errorFallback: "Audit export failed",
     fallbackFilename: "audit-log.csv"
   });
+  // Inspect only the leading columns. Keep the original bytes and any additional fields.
+  if (file.blob.type.split(";")[0].trim() !== "text/csv" ||
+      !/^ts,action,project_id,project_name,actor(?:,|\r?\n|$)/.test(await file.blob.slice(0, 128).text())) {
+    throw new SyntaxError("Invalid audit CSV response");
+  }
+  return file;
 }

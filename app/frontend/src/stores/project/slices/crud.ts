@@ -189,6 +189,7 @@ export function createCrudActions(
       // Subscribers must never see a new session with the previous token's diagnostics.
       applyStoreUpdate(state => ({
         backendDiagnostics: null,
+        apiSession: getSessionVersion(),
         apiTokenStatus: "",
         savedProjects: [],
         loadingProjects: false,

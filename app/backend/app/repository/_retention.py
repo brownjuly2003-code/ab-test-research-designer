@@ -1,15 +1,15 @@
 """Optional retention purge for high-volume operational tables (audit F-12).
 
-Deletes are keyed by ISO-8601 timestamps already stored on each row. ``before``
-cutoffs are exclusive upper bounds (``created_at < before``). Webhook deliveries
-only purge terminal rows so in-flight outbox work is never dropped.
+Cutoffs are exclusive upper bounds. A delivery retains its audit event until
+the delivery itself expires, including when several recipients share an event.
 """
 
 from __future__ import annotations
 
-from typing import Any
-
 from app.backend.app.repository._core import _BackendCore
+
+# Use the same timestamp as delivery history, including older success records.
+_EXPIRED_DELIVERY = "status IN ('delivered', 'failed') AND COALESCE(last_attempt_at, delivered_at) < ?"
 
 
 class _RetentionMixin(_BackendCore):
@@ -33,82 +33,35 @@ class _RetentionMixin(_BackendCore):
             "webhook_deliveries": 0,
         }
 
-        with self._transaction() as connection:
+        with (self.read_snapshot() if dry_run else self._transaction()) as connection:
+            def purge(table: str, where: str, *params: str) -> int:
+                # Table names and predicates are internal. Bind only the cutoffs.
+                if dry_run:
+                    row = connection.execute(f"SELECT COUNT(*) AS n FROM {table} WHERE {where}", params).fetchone()
+                    return int(row["n"])
+                return connection.execute(f"DELETE FROM {table} WHERE {where}", params).rowcount
+
             if exposures_before:
-                counts["exposures"] = self._purge_table(
-                    connection,
-                    table="exposures",
-                    timestamp_column="created_at",
-                    before=exposures_before,
-                    dry_run=dry_run,
-                )
+                counts["exposures"] = purge("exposures", "created_at < ?", exposures_before)
             if conversions_before:
-                counts["conversions"] = self._purge_table(
-                    connection,
-                    table="conversions",
-                    timestamp_column="created_at",
-                    before=conversions_before,
-                    dry_run=dry_run,
+                counts["conversions"] = purge("conversions", "created_at < ?", conversions_before)
+            if webhook_deliveries_before:
+                counts["webhook_deliveries"] = purge(
+                    "webhook_deliveries", _EXPIRED_DELIVERY, webhook_deliveries_before,
                 )
             if audit_before:
-                counts["audit_log"] = self._purge_table(
-                    connection,
-                    table="audit_log",
-                    timestamp_column="ts",
-                    before=audit_before,
-                    dry_run=dry_run,
+                # SQLite cascades audit deletion to deliveries. On PostgreSQL
+                # the worker would find a delivery without its event instead.
+                retained = "event_id = audit_log.id"
+                cutoffs = [audit_before]
+                if dry_run and webhook_deliveries_before:
+                    # Simulate the preceding DELETE. Undated rows are retained.
+                    retained += f" AND ({_EXPIRED_DELIVERY}) IS NOT TRUE"
+                    cutoffs.append(webhook_deliveries_before)
+                counts["audit_log"] = purge(
+                    "audit_log",
+                    f"ts < ? AND NOT EXISTS (SELECT 1 FROM webhook_deliveries WHERE {retained})",
+                    *cutoffs,
                 )
-            if webhook_deliveries_before:
-                counts["webhook_deliveries"] = self._purge_webhook_deliveries(
-                    connection,
-                    before=webhook_deliveries_before,
-                    dry_run=dry_run,
-                )
-            if not dry_run and any(counts.values()):
-                connection.commit()
 
         return counts
-
-    def _purge_table(
-        self,
-        connection: Any,
-        *,
-        table: str,
-        timestamp_column: str,
-        before: str,
-        dry_run: bool,
-    ) -> int:
-        if dry_run:
-            row = connection.execute(
-                f"SELECT COUNT(*) AS n FROM {table} WHERE {timestamp_column} < ?",
-                (before,),
-            ).fetchone()
-            return int(row["n"] if row is not None and "n" in row.keys() else row[0])
-
-        cursor = connection.execute(
-            f"DELETE FROM {table} WHERE {timestamp_column} < ?",
-            (before,),
-        )
-        return int(cursor.rowcount or 0)
-
-    def _purge_webhook_deliveries(
-        self,
-        connection: Any,
-        *,
-        before: str,
-        dry_run: bool,
-    ) -> int:
-        # Only terminal rows — pending/retrying stay until the outbox finishes them.
-        where = "created_at < ? AND status IN ('delivered', 'failed')"
-        if dry_run:
-            row = connection.execute(
-                f"SELECT COUNT(*) AS n FROM webhook_deliveries WHERE {where}",
-                (before,),
-            ).fetchone()
-            return int(row["n"] if row is not None and "n" in row.keys() else row[0])
-
-        cursor = connection.execute(
-            f"DELETE FROM webhook_deliveries WHERE {where}",
-            (before,),
-        )
-        return int(cursor.rowcount or 0)

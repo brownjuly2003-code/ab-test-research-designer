@@ -14,6 +14,7 @@ import sqlite3
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from statistics import NormalDist
 from threading import Event
@@ -1817,7 +1818,7 @@ def test_bind_waits_for_an_ongoing_design_edit_and_returns_its_plan(monitoring_d
     # A separate writer holds an uncommitted design change. A bind used to read the
     # previous design and return its matching stored plan immediately.
     with ThreadPoolExecutor(max_workers=1) as pool:
-        with sqlite3.connect(monitoring_database) as writer:
+        with closing(sqlite3.connect(monitoring_database)) as writer, writer:
             writer.execute("UPDATE projects SET payload_json = ? WHERE id = ?", (json.dumps(payload), project_id))
             pending = pool.submit(bind)
             assert started.wait(timeout=5)
@@ -1833,7 +1834,7 @@ def test_bind_under_sustained_contention_leaves_no_stale_write(monitoring_databa
     project_id = repo.create_project(payload)["id"]
     first = bind_monitoring_plan(repo, project_id)
     assert first is not None
-    with sqlite3.connect(monitoring_database) as writer:
+    with closing(sqlite3.connect(monitoring_database)) as writer, writer:
         for mde in (10, 20, 40):
             payload["metrics"]["mde_pct"] = mde
             writer.execute("UPDATE projects SET payload_json = ? WHERE id = ?", (json.dumps(payload), project_id))
@@ -1901,7 +1902,7 @@ def test_failed_plan_write_rolls_back_the_request(monitoring_database, operation
     before = client.get(url).json()
     plan = _sequential(client, project_id)
     verb = "UPDATE" if operation == "edit" else "INSERT"
-    with sqlite3.connect(monitoring_database) as connection:
+    with closing(sqlite3.connect(monitoring_database)) as connection, connection:
         connection.execute(f"""CREATE TRIGGER fail_plan BEFORE {verb} ON monitoring_plans
             BEGIN SELECT RAISE(ABORT, 'injected plan storage failure'); END""")
     if operation == "edit":
@@ -1971,7 +1972,7 @@ def test_a_read_never_calls_the_plan_store(monkeypatch: pytest.MonkeyPatch, moni
     read_everything(False)
     assert writes == []
     # Historical exposures without a plan: even a read that finds a missing plan must not store it.
-    with sqlite3.connect(monitoring_database) as legacy:
+    with closing(sqlite3.connect(monitoring_database)) as legacy, legacy:
         legacy.execute(
             "INSERT INTO exposures (id, experiment_id, user_id, variation_index, created_at, occurred_at) "
             "VALUES (?, ?, ?, 0, ?, ?)",

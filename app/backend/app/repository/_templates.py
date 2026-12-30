@@ -72,7 +72,7 @@ class _TemplatesMixin(_BackendCore):
         return template_row_to_record(row)
 
     def list_templates(self) -> list[dict[str, Any]]:
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             rows = connection.execute(
                 """
                 SELECT id, name, category, description, built_in, tags_json, payload_json, usage_count
@@ -83,7 +83,7 @@ class _TemplatesMixin(_BackendCore):
         return [template_row_to_record(row) for row in rows]
 
     def get_template(self, template_id: str) -> dict[str, Any] | None:
-        with self._transaction() as connection:
+        with self._read_connection() as connection:
             row = connection.execute(
                 """
                 SELECT id, name, category, description, built_in, tags_json, payload_json, usage_count
@@ -137,20 +137,21 @@ class _TemplatesMixin(_BackendCore):
         return template_row_to_record(row) if row is not None else None
 
     def delete_template(self, template_id: str) -> dict[str, Any] | None:
-        existing = self.get_template(template_id)
-        if existing is None:
-            return None
-        if existing["built_in"]:
-            raise ApiError(
-                "Built-in templates cannot be deleted",
-                error_code="template_delete_forbidden",
-                status_code=403,
-            )
         with self._transaction() as connection:
-            connection.execute(
-                "DELETE FROM project_templates WHERE id = ?",
+            cursor = connection.execute(
+                "DELETE FROM project_templates WHERE id = ? AND built_in = 0",
                 (template_id,),
             )
+            if cursor.rowcount == 0:
+                if connection.execute(
+                    "SELECT 1 FROM project_templates WHERE id = ? AND built_in = 1", (template_id,),
+                ).fetchone() is None:
+                    return None
+                raise ApiError(
+                    "Built-in templates cannot be deleted",
+                    error_code="template_delete_forbidden",
+                    status_code=403,
+                )
         return {
             "id": template_id,
             "deleted": True,

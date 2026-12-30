@@ -47,12 +47,10 @@ logger = logging.getLogger(__name__)
 
 
 def _verify_production_storage(repository: ProjectRepository) -> None:
-    """Fail fast in production unless the durable PostgreSQL backend is live and writable.
+    """Require PostgreSQL and a successful project write probe in production.
 
-    Config validation already requires a PostgreSQL ``AB_DATABASE_URL`` in production
-    (``config._validate_settings``); this confirms the backend actually resolved to
-    PostgreSQL and that a real write-probe succeeds before the process starts serving,
-    turning "config says PG" into "PG is reachable and writable".
+    Config validation checks the URL. The live probe checks the transaction
+    mode and the role's project write privileges before serving requests.
     """
     if repository.backend_name != "postgres":
         raise RuntimeError(

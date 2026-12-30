@@ -50,6 +50,24 @@ def _decision_statement(
     return envelope, statement, statement["predicate"]
 
 
+def test_decision_retry_is_scoped_to_the_authorized_actor() -> None:
+    from app.backend.app.evidence.decisions import record_human_decision
+
+    store = MemoryEvidenceRunStore()
+    parent = completed_asos_run()
+    assert store.create(parent)
+    saved = []
+    for actor in ("reviewer_01", "reviewer_02", "reviewer_01"):
+        saved.append(record_human_decision(
+            parent.run_id, actor, "hold", "Confirm the assignment counts before rollout.",
+            out_store=store, idempotency_key="ab" * 16,
+        ))
+    assert saved[0] == saved[2]
+    assert saved[1].run_id != saved[0].run_id
+    assert _decision_statement(saved[1])[2]["decided_by"]["actor_ref"] == "reviewer_02"
+    assert len(store.runs) == 3
+
+
 def test_human_decisions_create_verified_append_only_child_runs(
     tmp_path: Path,
 ) -> None:

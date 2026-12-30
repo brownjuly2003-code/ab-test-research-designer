@@ -1434,6 +1434,7 @@
       "analysisCompletedSnapshotFailed": "Analysis completed, but project snapshot metadata could not be persisted."
     },
     "errors": {
+      "invalidDraftEncoding": "Choose a draft file saved in UTF-8. Your current draft is unchanged.",
       "unexpectedDraftImport": "Unexpected draft import error"
     }
   },
@@ -1518,6 +1519,7 @@
       "close": "Close",
       "test": "Test",
       "deliveries": "Deliveries",
+      "refreshList": "Refresh webhook list",
       "delete": "Delete"
     },
     "status": {
@@ -1525,9 +1527,14 @@
       "deleted": "Webhook subscription deleted.",
       "loadFailed": "Webhook subscriptions unavailable.",
       "createFailed": "Webhook creation failed.",
-      "testSuccess": "Test delivery finished with HTTP {{code}}.",
+      "invalidFilter": "Enter an event name or leave the filter blank to receive all events.",
+      "testSuccess": "Test event delivered.",
+      "testPending": "Test delivery pending.",
+      "testRetrying": "The server will retry the test delivery.",
+      "testUnconfirmed": "Check the delivery history before sending another test.",
       "testFailed": "Webhook test failed.",
       "deliveriesFailed": "Webhook delivery history unavailable.",
+      "unconfirmed": "The server did not confirm the change. Check the webhook list before trying again.",
       "deleteFailed": "Webhook deletion failed."
     },
     "fields": {
@@ -1547,8 +1554,8 @@
       "eventFilter": "api_key_created, project.archive"
     },
     "formats": {
-      "generic": "generic",
-      "slack": "slack"
+      "generic": "Generic JSON",
+      "slack": "Slack"
     },
     "scopes": {
       "global": "Global",
@@ -1574,6 +1581,12 @@
       "description": "Recent delivery attempts for this subscription.",
       "loading": "Loading deliveries...",
       "empty": "No deliveries recorded yet.",
+      "status": {
+        "pending": "Pending",
+        "delivered": "Delivered",
+        "failed": "Failed",
+        "retrying": "Retry scheduled"
+      },
       "labels": {
         "responseCode": "Response code",
         "attempts": "Attempts",
@@ -1610,7 +1623,8 @@
       "unknownWorkspace": "workspace",
       "notConfigured": "Set Slack client ID, client secret, and signing secret before installing.",
       "readyToInstall": "Ready to install into a Slack workspace.",
-      "statusUnavailable": "Slack status unavailable."
+      "statusUnavailable": "Slack status unavailable.",
+      "sessionRequired": "To check Slack, enter a read or write API session token in System."
     },
     "backendStatus": {
       "title": "Backend status",
@@ -1655,6 +1669,38 @@
       "disabled": "Admin access disabled"
     },
     "workspaceBackup": {
+      "tooLarge": "The backup exceeds the import limit. Keep the file unchanged and contact your administrator.",
+      "tooLargeWithLimit": "The backup exceeds the import limit ({{limit}} bytes). Keep the file unchanged and contact your administrator.",
+      "invalidExportEncoding": "The server returned a backup with invalid UTF-8. No file was downloaded.",
+      "invalidExport": "The server returned an invalid backup. No file was downloaded.",
+      "incompatibleExport": "A project or its history does not match the backup format. Keep a copy of the source database.",
+      "missingProjectAnalysis": "The project’s last analysis is missing or belongs to another project. No backup was created.",
+      "missingExportAnalysis": "The export history refers to an analysis that is missing or belongs to another project. No backup was created.",
+      "invalidImportEncoding": "The backup is not valid UTF-8. Choose another exported file.",
+      "invalidJson": "The backup file contains invalid JSON. Nothing was imported.",
+      "invalidFormat": "This file does not match the backup format. Choose a JSON file exported from the workspace.",
+      "invalidProjectVersion": "A project version number is outside the range supported by this database. Choose a different backup.",
+      "unsupportedSchema": "This server does not support the backup version. Check that the app versions are compatible.",
+      "missingIntegrity": "The backup lacks the information needed to check its integrity. Choose the original export file.",
+      "integrityMismatch": "The backup failed its integrity check. Choose the original, unedited export file.",
+      "signatureRequired": "This server requires a signed backup. Choose a signed export.",
+      "signatureMismatch": "The backup signature does not match. Check the original file and the signing settings on both servers.",
+      "signatureUnavailable": "This server is not configured to verify signatures. Contact your administrator.",
+      "duplicateRecords": "The backup contains duplicate record IDs. Choose a different backup.",
+      "invalidLinks": "The backup has broken links between projects and their history. Choose a different backup.",
+      "exported": "Exported workspace backup with {{projects}}.",
+      "exportedSigned": "Exported signed workspace backup with {{projects}}.",
+      "imported": "Validated workspace backup (schema v{{schema}}, checksum {{checksum}}...). Imported workspace backup: {{projects}}, {{analysisRuns}}, {{exportEvents}}, {{revisions}}.",
+      "importedSigned": "Validated signed workspace backup (schema v{{schema}}, checksum {{checksum}}...). Imported workspace backup: {{projects}}, {{analysisRuns}}, {{exportEvents}}, {{revisions}}.",
+      "revisionsUnavailable": "revision count unavailable",
+      "projects_one": "{{total}} project",
+      "projects_other": "{{total}} projects",
+      "analysisRuns_one": "{{total}} analysis run",
+      "analysisRuns_other": "{{total}} analysis runs",
+      "exportEvents_one": "{{total}} export event",
+      "exportEvents_other": "{{total}} export events",
+      "revisions_one": "{{total}} revision",
+      "revisions_other": "{{total}} revisions",
       "paused": "Import paused.",
       "resume": "Continue import",
       "cancel": "Cancel import",
@@ -1662,7 +1708,7 @@
       "importUnconfirmed": "Import could not be confirmed. Check your projects before trying again to avoid duplicates.",
       "accessChanged": "Workspace import stopped. Check your write access and select the file again.",
       "title": "Workspace backup",
-      "systemDescription": "Export or import the full SQLite workspace, including saved projects, history, exports, and revisions.",
+      "systemDescription": "Export or import the workspace, including saved projects, history, exports, and revisions.",
       "projectsDescription": "Save your whole workspace to a file, or restore everything from a backup.",
       "exporting": "Exporting...",
       "export": "Export workspace JSON",
@@ -1689,9 +1735,11 @@
         "latestProjectUpdate": "Latest project update",
         "sqlitePath": "SQLite path",
         "sqliteParent": "SQLite parent",
+        "postgresUrl": "PostgreSQL URL",
+        "postgresHost": "PostgreSQL host",
         "storageFootprint": "Storage footprint",
         "sqliteMode": "SQLite mode",
-        "sqliteWriteProbe": "SQLite write probe",
+        "writeProbe": "{{database}} write probe",
         "workspaceBackups": "Workspace backups",
         "frontendDist": "Frontend dist",
         "timingHeaders": "Timing headers",
@@ -1707,6 +1755,8 @@
       "values": {
         "db": "db",
         "freeDisk": "free disk",
+        "schemaVersion": "schema v{{version}}",
+        "isolationLevel": "default isolation level",
         "userVersion": "user_version",
         "busyTimeout": "busy timeout",
         "pass": "pass",
@@ -1719,7 +1769,8 @@
         "missing": "missing",
         "timeout": "timeout",
         "attempts": "attempts",
-        "requests": "requests",
+        "requests_one": "{{total}} request",
+        "requests_other": "{{total}} requests",
         "ok": "ok",
         "none": "none",
         "authRejects": "auth rejects",
@@ -1745,7 +1796,7 @@
       "withSnapshotsCount_one": "{{count}} with snapshots",
       "withSnapshotsCount_other": "{{count}} with snapshots",
       "draftChanged": "Draft changed",
-      "sqliteWritable": "SQLite writable",
+      "writable": "{{database}} writable",
       "readOnlyApi": "Read-only API",
       "snapshotCoverage": "{{ready}} ready | {{withoutSavedAnalysis}} without saved analysis",
       "exportCoverage_one": "{{count}} exported at least once",
@@ -1981,10 +2032,13 @@
       "revoking": "Revoking...",
       "delete": "Delete",
       "deleting": "Deleting...",
+      "refreshList": "Refresh key list",
       "copyKey": "Copy key"
     },
     "status": {
       "loadFailed": "API key list unavailable.",
+      "unconfirmed": "Could not confirm the change. Check the key list before trying again.",
+      "lostSecret": "If the new key appears, revoke it before creating a replacement. Its secret cannot be recovered.",
       "createFailed": "API key creation failed.",
       "revokeFailed": "API key revoke failed.",
       "deleteFailed": "API key delete failed.",

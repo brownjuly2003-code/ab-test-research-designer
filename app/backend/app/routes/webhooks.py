@@ -1,7 +1,6 @@
 import ipaddress
 from collections.abc import Callable
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -14,6 +13,7 @@ from app.backend.app.schemas.api import (
     WebhookSubscriptionUpdateRequest,
     WebhookTestResponse,
 )
+from app.backend.app.services.webhook_service import parse_webhook_target_url
 
 if TYPE_CHECKING:
     from app.backend.app.config import Settings
@@ -25,16 +25,16 @@ def _request_ip(request: Request) -> str | None:
 
 
 def _validate_webhook_target_url(settings: "Settings", target_url: str) -> str:
-    parsed = urlparse(target_url.strip())
-    if parsed.scheme == "https" and parsed.netloc:
+    scheme, host = parse_webhook_target_url(target_url.strip())
+    if scheme == "https":
         # Fast feedback for literal-IP targets that can never be delivered: outside
         # AB_ENV=local, delivery refuses non-public addresses (SSRF guard in
         # WebhookService, which also checks what hostnames resolve to). Hostnames
         # are not resolved here — create-time DNS answers prove nothing about
         # delivery-time ones.
-        if settings.environment != "local" and parsed.hostname:
+        if settings.environment != "local":
             try:
-                literal = ipaddress.ip_address(parsed.hostname)
+                literal = ipaddress.ip_address(host)
             except ValueError:
                 literal = None
             if literal is not None and not literal.is_global:
@@ -42,12 +42,7 @@ def _validate_webhook_target_url(settings: "Settings", target_url: str) -> str:
                     "Webhook target_url must not point at a private, loopback or link-local address"
                 )
         return target_url.strip()
-    if (
-        settings.environment == "local"
-        and parsed.scheme == "http"
-        and parsed.hostname in {"localhost", "127.0.0.1"}
-        and parsed.netloc
-    ):
+    if settings.environment == "local" and scheme == "http" and host in {"localhost", "127.0.0.1"}:
         return target_url.strip()
     raise ValueError("Webhook target_url must use HTTPS unless AB_ENV=local and host is localhost or 127.0.0.1")
 
@@ -153,10 +148,21 @@ def create_webhooks_router(
         limit: int = Query(default=50, ge=1, le=200),
         status: str | None = Query(default=None),
     ) -> WebhookDeliveryListResponse:
-        if repository.get_webhook_subscription(subscription_id) is None:
-            raise HTTPException(status_code=404, detail="Webhook subscription not found")
-        return WebhookDeliveryListResponse.model_validate(
-            repository.list_webhook_deliveries(subscription_id, limit=limit, status=status)
-        )
+        """List deliveries by the time of their latest attempt, newest first.
+
+        For older deliveries with only a success time, `last_attempt_at` returns
+        `delivered_at`. Entries without a timestamp come last. When timestamps
+        match or are both missing, higher event IDs come first.
+
+        The server filters by `status` before applying `limit` (default 50,
+        maximum 200). The `total` field counts all matching history entries.
+        Only `pending` and `retrying` entries with a non-null `next_attempt_at`
+        count toward the queue depth in `GET /api/v1/diagnostics`.
+        """
+        with repository.read_snapshot():
+            if repository.get_webhook_subscription(subscription_id) is None:
+                raise HTTPException(status_code=404, detail="Webhook subscription not found")
+            deliveries = repository.list_webhook_deliveries(subscription_id, limit=limit, status=status)
+        return WebhookDeliveryListResponse.model_validate(deliveries)
 
     return router

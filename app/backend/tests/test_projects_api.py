@@ -4,6 +4,7 @@ import json
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,7 +17,7 @@ from app.backend.app.repository import ProjectRepository
 from app.backend.app.schemas.api import AnalysisResponse
 
 
-def _payload(name: str) -> dict:
+def _payload(name: str) -> dict[str, Any]:
     return {
         "project": {
             "project_name": name,
@@ -88,7 +89,7 @@ def _analysis_payload(
     estimated_duration_days: int,
     executive_summary: str,
     warning_codes: list[str],
-) -> dict:
+) -> dict[str, Any]:
     return {
         "calculations": {
             "calculation_summary": {
@@ -168,7 +169,7 @@ def _analysis_payload(
     }
 
 
-def test_projects_crud_flow(monkeypatch) -> None:
+def test_projects_crud_flow(monkeypatch: pytest.MonkeyPatch) -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
     temp_dir.mkdir(exist_ok=True)
     db_path = temp_dir / f"{uuid.uuid4()}.sqlite3"
@@ -352,7 +353,7 @@ def test_projects_crud_flow(monkeypatch) -> None:
         assert restored_response.json()["project_name"] == "Checkout redesign v2"
 
 
-def test_delete_endpoint_permanently_removes_project_and_history(monkeypatch) -> None:
+def test_delete_endpoint_permanently_removes_project_and_history(monkeypatch: pytest.MonkeyPatch) -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
     temp_dir.mkdir(exist_ok=True)
     db_path = temp_dir / f"{uuid.uuid4()}.sqlite3"
@@ -390,7 +391,7 @@ def test_delete_endpoint_permanently_removes_project_and_history(monkeypatch) ->
         assert client.get("/api/v1/projects", params={"include_archived": True}).json()["projects"] == []
 
 
-def test_projects_compare_endpoint_returns_saved_snapshot_differences(monkeypatch) -> None:
+def test_projects_compare_endpoint_returns_saved_snapshot_differences(monkeypatch: pytest.MonkeyPatch) -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
     temp_dir.mkdir(exist_ok=True)
     db_path = temp_dir / f"{uuid.uuid4()}.sqlite3"
@@ -492,7 +493,7 @@ def test_projects_compare_endpoint_returns_saved_snapshot_differences(monkeypatc
         assert specific_payload["metric_alignment_note"] == "Both snapshots evaluate the same primary metric and metric family."
 
 
-def test_workspace_export_and_import_routes_round_trip_history(monkeypatch) -> None:
+def test_workspace_export_and_import_routes_round_trip_history(monkeypatch: pytest.MonkeyPatch) -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
     temp_dir.mkdir(exist_ok=True)
     db_path = temp_dir / f"{uuid.uuid4()}.sqlite3"
@@ -574,7 +575,7 @@ def test_workspace_export_and_import_routes_round_trip_history(monkeypatch) -> N
 @pytest.mark.parametrize("producer", ["fresh-export", "older-backup", "older-browser"])
 @pytest.mark.parametrize("signed", [False, True], ids=["checksum", "signed"])
 def test_workspace_restores_analysis_saved_before_sequential_duration(
-    monkeypatch, tmp_path, producer, signed,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, producer: str, signed: bool,
 ) -> None:
     db_path = str(tmp_path / "history.sqlite3")
     monkeypatch.setenv("AB_DB_PATH", db_path)
@@ -632,7 +633,7 @@ def test_workspace_restores_analysis_saved_before_sequential_duration(
         assert run["summary"]["total_sample_size"] == 240
 
 
-def test_archived_projects_round_trip_through_workspace_bundle(monkeypatch) -> None:
+def test_archived_projects_round_trip_through_workspace_bundle(monkeypatch: pytest.MonkeyPatch) -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
     temp_dir.mkdir(exist_ok=True)
     db_path = temp_dir / f"{uuid.uuid4()}.sqlite3"
@@ -659,7 +660,7 @@ def test_archived_projects_round_trip_through_workspace_bundle(monkeypatch) -> N
         assert all(project["is_archived"] is True for project in archived_projects)
 
 
-def test_workspace_import_rejects_tampered_bundle(monkeypatch) -> None:
+def test_workspace_import_rejects_tampered_bundle(monkeypatch: pytest.MonkeyPatch) -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
     temp_dir.mkdir(exist_ok=True)
     db_path = temp_dir / f"{uuid.uuid4()}.sqlite3"
@@ -682,7 +683,7 @@ def test_workspace_import_rejects_tampered_bundle(monkeypatch) -> None:
         assert workspace_import.json()["error_code"] == "workspace_integrity_checksum_mismatch"
 
 
-def test_workspace_export_and_import_support_signed_bundles(monkeypatch) -> None:
+def test_workspace_export_and_import_support_signed_bundles(monkeypatch: pytest.MonkeyPatch) -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
     temp_dir.mkdir(exist_ok=True)
     db_path = temp_dir / f"{uuid.uuid4()}.sqlite3"
@@ -708,7 +709,7 @@ def test_workspace_export_and_import_support_signed_bundles(monkeypatch) -> None
         assert workspace_import.status_code == 200
 
 
-def test_projects_api_rejects_oversized_request_body(monkeypatch) -> None:
+def test_projects_api_rejects_oversized_request_body(monkeypatch: pytest.MonkeyPatch) -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
     temp_dir.mkdir(exist_ok=True)
     db_path = temp_dir / f"{uuid.uuid4()}.sqlite3"
@@ -732,32 +733,46 @@ def test_projects_api_rejects_oversized_request_body(monkeypatch) -> None:
     get_settings.cache_clear()
 
 
-def test_workspace_routes_use_dedicated_body_limit(monkeypatch) -> None:
-    temp_dir = Path(__file__).resolve().parent / ".tmp"
-    temp_dir.mkdir(exist_ok=True)
-    db_path = temp_dir / f"{uuid.uuid4()}-target.sqlite3"
+def test_workspace_routes_use_dedicated_body_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "workspace.sqlite3"
+    limit = 32_768
 
     monkeypatch.setenv("AB_DB_PATH", str(db_path))
     monkeypatch.setenv("AB_MAX_REQUEST_BODY_BYTES", "1024")
-    monkeypatch.setenv("AB_MAX_WORKSPACE_BODY_BYTES", "32768")
+    monkeypatch.setenv("AB_MAX_WORKSPACE_BODY_BYTES", str(limit))
     get_settings.cache_clear()
 
     repository = ProjectRepository(str(db_path))
-    source_payload = _payload("Workspace limit source")
+    source_payload = _payload("Копия проекта")
     source_payload["project"]["project_description"] = "x" * 6000
     repository.create_project(source_payload)
 
     with TestClient(create_app()) as client:
         workspace_bundle = client.get("/api/v1/workspace/export").json()
-        assert len(json.dumps(workspace_bundle).encode("utf-8")) > 1024
-        validate_response = client.post("/api/v1/workspace/validate", json=workspace_bundle)
+        raw = json.dumps(workspace_bundle, ensure_ascii=False).encode("utf-8")
+        assert 1024 < len(raw) <= limit
+        # Trailing JSON whitespace changes the byte count without changing the backup.
+        at_limit = raw.ljust(limit)
+        headers = {"Content-Type": "application/json"}
+        for endpoint in ("validate", "import"):
+            rejected = client.post(f"/api/v1/workspace/{endpoint}", content=at_limit + b"\n", headers=headers)
+            assert rejected.status_code == 413
+            assert rejected.json()["error_code"] == "request_body_too_large"
+            assert rejected.json()["detail"] == f"Request body exceeds limit of {limit} bytes"
+        assert client.get("/api/v1/projects").json()["total"] == 1
 
-    assert validate_response.status_code == 200
-    assert validate_response.json()["status"] == "valid"
+        validate_response = client.post("/api/v1/workspace/validate", content=at_limit, headers=headers)
+        assert validate_response.status_code == 200
+        assert validate_response.json()["status"] == "valid"
+        assert client.get("/api/v1/projects").json()["total"] == 1
+        imported = client.post("/api/v1/workspace/import", content=at_limit, headers=headers)
+        assert imported.status_code == 200
+        assert imported.json()["imported_projects"] == 1
+        assert client.get("/api/v1/projects").json()["total"] == 2
     get_settings.cache_clear()
 
 
-def test_workspace_import_rejects_signature_mismatch(monkeypatch) -> None:
+def test_workspace_import_rejects_signature_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     import hashlib
     import json
 
@@ -792,7 +807,7 @@ def test_workspace_import_rejects_signature_mismatch(monkeypatch) -> None:
         assert workspace_import.json()["error_code"] == "workspace_signature_mismatch"
 
 
-def test_workspace_validate_rejects_duplicate_project_ids(monkeypatch) -> None:
+def test_workspace_validate_rejects_duplicate_project_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
     temp_dir.mkdir(exist_ok=True)
     db_path = temp_dir / f"{uuid.uuid4()}.sqlite3"

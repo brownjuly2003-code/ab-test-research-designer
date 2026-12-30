@@ -116,6 +116,28 @@ describe("frontend i18n", () => {
     }
   });
 
+  it.each(SUPPORTED_LANGUAGES)("localizes signed and unsigned workspace summaries in %s", async locale => {
+    await i18n.changeLanguage(locale);
+    const prefix = "sidebarPanel.workspaceBackup.";
+    const values = {
+      schema: 3, checksum: "a1b2c3d4e5f6",
+      projects: formatCount(12_345), analysisRuns: "41", exportEvents: "18", revisions: "72"
+    };
+    for (const key of ["exported", "imported"]) {
+      const messages = [key, key + "Signed"].map(name => {
+        const { res, usedLng } = i18n.t(prefix + name, { ...values, returnDetails: true });
+        expect(usedLng).toBe(locale);
+        expect(res).toContain(values.projects);
+        if (key === "imported") {
+          for (const value of Object.values(values)) expect(res).toContain(String(value));
+        }
+        expect(res).not.toContain("{{");
+        return res;
+      });
+      expect(messages[0]).not.toEqual(messages[1]);
+    }
+  });
+
   it.each(SUPPORTED_LANGUAGES)("keeps count labels in %s for every plural category", async locale => {
     await i18n.changeLanguage(locale);
     const keys = countKeys(i18n.getResourceBundle("en", "common"));

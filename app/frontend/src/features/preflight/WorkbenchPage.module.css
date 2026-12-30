@@ -188,7 +188,21 @@
 }
 
 .noticeRegion {
-  min-height: 24px;
+  min-height: 0;
+}
+
+.noticeRegion:not(:has(.errorNotice)) {
+  position: absolute;
+}
+
+.guardrailNotice {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  background: var(--color-warning-light);
+  color: var(--color-text);
+  border-inline-start: 3px solid var(--color-warning);
+  font-size: var(--font-size-sm);
 }
 
 .runSummary,
@@ -214,6 +228,15 @@
   color: var(--color-text-danger);
 }
 
+.portfolioError {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+
 .workbenchGrid {
   display: grid;
   grid-template-columns: minmax(0, 1.65fr) minmax(300px, 0.75fr);
@@ -231,6 +254,24 @@
 }
 
 .evidenceColumn {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.sourcePanel h2, .findingHeader h2, .findingHeader h3, .decisionRecord p {
+  overflow-wrap: anywhere;
+}
+
+.recordedRationale {
+  white-space: pre-wrap;
+}
+
+.sourcePanel h2 {
+  font: 600 var(--font-size-sm) var(--font-mono);
+}
+
+.findingHeader > div {
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
@@ -442,7 +483,6 @@
 .resetAction:focus-visible,
 .overrideForm input:focus-visible,
 .overrideForm textarea:focus-visible,
-.decisionForm input:focus-visible,
 .decisionForm textarea:focus-visible,
 .decisionForm select:focus-visible {
   outline: 3px solid var(--color-primary-ring);
@@ -505,7 +545,6 @@
 
 .overrideForm input,
 .overrideForm textarea,
-.decisionForm input,
 .decisionForm textarea,
 .decisionForm select {
   width: 100%;
@@ -589,6 +628,75 @@
   grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
   border-top: 3px solid var(--color-primary-fg);
+}
+
+.filePicker {
+  display: grid;
+  gap: var(--space-2);
+  margin-block: var(--space-3);
+  font-size: var(--font-size-sm);
+  font-weight: 650;
+}
+
+.filePicker input {
+  width: 100%;
+  min-width: 0;
+}
+
+.checks > div {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: var(--space-1);
+  align-items: center;
+  border-block-start: 1px solid var(--docket-rule);
+  padding-block: var(--space-3);
+}
+
+.checks dd {
+  display: grid;
+  margin: 0;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.checks dd + dd {
+  grid-column: 1 / -1;
+  text-align: start;
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.checks [data-status="fail"] {
+  color: var(--color-text-danger);
+}
+
+.result {
+  display: grid;
+  gap: var(--space-2);
+  padding-block: var(--space-4);
+  border-block-start: 1px solid var(--docket-rule);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.result h3, .result p {
+  margin: 0;
+}
+
+.result p {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.result:is([data-risk="breached"], [data-risk="warning"]) {
+  padding-inline: var(--space-4);
+  border-inline-start: 4px solid var(--color-warning);
+  background: var(--color-warning-light);
+}
+
+.result[data-risk="breached"] {
+  border-inline-start-color: var(--color-danger);
+  background: var(--color-danger-light);
 }
 
 .estimateValue,
@@ -734,7 +842,43 @@
 }
 
 .decisionPanel {
-  border-top: 3px solid var(--color-success);
+  border-top: 3px solid var(--color-primary-fg);
+}
+
+.modelFields {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+}
+
+.modelFields label, .decisionForm label, .decisionForm select {
+  min-width: 0;
+}
+
+.decisionForm .csvRow {
+  min-height: 40px;
+  font: 500 var(--font-size-sm) var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.rowHelp, .designFacts, .actionPanel > p {
+  margin: 0;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+}
+
+.rowHelp {
+  font-size: var(--font-size-sm);
+}
+
+.designFacts {
+  font-weight: 600;
+}
+
+.reviewDownload {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
 }
 
 .decisionForm {

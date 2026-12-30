@@ -627,6 +627,23 @@ test("does not show partial guest demos when a later page is malformed", async (
   expect(offsets[2]).toBeNull();
 });
 
+test("keeps storage paths inside the diagnostics card on narrow RTL screens", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 820 });
+  const diagnostics = page.waitForResponse("**/api/v1/diagnostics");
+  await page.goto("/?admin=1&lang=ar");
+  await page.getByRole("button", { name: "نظام", exact: true }).click();
+  await expect(page.locator("html")).toHaveAttribute("dir", "rtl");
+  const { storage } = await (await diagnostics).json();
+  const location = page.getByText(storage.db_path, { exact: true });
+  await expect(location).toBeVisible();
+  await expect(location).toHaveAttribute("dir", "ltr");
+  const list = page.getByRole("list").filter({ has: location });
+  await expect(list).toContainText("قاعدة البيانات");
+  await expect(list).not.toContainText("ديسيبل");
+  expect(await list.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+});
+
 for (const field of ["enabled", "session_can_write", "storage", "accepted_headers"]) {
   test(`recovers from malformed diagnostics without granting workspace access (${field})`, async ({ page }) => {
     const admin = field === "storage" || field === "accepted_headers";
@@ -744,6 +761,138 @@ test("retries guest diagnostics after Retry-After without reloading the edited w
   const analysis = page.waitForResponse("**/api/v1/analyze");
   await run.click();
   expect((await analysis).ok()).toBe(true);
+});
+
+test("keeps audit rows and CSV downloads in the API session that requested them", async ({ page }) => {
+  const downloads: string[] = [];
+  const requests: Array<[string | undefined, string | null]> = [];
+  page.on("download", file => downloads.push(file.suggestedFilename()));
+  await page.route(/\/api\/v1\/audit(?:\?|$)/, async route => {
+    const request = route.request();
+    const auth = request.headers().authorization;
+    const projectId = new URL(request.url()).searchParams.get("project_id");
+    requests.push([auth, projectId]);
+    const actor = auth ? "new-session-actor" : projectId ? "filtered-actor" : "initial-actor";
+    await route.fulfill({ json: {
+      entries: [{ id: 1, action: "project.update", ts: "2026-03-07T12:00:00Z", project_id: projectId, actor }],
+      total: 1
+    } });
+  });
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/v1/audit/export?*", async route => {
+    await pending;
+    await route.fulfill({
+      contentType: "text/csv",
+      headers: { "Content-Disposition": 'attachment; filename="previous.csv"' },
+      body: "ts,action,project_id,project_name,actor,key_id,request_id,payload_diff,ip_address\n" +
+        "2026-03-07T12:00:00Z,project.update,p-1,Checkout,initial-actor,,,,\n"
+    });
+  }, { times: 1 });
+
+  await page.goto("/?admin=1");
+  const sidebar = page.getByRole("complementary");
+  await sidebar.getByRole("button", { name: "System", exact: true }).click();
+  await expect(sidebar.getByText("initial-actor")).toBeVisible();
+  const filter = sidebar.locator("#audit-project-filter");
+  const [projectId] = await filter.selectOption({ index: 1 });
+  await expect(sidebar.getByText("filtered-actor")).toBeVisible();
+  const download = sidebar.getByRole("button", { name: "Export audit CSV" });
+  const started = page.waitForRequest("**/api/v1/audit/export?*");
+  const previous = page.waitForResponse("**/api/v1/audit/export?*");
+  await download.click();
+  expect(new URL((await started).url()).searchParams.get("project_id")).toBe(projectId);
+  try {
+    await sidebar.locator("#api-session-token").fill("synthetic-replacement");
+    await sidebar.getByRole("button", { name: "Save token", exact: true }).click();
+    await expect(sidebar.getByText("new-session-actor")).toBeVisible();
+    await expect(sidebar.getByText("filtered-actor")).toHaveCount(0);
+    await expect(filter).toHaveValue("");
+    expect(requests.at(-1)).toEqual(["Bearer synthetic-replacement", null]);
+  } finally {
+    release();
+    await (await previous).finished();
+  }
+
+  const current = page.waitForEvent("download");
+  await download.click();
+  const file = await current;
+  expect(file.suggestedFilename()).toBe("audit-log.csv");
+  expect(readFileSync(await file.path(), "utf8")).toMatch(/^ts,action,project_id,/);
+  await sidebar.getByRole("button", { name: "Clear token", exact: true }).click();
+  await expect(sidebar.getByText("initial-actor")).toBeVisible();
+  expect(requests.at(-1)).toEqual([undefined, null]);
+  expect(downloads).toEqual(["audit-log.csv"]);
+});
+
+test("keeps audit retries manual and long audit entries readable across languages", async ({ page }, testInfo) => {
+  await page.clock.install();
+  await page.setViewportSize({ width: 360, height: 800 });
+  let reads = 0;
+  const actor = "integration-" + "a".repeat(48);
+  const project = "Project-" + "p".repeat(48);
+  await page.route("**/api/v1/audit", async route => {
+    if (++reads === 1) {
+      return route.fulfill({ status: 429, headers: { "Retry-After": "60" }, json: { error_code: "rate_limited" } });
+    }
+    if (reads === 2) return route.fulfill({ json: { entries: [], total: 3 } });
+    return route.fulfill({ json: {
+      entries: [{ id: 1, ts: "2026-03-07T12:00:00Z", action: "project.update", project_name: project, actor }],
+      total: 20345
+    } });
+  });
+  await page.goto("/?admin=1");
+  const sidebar = page.getByRole("complementary");
+  const system = sidebar.getByRole("button", { name: "System", exact: true });
+  const card = sidebar.locator(".card").filter({ has: page.locator("#audit-project-filter") });
+  const language = page.getByRole("banner").getByRole("combobox");
+  await system.click();
+  await expect(card).toContainText("Too many requests. Try again at");
+  await sidebar.getByRole("button", { name: "Projects", exact: true }).click();
+  await system.click();
+  await language.selectOption("ru");
+  const refresh = card.getByRole("button", { name: "Обновить журнал" });
+  await expect(refresh).toBeDisabled();
+  await expect(card).toContainText("Повторите попытку в");
+  await page.clock.fastForward(61_000);
+  await expect(refresh).toBeEnabled();
+  expect(reads).toBe(1);
+  await refresh.click();
+  await expect(card).toContainText("Журнал аудита недоступен.");
+  await expect(card).not.toContainText("Повторите попытку в");
+  await expect(card.getByRole("table")).toHaveCount(0);
+  await refresh.click();
+  await expect(card).toContainText("20\u00a0345");
+  for (const lang of ["ru", "de", "fr", "es", "zh", "ar", "en"]) {
+    const { sidebarPanel: { auditLog } } = JSON.parse(readFileSync(new URL(`../../public/locales/${lang}.json`, import.meta.url), "utf8"));
+    await language.selectOption(lang);
+    await expect(card.getByRole("columnheader", { name: auditLog.columns.actor })).toBeVisible();
+    await expect(card.getByRole("button", { name: auditLog.export })).toBeEnabled();
+    await expect(card.getByText(actor, { exact: true })).toBeVisible();
+    await expect(card.getByText(project, { exact: true })).toBeVisible();
+    const actorCell = card.getByRole("cell", { name: actor, exact: true });
+    await expect(actorCell).toHaveCount(1);
+    for (const width of [360, 320, 820, 1440]) {
+      await page.setViewportSize({ width, height: 800 });
+      const outside = await card.evaluate(async node => {
+        await document.fonts.ready;
+        return [...node.querySelectorAll("th, td, button, select")].filter(element => {
+          const rect = element.getBoundingClientRect();
+          return rect.left < -1 || rect.right > document.documentElement.clientWidth + 1 ||
+            element.scrollWidth > element.clientWidth + 1;
+        }).map(element => element.tagName);
+      });
+      expect.soft(outside, `${lang} at ${width}px`).toEqual([]);
+      await actorCell.evaluate(cell => cell.scrollIntoView({ block: "center", behavior: "instant" }));
+      await expect(actorCell).toBeInViewport({ ratio: 1 });
+      if ((lang === "ru" || lang === "ar") && width !== 320) {
+        await page.setViewportSize({ width, height: 1050 });
+        await card.evaluate(node => node.scrollIntoView({ block: "center", behavior: "instant" }));
+        await card.screenshot({ path: testInfo.outputPath(`audit-${lang}-${width}.png`) });
+      }
+    }
+  }
+  expect(reads).toBe(3);
 });
 
 test("updates saved token access through a downgrade, throttling and manual recovery", async ({ page }) => {

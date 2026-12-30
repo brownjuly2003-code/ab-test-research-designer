@@ -145,6 +145,16 @@ Notes:
 - `AB_DB_POOL_SIZE` controls the psycopg connection pool; increase it for multi-worker deploys
 - `AB_DB_PATH`, `AB_SQLITE_BUSY_TIMEOUT_MS`, `AB_SQLITE_JOURNAL_MODE`, and `AB_SQLITE_SYNCHRONOUS` still apply only to SQLite
 
+PostgreSQL migration 19 creates the `idx_webhook_deliveries_ready` index
+at startup. If the delivery history is large, schedule the first restart
+for a quiet period. PostgreSQL pauses writes to `webhook_deliveries`
+while it builds the index. [Back up before upgrading](/ab-test-research-designer/guides/production/#schema-and-migrations).
+
+Migration 20 removes scheduled retries and worker leases from interrupted
+manual webhook tests. If an older release queued any of these tests, stop
+the old workers before upgrading to prevent a replay during the rollout.
+Replicas that expect schema 19 return HTTP 503 from `/readyz` after the upgrade.
+
 To move saved projects from SQLite to PostgreSQL, follow
 [Workspace backup and restore](#workspace-backup-and-restore). Export from the
 SQLite instance first, then start the backend against an empty PostgreSQL
@@ -269,9 +279,10 @@ On a slow machine, allow more time for the full Playwright run.
 npm --prefix app/frontend run test:e2e -- --timeout-seconds 3600
 ```
 
-The runner gives the Playwright process 20 minutes by default. Pass a positive
-number of seconds to `--timeout-seconds` to override that deadline. Playwright
-allows 45 seconds per test.
+The runner gives the full Playwright process 35 minutes by default. The timer
+starts after the build and backend startup. Pass a positive number of seconds
+to `--timeout-seconds` to change the limit for the whole run. Each test still
+has its own default timeout of 45 seconds.
 
 Signed workspace backup check:
 
@@ -293,15 +304,70 @@ name for each backup.
 curl --fail --output workspace-backup.json http://127.0.0.1:8008/api/v1/workspace/export
 ```
 
+If export returns HTTP 409, keep the source database and your last verified
+backup. Add `--dump-header -` to the command above to see `X-Error-Code`.
+`workspace_export_incompatible` means a saved project or its history does
+not match the current backup format. `workspace_project_unknown_analysis_run`
+and `workspace_export_unknown_analysis_run` mean a project or export event
+refers to a missing analysis or one from a different project. Investigate
+on a copy of the database. After correcting the records, export a new file
+and validate it before you import it.
+
+Check numeric fields in projects, revisions and saved analyses if you see
+`workspace_export_incompatible` or the verification tool reports a non-finite
+number. Values such as `NaN`, `Infinity` and `1e309` cannot be restored as
+finite numbers. During validation or import, HTTP 422 identifies the affected
+record in `detail[].loc`. Recover its value from a known good source and
+export a fresh backup. Do not replace the number with zero or edit a signed file.
+
 On the destination instance, validate the original JSON file without editing
 or reformatting it. For signed backups, configure the same
-`AB_WORKSPACE_SIGNING_KEY` on both instances.
+`AB_WORKSPACE_SIGNING_KEY` on both instances. A destination with this key
+requires a valid signature for every backup, including version 1.
 
 ```bash
 curl --fail http://127.0.0.1:8008/api/v1/workspace/validate \
   -H "Content-Type: application/json" \
   --data-binary @workspace-backup.json
 ```
+
+If curl reports HTTP 400, repeat the validation command with `--dump-header -`
+and read `X-Error-Code`. The following errors stop the import before any
+projects or history are written.
+
+- `workspace_invalid_record` means the server could not read a record or
+  serialize it for the integrity check. Check the file encoding, JSON nesting
+  and integer lengths. Keep the original file and source database. Validate
+  a fresh export or a previously verified backup on the destination.
+- `workspace_project_version_invalid` means a project's `payload_schema_version`
+  is outside the destination's integer range. SQLite stores signed 64-bit
+  integers in this column and PostgreSQL stores signed 32-bit integers.
+  A successful SQLite restore can therefore fail validation on PostgreSQL.
+  Keep the file unchanged and validate it on a compatible destination or
+  choose another verified backup.
+- For `workspace_integrity_checksum_mismatch`, retry validation on the
+  current server with the original file. Some version 3 exports included
+  default experiment settings in the checksum but omitted them from the
+  file. The server checks those earlier defaults automatically. If validation
+  still fails, use another verified backup or export a fresh copy from the
+  source.
+- For `workspace_signature_required`, export a signed copy from the source
+  instance.
+- For `workspace_signature_mismatch`, check that the keys match and use the
+  original file.
+
+For HTTP 422, check the field path in `detail[].loc`. The backup version
+(`schema_version`), each project's `payload_schema_version` and the four
+totals in `integrity.counts` must represent exact integers. Validation
+rejects Booleans, fractions and numbers that would change during JSON
+decoding. For example, `1.0000000000000001` cannot stand in for `1`.
+In text values a sign must precede the digits and a single underscore
+may separate two digits. The server rejects `"0-1"` and `"0__3"`.
+Use a fresh export from the source or a previously verified backup.
+
+Older files can store versions and counts as text, such as `"1"` or `"2.0"`.
+The browser compares the version with the server's validation result and
+submits the original file. Leave the version and signature unchanged.
 
 Check for `status: valid` and compare `counts` with the source backup. For a
 signed backup, also check `signature_verified: true`. Import once after these
@@ -321,9 +387,12 @@ curl --fail http://127.0.0.1:8008/api/v1/workspace/import ^
   --data-binary @workspace-backup.json
 ```
 
-Compare the returned `imported_*` counts with the validated counts, then open
-a restored project and check its history. The backup contains the following
-records and integrity fields.
+Compare the returned `imported_*` counts with the validated counts. Import
+creates one initial revision for each project without history, so add one
+to the expected revision count for each such project. Open a restored
+project and check its history.
+
+The backup contains the following records and integrity fields.
 
 - saved projects
 - analysis run history
@@ -346,14 +415,64 @@ database under `archive/verify-workspace-backup/`. Allow enough temporary disk
 space for a copy of the source. A missing file or a database without the
 workspace schema fails verification.
 
+If the script reports invalid JSON, invalid UTF-8, binary data in a text
+field or a broken link to an analysis, keep the source database and your
+last verified backup. Inspect the project and its history on a copy of the
+database. SQLite can store binary values (`BLOB`) in a `TEXT` column.
+Export stops even if those bytes decode as UTF-8. Recover the original text
+from a trusted copy and run the check again.
+
+If the script reports `projects.payload_schema_version`, inspect that column
+on a copy of the source database. Older databases may store a version as
+text. The script restores `"2.0"` as the integer `2` and keeps the original
+text in the backup. If a version cannot be restored exactly, the script
+leaves the previous backup in place. Recover the original integer from a
+trusted copy and repeat the check.
+
+If the script reports that a field requires a JSON object, check the
+corresponding SQLite column on a copy of the database.
+
+| Backup field | SQLite column |
+| --- | --- |
+| `projects.payload` | `projects.payload_json` |
+| `analysis_runs.analysis` | `analysis_runs.analysis_json` |
+| `project_revisions.payload` | `project_revisions.payload_json` |
+
+A string, array or `null` can be valid JSON but cannot serve as a design or
+analysis. Verification also stops if an integer has too many digits or the
+JSON is too deeply nested to read or write. A record may load on its own
+but exceed the nesting limit when the tool calculates the checksum for the
+whole backup. In each case the script exits with code 1 and leaves the
+previous backup intact. Recover the affected record from a trusted copy
+and repeat the check.
+
+Check `api_schema_valid` in the result. If it is `false`, the local SQLite
+restore succeeded, but the app and API cannot import this file. Older projects
+can lack required fields. Keep the source database. The script still saves
+the JSON file, prints a warning to standard error and exits with code 0.
+
+If `api_schema_valid` is `true`, the JSON matches the current import schema.
+Run `/api/v1/workspace/validate` on the destination before importing. The
+server checks permissions, request size and integrity with its own settings.
+
 Set `AB_WORKSPACE_SIGNING_KEY` before running the command to exercise signature
 verification. Check for `signature_verified: true` in the result. To rehearse
 with sample data, use `--fixture` and omit `--db-path`.
 
-Use `--output` to choose a JSON destination. The script restores the candidate
-file and checks the record counts before replacing an existing backup. A failed
-restore leaves the previous file intact. The script rejects the source database
-and its `-wal`, `-shm` and `-journal` files as destinations.
+To choose a file, pass a path such as `--output backups/workspace.json`.
+If you omit `--output`, look for `workspace-backup.json` in the `artifacts`
+directory printed on success. If a script supplies an empty value for
+`--output`, the command exits with code 2 before creating a backup.
+
+The script restores the candidate file and checks the record counts before
+replacing an existing backup. A failed restore leaves the previous file intact.
+If the command cannot inspect or replace the file, it exits with code 1.
+Close any program using the file, check the file and directory permissions
+and try again.
+
+The script protects the source database and its `-wal`, `-shm` and
+`-journal` files. It also checks the SQLite file header to avoid overwriting
+another database or its journal files, even when you use `--fixture`.
 
 ## Browser draft recovery
 
@@ -392,6 +511,10 @@ reopens the current URL without checking the wizard draft.
    compatible release. Changing `schema_version` by hand can lose fields.
 4. Check the restored inputs before you save the project. For revisions,
    analyses and export history, use a [workspace backup](#workspace-backup-and-restore).
+
+If **Import draft JSON** reports an encoding error, choose a copy saved in
+UTF-8. If it reports invalid JSON, check that the file is complete. In both
+cases, the wizard keeps the open draft and its autosaved copy.
 
 If the warning says the stored JSON was invalid, the wizard has already
 removed the unreadable entry. Import a previously exported draft or recover
@@ -448,12 +571,25 @@ Checks:
 
 ## Common failure modes
 
-Readiness returns `503`:
+When `GET /readyz` returns `503`, find the failed entry in `checks` and read its `detail`.
 
-- check SQLite path and write access
-- check schema version and journal mode in `GET /readyz`
-- if `AB_SERVE_FRONTEND_DIST=true`, ensure `app/frontend/dist/index.html` exists
-- inspect `GET /api/v1/diagnostics` for frontend/LLM/storage details
+- For `postgres_write_probe`, verify that the application connects to a writable instance.
+  Check `SHOW transaction_read_only` as the application role and its `INSERT` and `UPDATE`
+  privileges on `projects`. See [the scope of the probe](/ab-test-research-designer/guides/production/#health-and-readiness).
+- For `sqlite_write_probe`, check write access to the database file and its directory.
+  Compare `sqlite_journal_mode` with `AB_SQLITE_JOURNAL_MODE`.
+- For a schema mismatch, compare the applied and expected versions before running migrations.
+- For `frontend_dist` with `AB_SERVE_FRONTEND_DIST=true`, check the configured build directory
+  for `index.html`.
+
+Once the failing check recovers, confirm that `/readyz` returns `200`. The **System** tab can
+still load diagnostics during a write outage. For PostgreSQL, `storage.synchronous` in
+`GET /api/v1/diagnostics` gives the default transaction isolation level. The diagnostic
+snapshot itself uses `REPEATABLE READ`. SQLite reports its `synchronous` pragma in that field.
+
+`storage.db_size_bytes` gives the database size on both backends. Only SQLite measures
+`storage.disk_free_bytes`. A value of `0` means the volume is full. PostgreSQL and read-only
+API sessions return `null`. Check the database host or provider for PostgreSQL disk capacity.
 
 Frontend loads but backend requests fail:
 
@@ -467,8 +603,16 @@ Frontend loads but backend requests fail:
 
 Workspace import fails:
 
+- if you see **Import could not be confirmed**, check the project list and
+  history before trying again. The server may have saved the projects even
+  if the browser lost the response. Each successful import creates new copies.
+- if the browser reports a UTF-8 encoding error or invalid JSON, the file
+  never reached the server. Choose another export or create a fresh backup
+  on the source instance. Keep the original file for diagnosis.
 - validate JSON shape against `docs/API.md`
-- if the payload is legitimately large, confirm `AB_MAX_WORKSPACE_BODY_BYTES` is high enough for the target runtime
+- for HTTP 413, compare the file size in bytes with `AB_MAX_WORKSPACE_BODY_BYTES`
+  on the destination. The limit includes whitespace and any leading UTF-8
+  byte order mark. Ask the administrator to review the limit before retrying.
 - ensure referenced analysis runs and projects are consistent
 - ensure the integrity checksum still matches and that the bundle was not edited after export
 - if the runtime has `AB_WORKSPACE_SIGNING_KEY`, ensure the bundle still contains a valid `signature_hmac_sha256`
@@ -543,9 +687,68 @@ Common checks:
 - confirm the subscription uses `https://...`; plain HTTP is rejected outside `AB_ENV=local` localhost targets
 - verify the subscription is still `enabled`
 - inspect the delivery history for `response_code`, `attempt_count`, and `error_message`
-- if a delivery is stuck in `retrying`, wait for the next in-process backoff window before retrying manually
+- if a delivery is `retrying`, check `next_attempt_at` before sending a manual test, which creates a separate event
 - generic consumers must verify `X-AB-Signature` with the stored shared secret; Slack subscriptions do not include that header
-- repeated terminal failures move the delivery into the DB-backed dead-letter history with `status=failed`
+- review deliveries with `status=failed` in the database-backed delivery history
+
+The history shows the 50 most recent deliveries by default. After a manual
+test, match the returned `delivery_id` to the `id` in the history. Deliveries
+with no recorded attempt appear last. To inspect pending deliveries, request
+`/api/v1/webhooks/{webhook_id}/deliveries?status=pending`. The `total` field
+counts matching history entries, including those without a schedule. For the
+queue depth across subscriptions, add `webhooks.pending` and `webhooks.retrying`
+from `GET /api/v1/diagnostics`.
+
+A manual test (`webhook.test`) runs once in the HTTP request. An interrupted
+test can still appear as `pending` or `retrying` in older history. When
+`next_attempt_at` is `null`, the worker has no send scheduled for that row.
+SQLite clears stale schedules at startup and PostgreSQL clears them in
+migration 20. Both preserve the recorded status, attempt count and response.
+Check the receiver's log for the same `event_id` before testing again.
+
+The background worker claims one event at a time. Each claim has its own
+60-second lease. While one worker waits for a response, another can take
+the next available event. PostgreSQL workers skip rows locked by another
+transaction. If a worker stops before recording a result, its event
+becomes available again when the lease expires. Unclaimed events remain
+available throughout a restart.
+
+The worker records the HTTP status and schedules any retry as soon as it
+receives the response headers. A slow or interrupted response body does
+not change that decision. History can show the status while `response_body`
+is still `null`. If a retry finishes first, its response takes precedence
+over any late text from the previous attempt.
+
+Background deliveries and manual tests allow 10 seconds to read the
+response body after recording the status. Small chunks do not restart
+the timer, even for compressed responses. At the deadline, the client
+closes the stream and saves any text it has read with the marker
+`…[incomplete response]`. A 2xx status still means the event was delivered.
+
+| Receiver response | Background delivery | Manual test |
+| --- | --- | --- |
+| HTTP 2xx | `delivered` | `delivered` |
+| HTTP 3xx or 4xx | `failed` | `failed` |
+| HTTP 5xx or connection lost before headers | `retrying` until the fifth attempt, then `failed` | `failed` |
+
+If a receiver sends a number outside the HTTP status range of 100–599,
+the test and history APIs return `null` for `response_code`. Check
+`error_message` in the history for the original value, such as `HTTP 600`.
+Codes above 599 follow the same retry schedule as 5xx responses.
+
+Delivery history keeps up to 2,048 characters of `response_body`, including
+any marker for an incomplete or truncated response. Binary NUL bytes and
+invalid UTF-8 appear as the Unicode replacement character (U+FFFD).
+
+The receiver may accept a request before the connection drops or the worker
+stops. If the worker did not save the result, another worker can send the
+same event again. `attempt_count` counts recorded outcomes, so two requests
+can appear as a single attempt in history. Generic receivers should use
+`event_id` to deduplicate retries. Once the worker saves a 2xx status,
+restarting it will not replay the event, even if the response body is missing.
+
+If a saved target has an invalid host or port, that delivery fails without
+a retry. Correct `target_url` and send a manual test to verify the new address.
 
 Create a test subscription or re-run a probe:
 

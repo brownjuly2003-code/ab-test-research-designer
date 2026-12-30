@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from app.backend.app.evidence._common import load_ijson_object
 from app.backend.app.evidence.abx import verify_logical_bundle
+from app.backend.app.evidence.binary_aggregate import EXPECTED_SOURCE_SCHEMA
 from app.backend.app.evidence.decision_statement import parse_decision_artifact
 from app.backend.app.evidence.decisions import HumanVerdict
+from app.backend.app.evidence.modelled import MODELLED_REVISIONS
 from app.backend.app.evidence.run_abx import materialize_completed_run_logical_abx
 from app.backend.app.evidence.runs import CompletedEvidenceRun
 
@@ -19,6 +21,17 @@ class _Model(BaseModel):
 class PersistedBundleView(_Model):
     bundle_id: str
     verdicts: dict[str, str]
+    additional_checks: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    coverage: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+    @classmethod
+    def from_verification(cls, result: dict[str, Any]) -> PersistedBundleView:
+        return cls(
+            bundle_id=result["bundle_id"],
+            verdicts=result["verdicts"],
+            additional_checks=result["additional_checks"],
+            coverage=result["coverage"],
+        )
 
 
 class PersistedRunSummary(_Model):
@@ -40,6 +53,7 @@ class PersistedRunPortfolio(_Model):
 class PersistedRunView(_Model):
     run_id: str
     protocol_revision_id: str
+    fixed_modelled_example: bool = False
     kind: str
     status: str
     started_at: str
@@ -56,12 +70,35 @@ class PersistedRunView(_Model):
     bundle: PersistedBundleView
 
 
+class ModelledRunRequest(_Model):
+    example: Literal["synthetic", "synthetic-guardrails"]
+    unit: Literal["assigned_users", "orders", "revenue", "unknown"]
+    csv_row: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
+
+    def aggregate_csv(self) -> str:
+        if self.unit != "assigned_users":
+            raise ValueError("Count unique assigned users and count each converted user once per metric.")
+        columns = [name for name, _ in EXPECTED_SOURCE_SCHEMA]
+        if self.example == "synthetic-guardrails":
+            columns.extend([
+                "refund_control_conversions", "refund_treatment_conversions",
+                "support_contact_control_conversions", "support_contact_treatment_conversions",
+            ])
+        values = [part.strip(" \t") for part in self.csv_row.split(",")]
+        if len(values) != len(columns) or any(
+            not value.isascii() or not value.isdecimal() or len(value) > 15 for value in values
+        ):
+            raise ValueError(f"Enter one row of {len(columns)} non-negative counts, up to 15 digits each.")
+        return ",".join(columns) + "\n" + ",".join(str(int(value)) for value in values) + "\n"
+
+
 class PersistedDecisionRequest(_Model):
     verdict: HumanVerdict
     rationale: Annotated[
         str,
         StringConstraints(strip_whitespace=True, min_length=20, max_length=2000),
     ]
+    idempotency_key: Annotated[str, StringConstraints(pattern="^[0-9a-f]{32}$")] | None = None
 
 
 class PersistedOverrideRequest(_Model):
@@ -77,10 +114,7 @@ def _bundle_view(run: CompletedEvidenceRun) -> PersistedBundleView:
         logical.manifest_payload,
         tuple((member.path, member.payload) for member in logical.members[1:]),
     )
-    return PersistedBundleView(
-        bundle_id=logical.bundle_id,
-        verdicts=cast(dict[str, str], verification["verdicts"]),
-    )
+    return PersistedBundleView.from_verification(verification)
 
 
 def summarize_persisted_run(run: CompletedEvidenceRun) -> PersistedRunSummary:
@@ -124,6 +158,7 @@ def view_persisted_run(run: CompletedEvidenceRun) -> PersistedRunView:
     return PersistedRunView(
         run_id=run.run_id,
         protocol_revision_id=run.protocol_revision_id,
+        fixed_modelled_example=run.protocol_revision_id in MODELLED_REVISIONS.values(),
         kind=run.kind,
         status=run.status,
         started_at=run.started_at,
@@ -142,6 +177,8 @@ def view_persisted_run(run: CompletedEvidenceRun) -> PersistedRunView:
 
 
 __all__ = [
+    "ModelledRunRequest",
+    "PersistedBundleView",
     "PersistedDecisionRequest",
     "PersistedOverrideRequest",
     "PersistedRunPortfolio",

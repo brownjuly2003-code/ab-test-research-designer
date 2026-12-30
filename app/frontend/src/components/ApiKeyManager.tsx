@@ -2,14 +2,15 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { useTranslation } from "react-i18next";
 
 import "../i18n";
+import { useRetryMessage } from "../hooks/useRetryMessage";
 import {
   createApiKeyRequest,
   deleteApiKeyRequest,
   listApiKeysRequest,
   revokeApiKeyRequest,
-  type ApiKeyCreateResponse,
   type ApiKeyRecord
 } from "../lib/api";
+import { ApiConnectionError, ApiFallbackError, ApiHttpError, retryAfterDeadline } from "../lib/api/client";
 import { formatLocalizedTimestamp } from "../lib/formatDate";
 import InlineConfirmButton from "./InlineConfirmButton";
 
@@ -21,11 +22,25 @@ function formatTimestamp(value: string | null | undefined, emptyLabel: string): 
   return formatLocalizedTimestamp(value);
 }
 
+function keyFailure(action: "load" | "create" | "revoke" | "delete", error: unknown) {
+  const httpError = error instanceof ApiHttpError ? error : null;
+  const status = httpError?.status ?? 0;
+  // A write can commit before an audit failure, gateway timeout or lost response.
+  const unconfirmed = action !== "load" && (
+    error instanceof SyntaxError || error instanceof ApiConnectionError || status === 408 || status >= 500
+  );
+  return { action, unconfirmed, error: httpError, retry: retryAfterDeadline(error) };
+}
+
+type KeyFailure = ReturnType<typeof keyFailure>;
+
 export default function ApiKeyManager() {
   const { t } = useTranslation();
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<Error | string>("");
+  const [listFailure, setListFailure] = useState<KeyFailure | null>(null);
+  const [changeFailure, setChangeFailure] = useState<KeyFailure | null>(null);
+  const [checkCreationAfter, setCheckCreationAfter] = useState<number | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [actionKeyId, setActionKeyId] = useState<string | null>(null);
@@ -33,8 +48,13 @@ export default function ApiKeyManager() {
   const [scope, setScope] = useState<"read" | "write">("read");
   const [rateLimitRequests, setRateLimitRequests] = useState("");
   const [rateLimitWindowSeconds, setRateLimitWindowSeconds] = useState("");
-  const [latestCreated, setLatestCreated] = useState<ApiKeyCreateResponse | null>(null);
-  const [copyStatus, setCopyStatus] = useState("");
+  const [secret, setSecret] = useState<{ id: string; value: string; copyStatus: string } | null>(null);
+  const latestCopy = useRef(0);
+  const listRetry = listFailure?.retry ?? null;
+  const changeRetry = changeFailure?.retry ?? null;
+  const wait = useRetryMessage((listRetry?.at ?? 0) > (changeRetry?.at ?? 0) ? listRetry : changeRetry);
+  const busy = creating || actionKeyId !== null || !!wait;
+  const canSubmit = !busy && !!name.trim() && checkCreationAfter === null;
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const openButtonRef = useRef<HTMLButtonElement | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
@@ -45,15 +65,20 @@ export default function ApiKeyManager() {
     if (!mounted.current) return;
     const request = ++latestLoad.current;
     setLoading(true);
-    setError("");
+    setListFailure(null);
     try {
       const response = await listApiKeysRequest();
       if (request === latestLoad.current) {
-        setKeys(Array.isArray(response.keys) ? response.keys : []);
+        setKeys(response.keys);
+        // Only a read started after the uncertain write can settle it, even when another key changes.
+        setCheckCreationAfter(previous => previous !== null && request > previous ? null : previous);
+        setSecret(current => current && response.keys.some(key => key.id === current.id && !key.revoked_at)
+          ? current : null);
+        return true;
       }
     } catch (loadError) {
       if (request === latestLoad.current) {
-        setError(loadError instanceof Error ? loadError : "apiKeys.status.loadFailed");
+        setListFailure(keyFailure("load", loadError));
       }
     } finally {
       if (request === latestLoad.current) setLoading(false);
@@ -123,12 +148,12 @@ export default function ApiKeyManager() {
 
   async function onCreateSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!canSubmit) return;
     setCreating(true);
-    setError("");
-    setCopyStatus("");
+    setChangeFailure(null);
 
     try {
-      const created = await createApiKeyRequest({
+      const { plaintext_key, ...created } = await createApiKeyRequest({
         name: name.trim(),
         scope,
         rate_limit_requests: rateLimitRequests.trim() ? Number(rateLimitRequests) : undefined,
@@ -136,15 +161,20 @@ export default function ApiKeyManager() {
           ? Number(rateLimitWindowSeconds)
           : undefined
       });
-      setLatestCreated(created);
+      // Keep the confirmed change if the following list refresh fails. Never cache the secret in the list.
+      setKeys(current => [created, ...current.filter(key => key.id !== created.id)]);
+      setSecret({ id: created.id, value: plaintext_key, copyStatus: "" });
       setCreateOpen(false);
       setName("");
       setScope("read");
       setRateLimitRequests("");
       setRateLimitWindowSeconds("");
-      await loadKeys();
+      // Let the dialog restore focus to its opener as soon as creation is confirmed.
+      void loadKeys();
     } catch (createError) {
-      setError(createError instanceof Error ? createError : "apiKeys.status.createFailed");
+      const failure = keyFailure("create", createError);
+      if (failure.unconfirmed) setCheckCreationAfter(latestLoad.current);
+      setChangeFailure(failure);
     } finally {
       setCreating(false);
     }
@@ -153,11 +183,13 @@ export default function ApiKeyManager() {
   async function onRevoke(apiKeyId: string) {
     try {
       setActionKeyId(apiKeyId);
-      setError("");
-      await revokeApiKeyRequest(apiKeyId);
+      setChangeFailure(null);
+      const revoked = await revokeApiKeyRequest(apiKeyId);
+      setSecret(current => current?.id === apiKeyId ? null : current);
+      setKeys(current => current.map(key => key.id === apiKeyId ? revoked : key));
       await loadKeys();
     } catch (revokeError) {
-      setError(revokeError instanceof Error ? revokeError : "apiKeys.status.revokeFailed");
+      setChangeFailure(keyFailure("revoke", revokeError));
     } finally {
       setActionKeyId(null);
     }
@@ -166,31 +198,67 @@ export default function ApiKeyManager() {
   async function onDelete(apiKeyId: string) {
     try {
       setActionKeyId(apiKeyId);
-      setError("");
+      setChangeFailure(null);
       await deleteApiKeyRequest(apiKeyId);
+      setKeys(current => current.filter(key => key.id !== apiKeyId));
       await loadKeys();
     } catch (deleteError) {
-      setError(deleteError instanceof Error ? deleteError : "apiKeys.status.deleteFailed");
+      setChangeFailure(keyFailure("delete", deleteError));
     } finally {
       setActionKeyId(null);
     }
   }
 
   async function copyPlaintextKey() {
-    if (!latestCreated?.plaintext_key || !navigator.clipboard?.writeText) {
-      setCopyStatus(t("apiKeys.status.clipboardUnavailable"));
-      return;
+    if (!secret) return;
+    const request = ++latestCopy.current;
+    let copyStatus = "apiKeys.status.clipboardUnavailable";
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(secret.value);
+        copyStatus = "apiKeys.status.copied";
+      } catch {
+        copyStatus = "apiKeys.status.copyFailed";
+      }
     }
-
-    try {
-      await navigator.clipboard.writeText(latestCreated.plaintext_key);
-      setCopyStatus(t("apiKeys.status.copied"));
-    } catch {
-      setCopyStatus(t("apiKeys.status.copyFailed"));
+    if (request === latestCopy.current) {
+      setSecret(current => current?.id === secret.id ? { ...current, copyStatus } : current);
     }
   }
 
-  const errorMessage = error instanceof Error ? error.message : error ? t(error) : "";
+  function failureMessage({ action, error }: KeyFailure) {
+    const fallback = t(`apiKeys.status.${action}Failed`);
+    return error instanceof ApiFallbackError ? error.formatMessage(fallback) : error?.message || fallback;
+  }
+
+  async function refreshList() {
+    setCreateOpen(false);
+    if (await loadKeys()) {
+      setChangeFailure(current => current === changeFailure && current?.unconfirmed ? null : current);
+    }
+  }
+
+  const changeInDialog = createOpen && (changeFailure?.action === "create" || checkCreationAfter !== null);
+  const needsCheck = checkCreationAfter !== null || changeFailure?.unconfirmed;
+  const changeNotice = (
+    <>
+      {changeFailure && !changeFailure.unconfirmed && (
+        <div className="status" role="alert">{failureMessage(changeFailure)}</div>
+      )}
+      {needsCheck && (
+        <div className="status" role="alert">
+          {t("apiKeys.status.unconfirmed")}
+          {checkCreationAfter !== null && <> {t("apiKeys.status.lostSecret")}</>}
+        </div>
+      )}
+    </>
+  );
+  const waitNotice = wait && <div className="status" role="status">{wait}</div>;
+  const refreshButton = (listFailure || needsCheck) && (
+    <button type="button" className="btn secondary" disabled={busy || loading} onClick={() => void refreshList()}>
+      {t("apiKeys.actions.refreshList")}
+    </button>
+  );
   const notUsedYet = t("apiKeys.labels.notUsedYet");
 
   return (
@@ -205,12 +273,16 @@ export default function ApiKeyManager() {
             ref={openButtonRef}
             className="btn secondary"
             type="button"
+            disabled={busy}
             onClick={() => setCreateOpen(true)}
           >
             {t("apiKeys.actions.createNew")}
           </button>
         </div>
-        {errorMessage ? <div className="status">{errorMessage}</div> : null}
+        {listFailure && <div className="status" role="status">{failureMessage(listFailure)}</div>}
+        {!changeInDialog && changeNotice}
+        {!createOpen && waitNotice}
+        {!createOpen && refreshButton}
         {loading ? (
           <p className="muted">{t("apiKeys.loading")}</p>
         ) : keys.length > 0 ? (
@@ -273,7 +345,7 @@ export default function ApiKeyManager() {
                     <button
                       className="btn ghost"
                       type="button"
-                      disabled={actionKeyId === key.id}
+                      disabled={busy}
                       onClick={() => void onRevoke(key.id)}
                     >
                       {actionKeyId === key.id
@@ -287,7 +359,7 @@ export default function ApiKeyManager() {
                           ? t("apiKeys.actions.deleting")
                           : t("apiKeys.actions.delete")
                       }
-                      disabled={actionKeyId === key.id}
+                      disabled={busy}
                       onConfirm={() => void onDelete(key.id)}
                     />
                   )}
@@ -295,14 +367,17 @@ export default function ApiKeyManager() {
               </div>
             ))}
           </div>
-        ) : (
+        ) : !listFailure && !changeFailure ? (
           <p className="muted">{t("apiKeys.empty")}</p>
-        )}
+        ) : null}
       </div>
 
-      {latestCreated ? (
+      {secret ? (
         <div className="card">
           <h3>{t("apiKeys.plaintext.title")}</h3>
+          <p style={{ overflowWrap: "anywhere" }}>
+            <strong>{t("apiKeys.labels.id")}:</strong> <bdi>{secret.id}</bdi>
+          </p>
           <p className="muted">{t("apiKeys.plaintext.warning")}</p>
           <div
             style={{
@@ -314,13 +389,13 @@ export default function ApiKeyManager() {
               gap: 12
             }}
           >
-            <code style={{ wordBreak: "break-all" }}>{latestCreated.plaintext_key}</code>
+            <code style={{ wordBreak: "break-all" }}>{secret.value}</code>
             <div className="actions">
               <button className="btn secondary" type="button" onClick={() => void copyPlaintextKey()}>
                 {t("apiKeys.actions.copyKey")}
               </button>
             </div>
-            {copyStatus ? <div className="status">{copyStatus}</div> : null}
+            {secret.copyStatus ? <div className="status" role="status">{t(secret.copyStatus)}</div> : null}
           </div>
         </div>
       ) : null}
@@ -337,7 +412,8 @@ export default function ApiKeyManager() {
             display: "grid",
             placeItems: "center",
             padding: 24,
-            zIndex: 30
+            // The modal owns input above the sticky header and notification stack.
+            zIndex: 1002
           }}
         >
           <div
@@ -406,8 +482,11 @@ export default function ApiKeyManager() {
                   placeholder={t("apiKeys.placeholders.rateLimitDefault")}
                 />
               </div>
+              {changeInDialog && changeNotice}
+              {waitNotice}
               <div className="actions">
-                <button className="btn secondary" type="submit" disabled={creating || name.trim().length === 0}>
+                {refreshButton}
+                <button className="btn secondary" type="submit" disabled={!canSubmit}>
                   {creating ? t("apiKeys.actions.creating") : t("apiKeys.actions.createKey")}
                 </button>
               </div>

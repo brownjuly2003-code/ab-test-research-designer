@@ -10,16 +10,23 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkstemp
+from typing import Any
+
+from pydantic import ValidationError
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from app.backend.app.config import get_settings
+from app.backend.app.config import Settings, get_settings
+from app.backend.app.errors import ApiError
 from app.backend.app.repository import ProjectRepository
+from app.backend.app.schemas.api import WorkspaceBundle
+
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
 
-def build_repository(db_path: Path, settings) -> ProjectRepository:
+def build_repository(db_path: Path, settings: Settings) -> ProjectRepository:
     return ProjectRepository(
         str(db_path),
         busy_timeout_ms=settings.sqlite_busy_timeout_ms,
@@ -31,8 +38,10 @@ def build_repository(db_path: Path, settings) -> ProjectRepository:
 
 def check_output_path(output_path: Path, source_db: Path) -> None:
     resolved_output = output_path.resolve()
+    if resolved_output.is_dir():
+        raise SystemExit(f"Workspace backup verification failed: expected an output file, got a directory: {output_path}")
     for database_path in {source_db.absolute(), source_db.resolve()}:
-        for suffix in ("", "-wal", "-shm", "-journal"):
+        for suffix in ("", *SQLITE_SIDECARS):
             protected_path = database_path.with_name(database_path.name + suffix)
             if resolved_output == protected_path.resolve() or (
                 resolved_output.exists() and protected_path.exists() and resolved_output.samefile(protected_path)
@@ -42,8 +51,29 @@ def check_output_path(output_path: Path, source_db: Path) -> None:
                     f"or one of its SQLite sidecars: {output_path}"
                 )
 
+    # The destination can belong to a different workspace, even during a fixture run.
+    candidates = [resolved_output]
+    for suffix in SQLITE_SIDECARS:
+        if resolved_output.name.lower().endswith(suffix):
+            candidates.insert(0, resolved_output.parent / resolved_output.name[:-len(suffix)])
+    for candidate in candidates:
+        if candidate.is_file():
+            try:
+                with candidate.open("rb") as stream:
+                    header = stream.read(16)
+            except OSError as exc:
+                raise SystemExit(
+                    f"Workspace backup verification failed: cannot inspect {candidate}: {exc.strerror}. "
+                    "Close any program using the file and check read permissions."
+                ) from None
+            if header == b"SQLite format 3\x00":
+                raise SystemExit(
+                    "Workspace backup verification failed: output path refers to a SQLite database "
+                    f"or one of its sidecars: {output_path}"
+                )
 
-def export_existing_workspace(source_db: Path, settings) -> dict:
+
+def export_existing_workspace(source_db: Path, settings: Settings) -> dict[str, Any]:
     # The repository initializes and migrates its database on open.
     with TemporaryDirectory(prefix="verify-workspace-backup-") as temporary_dir:
         snapshot_path = Path(temporary_dir) / "source.sqlite3"
@@ -67,7 +97,16 @@ def export_existing_workspace(source_db: Path, settings) -> dict:
                 f"at {source_db}: {exc}"
             ) from exc
 
-        return build_repository(snapshot_path, settings).export_workspace()
+        try:
+            bundle: dict[str, Any] = build_repository(snapshot_path, settings).export_workspace()
+        except UnicodeDecodeError:
+            raise SystemExit(
+                "Workspace backup verification failed: a saved project or its history contains invalid UTF-8. "
+                "Keep the source database and inspect a copy."
+            ) from None
+        except ApiError as exc:
+            raise SystemExit(f"Workspace backup verification failed: {exc.detail}") from None
+        return bundle
 
 
 def seed_fixture(repository: ProjectRepository) -> None:
@@ -96,7 +135,7 @@ def seed_fixture(repository: ProjectRepository) -> None:
     repository.create_project(_build_seed_payload(templates["pricing_sensitivity"], "Fixture pricing"))
 
 
-def bundle_counts(bundle: dict) -> dict[str, int]:
+def bundle_counts(bundle: dict[str, Any]) -> dict[str, int]:
     return {
         "projects": len(bundle.get("projects", [])),
         "analysis_runs": len(bundle.get("analysis_runs", [])),
@@ -118,6 +157,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.db_path == "":
         parser.error("--db-path cannot be empty")
+    if args.output == "":
+        parser.error("--output cannot be empty")
 
     settings = get_settings()
 
@@ -131,13 +172,13 @@ def main() -> int:
 
     use_fixture = args.db_path is None
     source_db = artifact_dir / "source.sqlite3" if use_fixture else Path(args.db_path)
-    output_path = Path(args.output) if args.output else artifact_dir / "workspace-backup.json"
+    output_path = Path(args.output) if args.output is not None else artifact_dir / "workspace-backup.json"
     check_output_path(output_path, source_db)
 
     if use_fixture:
         source_repository = build_repository(source_db, settings)
         seed_fixture(source_repository)
-        bundle = source_repository.export_workspace(api_format=True)
+        bundle: dict[str, Any] = source_repository.export_workspace(api_format=True)
     else:
         bundle = export_existing_workspace(source_db, settings)
 
@@ -159,12 +200,23 @@ def main() -> int:
 
     # Restore the serialized backup before replacing the last known good copy.
     # A sibling temporary file keeps the final rename on the same filesystem.
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, name = mkstemp(prefix=".workspace-", suffix=".tmp", dir=output_path.parent)
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, name = mkstemp(prefix=".workspace-", suffix=".tmp", dir=output_path.parent)
+    except OSError as exc:
+        raise SystemExit(
+            f"Workspace backup verification failed: cannot create a file for {output_path}: {exc.strerror}"
+        ) from None
     candidate = Path(name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
-            json.dump(bundle, stream, indent=2, allow_nan=False)
+            try:
+                json.dump(bundle, stream, indent=2, allow_nan=False)
+            except ValueError:
+                raise SystemExit(
+                    "Workspace backup verification failed: a saved project or its history contains a non-finite number. "
+                    "Keep the source database and inspect a copy."
+                ) from None
             stream.flush()
             os.fsync(stream.fileno())
         del bundle
@@ -189,17 +241,50 @@ def main() -> int:
             )
 
         restored_counts = {
-            "projects": restored_summary["projects_total"],
+            "projects": restored_summary["projects_total"] + restored_summary["archived_projects_total"],
             "analysis_runs": restored_summary["analysis_runs_total"],
             "export_events": restored_summary["export_events_total"],
             "project_revisions": restored_summary["project_revisions_total"],
         }
         if restored_counts != counts:
             raise SystemExit(f"Workspace backup verification failed: expected {counts}, got {restored_counts}")
-        candidate.replace(output_path)
+
+        # Older SQLite projects can restore locally but lack required API fields.
+        try:
+            WorkspaceBundle.model_validate(bundle)
+        except ValidationError:
+            api_schema_valid = False
+        else:
+            api_schema_valid = True
+        # A long restore can outlive a change of destination.
+        check_output_path(output_path, source_db)
+        try:
+            candidate.replace(output_path)
+        except OSError as exc:
+            raise SystemExit(
+                f"Workspace backup verification failed: cannot replace {output_path}: {exc.strerror}. "
+                "Close any program using the file and check write permissions."
+            ) from None
+    except RecursionError:
+        # The indented writer can reach its recursion limit on JSON that the
+        # decoder and compact checksum serializer both accepted.
+        raise SystemExit(
+            "Workspace backup verification failed: a saved project or its history exceeds the JSON limit for nesting. "
+            "Keep the source database and inspect a copy."
+        ) from None
+    except ApiError as exc:
+        raise SystemExit(
+            f"Workspace backup verification failed: {exc.detail}. Keep the source database and inspect a copy."
+        ) from None
     finally:
         candidate.unlink(missing_ok=True)
 
+    if not api_schema_valid:
+        print(
+            "Warning: SQLite restore succeeded, but the backup does not match the current API schema. "
+            "The app and API cannot import this file. Keep the source database.",
+            file=sys.stderr,
+        )
     print(
         "Workspace backup verification passed:",
         json.dumps(
@@ -210,6 +295,7 @@ def main() -> int:
                 "checksum_sha256": checksum,
                 "signature_hmac_sha256": signature or None,
                 "signature_verified": validation["signature_verified"],
+                "api_schema_valid": api_schema_valid,
             },
             ensure_ascii=True,
             sort_keys=True,

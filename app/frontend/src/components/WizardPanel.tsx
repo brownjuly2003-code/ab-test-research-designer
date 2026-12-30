@@ -20,6 +20,7 @@ import {
   type FullPayload,
   type FullPayloadSectionKey
 } from "../lib/experiment";
+import { JsonEncodingError, readJsonText, stripJsonBom } from "../lib/jsonFile";
 import { useAnalysisStore } from "../stores/analysisStore";
 import { useDraftStore } from "../stores/draftStore";
 import { useProjectStore } from "../stores/projectStore";
@@ -141,9 +142,9 @@ async function importDraftFromFile(event: ChangeEvent<HTMLInputElement>) {
   project.clearProjectError();
   analysis.clearFeedback();
   try {
-    const text = await file.text();
+    const text = await readJsonText(file);
     if (!isCurrent()) return;
-    draftStore.replaceDraft(draftStore.parseImportedDraftText(text), { markDirty: true });
+    draftStore.replaceDraft(draftStore.parseImportedDraftText(stripJsonBom(text)), { markDirty: true });
     analysis.clearAnalysis();
     project.resetProjectSelection();
     const fileName = file.name;
@@ -151,6 +152,10 @@ async function importDraftFromFile(event: ChangeEvent<HTMLInputElement>) {
     wizard.openWizard();
   } catch (error) {
     if (!isCurrent()) return;
+    if (error instanceof JsonEncodingError) {
+      analysis.showError(() => t("wizardPanel.errors.invalidDraftEncoding"));
+      return;
+    }
     const issue = error instanceof Error && (error.message === invalidDraftJson || error.message === invalidDraftFormat)
       ? error.message
       : null;
@@ -264,7 +269,7 @@ export function GlobalSideEffects({ admin }: { admin: boolean }) {
   const statusMessage = useAnalysisStore((state) => state.statusMessage);
   const formatStatus = useAnalysisStore((state) => state.formatStatus);
   const statusToastType = useAnalysisStore((state) => state.statusToastType);
-  const projectError = useProjectStore((state) => state.projectError);
+  const projectError = useProjectStore(state => state.workspaceErrorSource ? "" : state.projectError);
   const pending = useProjectStore(state => state.workspaceRetry);
   const checkingAccess = useProjectStore(state => state.loadingDiagnostics);
   const wait = useRetryMessage(pending?.deadline ?? null);
@@ -377,6 +382,27 @@ export function GlobalSideEffects({ admin }: { admin: boolean }) {
     if (accessToastId.current) dismissToast(accessToastId.current);
     if (analysis.formatError === previous.backendMutationMessage) analysis.clearFeedback();
   }), [dismissToast]);
+
+  // A quick retry can clear and raise the same error in one render. Follow the
+  // store transitions and keep each operation's alert independent of the other.
+  useEffect(() => {
+    const alerts = { export: "", import: "" };
+    return useProjectStore.subscribe((state, previous) => {
+      const changedSession = state.apiSession !== previous.apiSession;
+      if (alerts.export && (changedSession || (state.exportingWorkspace && !previous.exportingWorkspace))) {
+        removeToast(alerts.export);
+        alerts.export = "";
+      }
+      if (alerts.import && (changedSession || (state.importingWorkspace && !previous.importingWorkspace))) {
+        removeToast(alerts.import);
+        alerts.import = "";
+      }
+      const source = state.workspaceErrorSource;
+      if (source && (source !== previous.workspaceErrorSource || state.projectError !== previous.projectError)) {
+        alerts[source] = addToast("error", state.projectError, 0);
+      }
+    });
+  }, [addToast, removeToast]);
 
   useEffect(() => {
     if (!projectError) {

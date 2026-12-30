@@ -8,6 +8,7 @@ import type {
   WorkspaceImportResponse,
   WorkspaceValidationResponse
 } from "../experiment";
+import { readJsonText } from "../jsonFile";
 import { apiBlobRequest, apiJsonRequest } from "./client";
 
 export type WorkspaceExportResponse = WorkspaceBundle;
@@ -26,7 +27,7 @@ export async function exportWorkspaceJsonRequest(): Promise<string> {
     errorFallback: "Workspace export failed",
     fallbackFilename: "workspace-backup.json"
   });
-  return blob.text();
+  return readJsonText(blob);
 }
 
 export async function importWorkspaceRequest(

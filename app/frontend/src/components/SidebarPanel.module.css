@@ -1,11 +1,14 @@
 .sidebar {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-inline-size: 0;
   gap: var(--space-4);
   box-shadow: inset -1px 0 0 var(--color-border), var(--shadow-md);
 }
 
 .tabs {
   display: inline-flex;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 6px;
   border-radius: 999px;
@@ -35,6 +38,82 @@
 .compact-text {
   margin: 0;
   font-size: var(--font-size-xs);
+}
+
+.storage-location {
+  overflow-wrap: anywhere;
+}
+
+.audit {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+
+.audit select {
+  min-inline-size: 0;
+}
+
+.audit table {
+  inline-size: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.audit th,
+.audit td {
+  padding: var(--space-2) var(--space-1);
+  text-align: start;
+  vertical-align: top;
+}
+
+.audit tbody tr {
+  border-block-start: 1px solid var(--color-border);
+}
+
+/* The desktop sidebar can be narrower than a phone. Keep each value with its label. */
+@container (width < 520px) {
+  .audit :global(.section-heading) {
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .audit thead {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+
+  .audit tbody tr {
+    display: grid;
+    gap: var(--space-2);
+    padding-block: var(--space-3);
+  }
+
+  .audit td {
+    padding: 0;
+  }
+
+  .audit td[data-label] {
+    display: grid;
+    grid-template-columns: 32% minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+
+  .audit td[data-label]::before {
+    content: attr(data-label) / "";
+    font-size: var(--font-size-sm);
+    font-weight: 700;
+  }
+}
+
+@container (width < 280px) {
+  .audit td[data-label] {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
+  }
 }
 
 .search-field {

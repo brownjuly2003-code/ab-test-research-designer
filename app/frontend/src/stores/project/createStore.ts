@@ -25,6 +25,8 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => {
       | ((state: ProjectStoreState) => Partial<ProjectStoreValues>)
   ) {
     const partial = typeof update === "function" ? update(get()) : update;
+    // A new project error must never inherit the previous backup's retry behavior.
+    if (partial.projectError !== undefined) partial.workspaceErrorSource ??= null;
     const nextState = {
       ...get(),
       ...partial

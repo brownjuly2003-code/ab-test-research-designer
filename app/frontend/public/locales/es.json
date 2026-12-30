@@ -1433,6 +1433,7 @@
       "analysisCompletedSnapshotFailed": "Análisis completado, pero no se pudieron guardar los metadatos del snapshot del proyecto."
     },
     "errors": {
+      "invalidDraftEncoding": "Elige un archivo de borrador guardado en UTF-8. El borrador actual no ha cambiado.",
       "unexpectedDraftImport": "Error de importación de borrador inesperado"
     }
   },
@@ -1506,7 +1507,7 @@
     }
   },
   "webhooks": {
-    "title": "Ganchos web",
+    "title": "Webhooks",
     "description": "Envíe eventos de auditoría a Slack o puntos finales HTTP genéricos.",
     "loading": "Cargando suscripciones a webhooks...",
     "empty": "Aún no hay suscripciones a webhooks.",
@@ -1514,9 +1515,10 @@
       "create": "Crear webhook",
       "save": "Guardar webhook",
       "saving": "Guardando...",
-      "close": "Cerca",
+      "close": "Cerrar",
       "test": "Prueba",
       "deliveries": "Entregas",
+      "refreshList": "Actualizar lista de webhooks",
       "delete": "Borrar"
     },
     "status": {
@@ -1524,9 +1526,14 @@
       "deleted": "Se eliminó la suscripción al webhook.",
       "loadFailed": "Las suscripciones a webhooks no están disponibles.",
       "createFailed": "Error al crear el webhook.",
-      "testSuccess": "La entrega de la prueba finalizó con HTTP {{code}}.",
+      "invalidFilter": "Escriba el nombre de un evento o deje el filtro en blanco para recibir todos los eventos.",
+      "testSuccess": "Evento de prueba entregado.",
+      "testPending": "Entrega de prueba pendiente.",
+      "testRetrying": "El servidor volverá a intentar entregar el evento de prueba.",
+      "testUnconfirmed": "Consulta el historial de entregas antes de enviar otra prueba.",
       "testFailed": "La prueba del webhook falló.",
       "deliveriesFailed": "El historial de entrega de webhooks no está disponible.",
+      "unconfirmed": "El servidor no confirmó el cambio. Revisa la lista de webhooks antes de volver a intentarlo.",
       "deleteFailed": "Error al eliminar el webhook."
     },
     "fields": {
@@ -1535,7 +1542,7 @@
       "secret": "Secreto",
       "format": "Formato",
       "scope": "Alcance",
-      "apiKeyId": "API ID de clave",
+      "apiKeyId": "ID de la clave de API",
       "eventFilter": "Filtro de eventos"
     },
     "placeholders": {
@@ -1543,15 +1550,15 @@
       "targetUrl": "https://example.com/webhook",
       "secret": "Secreto de firma compartido",
       "apiKeyId": "Pegue una ID de clave API existente",
-      "eventFilter": "api_key_created, proyecto.archivo"
+      "eventFilter": "api_key_created, project.archive"
     },
     "formats": {
-      "generic": "genérico",
-      "slack": "flojo"
+      "generic": "JSON genérico",
+      "slack": "Slack"
     },
     "scopes": {
       "global": "Global",
-      "apiKey": "Tecla API"
+      "apiKey": "Clave de API"
     },
     "labels": {
       "enabled": "Activado",
@@ -1559,9 +1566,9 @@
       "targetUrl": "URL de destino",
       "events": "Eventos",
       "allEvents": "Todos los eventos",
-      "apiKeyId": "API ID de clave",
+      "apiKeyId": "ID de la clave de API",
       "lastDelivered": "Última entrega",
-      "lastError": "último error",
+      "lastError": "Último error",
       "never": "Nunca"
     },
     "createDialog": {
@@ -1573,10 +1580,16 @@
       "description": "Intentos de entrega recientes para esta suscripción.",
       "loading": "Cargando entregas...",
       "empty": "Aún no se han registrado entregas.",
+      "status": {
+        "pending": "Pendiente",
+        "delivered": "Entregado",
+        "failed": "Entrega fallida",
+        "retrying": "Reintento programado"
+      },
       "labels": {
         "responseCode": "Código de respuesta",
         "attempts": "Intentos",
-        "lastAttempt": "último intento",
+        "lastAttempt": "Último intento",
         "error": "Error"
       }
     }
@@ -1640,6 +1653,42 @@
       "disabled": "Acceso de administrador deshabilitado"
     },
     "workspaceBackup": {
+      "tooLarge": "La copia de seguridad supera el límite de tamaño de importación. Conserva el archivo sin modificar y contacta con el administrador.",
+      "tooLargeWithLimit": "La copia de seguridad supera el límite de tamaño de importación ({{limit}} bytes). Conserva el archivo sin modificar y contacta con el administrador.",
+      "invalidExportEncoding": "El servidor devolvió una copia de seguridad con codificación UTF-8 no válida. No se descargó ningún archivo.",
+      "invalidExport": "El servidor devolvió una copia de seguridad no válida. No se descargó ningún archivo.",
+      "incompatibleExport": "Un proyecto o su historial es incompatible con el formato de la copia de seguridad. Conserva una copia de la base de datos original.",
+      "missingProjectAnalysis": "El último análisis del proyecto no existe o pertenece a otro proyecto. No se creó la copia de seguridad.",
+      "missingExportAnalysis": "El historial de exportaciones hace referencia a un análisis que no existe o pertenece a otro proyecto. No se creó la copia de seguridad.",
+      "invalidImportEncoding": "La copia de seguridad no tiene una codificación UTF-8 válida. Elige otro archivo exportado.",
+      "invalidJson": "El archivo de copia de seguridad contiene JSON no válido. No se importó ningún dato.",
+      "invalidFormat": "El archivo no tiene el formato de una copia de seguridad. Elige un archivo JSON exportado desde el espacio de trabajo.",
+      "invalidProjectVersion": "El número de versión de un proyecto está fuera del intervalo que admite esta base de datos. Elige otra copia de seguridad.",
+      "unsupportedSchema": "Este servidor no admite esta versión de la copia de seguridad. Comprueba que las versiones de la aplicación sean compatibles.",
+      "missingIntegrity": "Faltan datos para verificar la integridad de la copia de seguridad. Elige el archivo de exportación original.",
+      "integrityMismatch": "La copia de seguridad no superó la verificación de integridad. Elige el archivo original sin modificar.",
+      "signatureRequired": "Este servidor requiere una copia de seguridad firmada. Elige un archivo de exportación firmado.",
+      "signatureMismatch": "La firma de la copia de seguridad no coincide. Revisa el archivo original y la configuración de firma de ambos servidores.",
+      "signatureUnavailable": "Este servidor no está configurado para verificar firmas. Contacta con el administrador.",
+      "duplicateRecords": "La copia de seguridad contiene registros con identificadores duplicados. Elige otra copia.",
+      "invalidLinks": "Los vínculos entre los proyectos y su historial no son válidos. Elige otra copia de seguridad.",
+      "exported": "Se exportó una copia de seguridad del espacio de trabajo con {{projects}}.",
+      "exportedSigned": "Se exportó una copia de seguridad firmada del espacio de trabajo con {{projects}}.",
+      "imported": "Se verificó la copia de seguridad (esquema v{{schema}}, suma de comprobación {{checksum}}…). Se importaron {{projects}}, {{analysisRuns}}, {{exportEvents}} y {{revisions}}.",
+      "importedSigned": "Se verificó la firma de la copia de seguridad (esquema v{{schema}}, suma de comprobación {{checksum}}…). Se importaron {{projects}}, {{analysisRuns}}, {{exportEvents}} y {{revisions}}.",
+      "revisionsUnavailable": "una cantidad desconocida de revisiones",
+      "projects_one": "{{total}} proyecto",
+      "projects_other": "{{total}} proyectos",
+      "projects_many": "{{total}} proyectos",
+      "analysisRuns_one": "{{total}} análisis",
+      "analysisRuns_other": "{{total}} análisis",
+      "analysisRuns_many": "{{total}} análisis",
+      "exportEvents_one": "{{total}} evento de exportación",
+      "exportEvents_other": "{{total}} eventos de exportación",
+      "exportEvents_many": "{{total}} eventos de exportación",
+      "revisions_one": "{{total}} revisión",
+      "revisions_other": "{{total}} revisiones",
+      "revisions_many": "{{total}} revisiones",
       "paused": "Importación en pausa.",
       "resume": "Continuar la importación",
       "cancel": "Cancelar la importación",
@@ -1647,7 +1696,7 @@
       "importUnconfirmed": "No se pudo confirmar la importación. Revisa tus proyectos antes de volver a intentarlo para evitar duplicados.",
       "accessChanged": "Se ha detenido la importación del espacio de trabajo. Compruebe sus permisos de escritura y vuelva a seleccionar el archivo.",
       "title": "Copia de seguridad del espacio de trabajo",
-      "systemDescription": "Exporte o importe el espacio de trabajo completo de SQLite, incluidos los proyectos guardados, el historial, las exportaciones y las revisiones.",
+      "systemDescription": "Exporte o importe el espacio de trabajo con los proyectos guardados, el historial, las exportaciones y las revisiones.",
       "projectsDescription": "Guarda todo tu espacio de trabajo en un archivo o restáuralo desde una copia de seguridad.",
       "exporting": "Exportando...",
       "export": "Exportar espacio de trabajo JSON",
@@ -1673,10 +1722,12 @@
         "storage": "Almacenamiento",
         "latestProjectUpdate": "Última actualización del proyecto",
         "sqlitePath": "ruta SQLite",
-        "sqliteParent": "padre SQLite",
+        "sqliteParent": "Directorio de SQLite",
+        "postgresUrl": "URL de PostgreSQL",
+        "postgresHost": "Servidor de PostgreSQL",
         "storageFootprint": "Huella de almacenamiento",
         "sqliteMode": "modo SQLite",
-        "sqliteWriteProbe": "Sonda de escritura SQLite",
+        "writeProbe": "Prueba de escritura en {{database}}",
         "workspaceBackups": "Copias de seguridad del espacio de trabajo",
         "frontendDist": "distribución frontal",
         "timingHeaders": "encabezados de sincronización",
@@ -1691,11 +1742,13 @@
       },
       "values": {
         "db": "base de datos",
-        "freeDisk": "disco libre",
+        "freeDisk": "espacio libre en disco",
+        "schemaVersion": "esquema v{{version}}",
+        "isolationLevel": "nivel de aislamiento predeterminado",
         "userVersion": "user_version",
-        "busyTimeout": "tiempo de espera ocupado",
-        "pass": "aprobar",
-        "fail": "fallar",
+        "busyTimeout": "espera por bloqueo",
+        "pass": "correcta",
+        "fail": "fallida",
         "hmacSigned": "HMAC firmado",
         "checksumOnly": "suma de control solamente",
         "enabled": "activado",
@@ -1704,7 +1757,8 @@
         "missing": "desaparecido",
         "timeout": "se acabó el tiempo",
         "attempts": "intentos",
-        "requests": "solicitudes",
+        "requests_one": "{{total}} solicitud",
+        "requests": "{{total}} solicitudes",
         "ok": "OK",
         "none": "ninguno",
         "authRejects": "la autenticación rechaza",
@@ -1729,7 +1783,7 @@
       "savedCount": "{{count}} guardados",
       "withSnapshotsCount": "{{count}} con instantáneas",
       "draftChanged": "Borrador cambiado",
-      "sqliteWritable": "SQLite grabable",
+      "writable": "Escritura habilitada en {{database}}",
       "readOnlyApi": "Sólo lectura API",
       "snapshotCoverage": "{{ready}} listo | {{withoutSavedAnalysis}} sin análisis guardado",
       "exportCoverage_one": "{{count}} exportado al menos una vez",
@@ -1753,11 +1807,11 @@
     },
     "auditLog": {
       "title": "Registro de auditoría",
-      "description": "Actividad de escritura reciente en el espacio de trabajo, con filtrado opcional por proyecto guardado.",
-      "refreshing": "Refrescante...",
+      "description": "Últimos cambios en el espacio de trabajo. Selecciona un proyecto para ver solo sus eventos.",
+      "refreshing": "Actualizando…",
       "refresh": "Actualizar el registro de auditoría",
-      "export": "Exportar auditoría CSV",
-      "projectFilter": "Filtro de proyecto",
+      "export": "Exportar registro en CSV",
+      "projectFilter": "Filtrar por proyecto",
       "allProjects": "Todos los proyectos",
       "unavailable": "Registro de auditoría no disponible.",
       "loading": "Cargando registro de auditoría...",
@@ -1766,10 +1820,10 @@
       "unknownActor": "desconocido",
       "noEntries": "Aún no se han registrado entradas de auditoría.",
       "columns": {
-        "time": "Tiempo",
+        "time": "Hora",
         "action": "Acción",
         "project": "Proyecto",
-        "actor": "Actor"
+        "actor": "Responsable"
       }
     },
     "activeProject": {
@@ -1895,7 +1949,7 @@
     "status": {
       "readOnlyMode": "El backend se ejecuta en modo de solo lectura.",
       "auditExported": "Registro de auditoría exportado como CSV.",
-      "auditExportFailed": "La exportación de auditoría falló.",
+      "auditExportFailed": "No se pudo exportar el registro de auditoría.",
       "returnedToCurrentResults": "Regresado a los resultados actuales del análisis en memoria.",
       "closedSnapshotPreview": "Cerró la vista previa de la instantánea guardada.",
       "openedSnapshotFromHistory": "Se abrió una instantánea de análisis guardada del historial del proyecto.",
@@ -1924,7 +1978,8 @@
       "unknownWorkspace": "espacio de trabajo",
       "notConfigured": "Configura el Client ID, Client Secret y Signing Secret de Slack antes de instalar.",
       "readyToInstall": "Lista para instalar en un espacio de trabajo de Slack.",
-      "statusUnavailable": "Estado de Slack no disponible."
+      "statusUnavailable": "Estado de Slack no disponible.",
+      "sessionRequired": "Para consultar el estado de Slack, introduzca un token de sesión de la API con permiso de lectura o escritura en Sistema."
     }
   },
   "livePreview": {
@@ -1977,10 +2032,13 @@
       "revoking": "Revocando...",
       "delete": "Eliminar",
       "deleting": "Eliminando...",
+      "refreshList": "Actualizar la lista de claves",
       "copyKey": "Copiar clave"
     },
     "status": {
       "loadFailed": "Lista de claves API no disponible.",
+      "unconfirmed": "No se pudo confirmar el cambio. Consulte la lista de claves antes de volver a intentarlo.",
+      "lostSecret": "Si la nueva clave figura en la lista, revóquela antes de crear otra. Su secreto no se puede recuperar.",
       "createFailed": "No se pudo crear la clave API.",
       "revokeFailed": "No se pudo revocar la clave API.",
       "deleteFailed": "No se pudo eliminar la clave API.",

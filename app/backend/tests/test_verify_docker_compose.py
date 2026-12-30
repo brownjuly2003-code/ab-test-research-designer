@@ -4,13 +4,20 @@ import json
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
+from app.backend.app.config import get_settings
 from scripts import verify_docker_compose as verify
 
 SHA = "a" * 40
 COMPOSE_FILE = str(verify.ROOT_DIR / "docker-compose.yml")
+MODELLED_ROWS = {
+    "synthetic": "2000,240,2000,340",
+    "synthetic-guardrails": "2000,240,2000,270,10,40,100,110",
+}
 
 
 class DockerProbe:
@@ -66,6 +73,60 @@ def docker(monkeypatch: pytest.MonkeyPatch) -> DockerProbe:
     ):
         monkeypatch.setenv(name, "operator-value")
     return probe
+
+
+@pytest.fixture
+def modelled_responses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> dict[str, tuple[int, str]]:
+    monkeypatch.chdir(tmp_path)
+    for name in ("AB_DATABASE_URL", "AB_ARTIFACT_ROOT", "AB_ADMIN_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AB_ENV", "local")
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "runs.sqlite3"))
+    monkeypatch.setenv("AB_SERVE_FRONTEND_DIST", "false")
+    monkeypatch.setenv("AB_SEED_DEMO_ON_STARTUP", "false")
+    monkeypatch.setenv("AB_API_KEYS_ONLY", "false")
+    monkeypatch.setenv("AB_API_TOKEN", verify.WRITE_TOKEN)
+    monkeypatch.setenv("AB_READONLY_API_TOKEN", verify.READONLY_TOKEN)
+    get_settings.cache_clear()
+    try:
+        from app.backend.app.main import create_app
+
+        responses = {}
+        with TestClient(create_app(), headers={"Authorization": f"Bearer {verify.WRITE_TOKEN}"}) as client:
+            for example, row in MODELLED_ROWS.items():
+                response = client.post(
+                    "/api/v2/runs", json={"example": example, "unit": "assigned_users", "csv_row": row},
+                )
+                responses[example] = (response.status_code, response.text)
+    finally:
+        get_settings.cache_clear()
+    return responses
+
+
+def test_modelled_probe_accepts_both_workbench_responses(
+    modelled_responses: dict[str, tuple[int, str]],
+) -> None:
+    for example, (status, body) in modelled_responses.items():
+        assert status == 201, body
+        verify.assert_modelled_run_response(example, status, body)
+
+
+def test_modelled_probe_reports_missing_protocol() -> None:
+    body = json.dumps({"detail": "The frozen example is missing or has changed. Restore the original protocol."})
+    with pytest.raises(SystemExit, match=r"synthetic-guardrails.*503.*frozen example is missing"):
+        verify.assert_modelled_run_response("synthetic-guardrails", 503, body)
+
+
+def test_modelled_probe_rejects_wrong_effect_in_created_response(
+    modelled_responses: dict[str, tuple[int, str]],
+) -> None:
+    status, body = modelled_responses["synthetic"]
+    payload = json.loads(body)
+    payload["estimates"][0]["point_estimate"] = 0.0
+    with pytest.raises(SystemExit, match="synthetic returned an unexpected checkout conversion effect"):
+        verify.assert_modelled_run_response("synthetic", status, json.dumps(payload))
 
 
 def test_partial_start_cleans_only_the_fresh_project(docker: DockerProbe) -> None:
@@ -156,13 +217,23 @@ def test_config_failure_never_starts_or_removes_resources(docker: DockerProbe) -
 
 @pytest.mark.parametrize("cleanup_error", [0, 5])
 def test_full_flow_uses_one_project_and_its_published_port(
-    docker: DockerProbe, monkeypatch: pytest.MonkeyPatch, cleanup_error: int
+    modelled_responses: dict[str, tuple[int, str]], docker: DockerProbe,
+    monkeypatch: pytest.MonkeyPatch, cleanup_error: int,
 ) -> None:
     requests: list[str] = []
+    modelled_requests: list[str] = []
 
     def request(method: str, path: str, *, port: int, **kwargs: object) -> tuple[int, str]:
         assert port == 49321
         requests.append(path)
+        if method == "POST" and path == "/api/v2/runs":
+            payload = kwargs["payload"]
+            assert isinstance(payload, dict)
+            example = payload["example"]
+            assert kwargs["token"] == verify.WRITE_TOKEN
+            assert payload == {"example": example, "unit": "assigned_users", "csv_row": MODELLED_ROWS[example]}
+            modelled_requests.append(example)
+            return modelled_responses[example]
         if path == "/api/v2/runs":
             return 200, json.dumps({"runs": [{"run_id": key} for key in verify.EXPECTED_ASOS_PROTOCOL_IDS]})
         if path.startswith("/api/v2/runs/"):
@@ -187,6 +258,7 @@ def test_full_flow_uses_one_project_and_its_published_port(
         assert verify.main() == 0
     assert requests[0] == "/health"
     assert requests[-1] == "/api/v1/workspace/import"
+    assert modelled_requests == list(MODELLED_ROWS)
     assert docker.compose[2][-3:] == ["port", verify.SERVICE_NAME, "8008"]
     assert all(cmd[:6] == docker.compose[0][:6] for cmd in docker.compose)
     assert all(cmd[6:9] == ["exec", "-T", verify.SERVICE_NAME] for cmd in docker.compose[3:-1])

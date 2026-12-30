@@ -97,10 +97,11 @@ class SlackService:
         return {"response_type": "ephemeral", "text": "\n".join(lines)}
 
     def build_status_response(self, project_id: str) -> dict[str, Any]:
-        project = self.repository.get_project(project_id)
-        if project is None:
-            return {"response_type": "ephemeral", "text": f"Project `{project_id}` was not found."}
-        analysis_run = self.repository.get_latest_analysis_run(project_id)
+        with self.repository.read_snapshot():
+            project = self.repository.get_project(project_id)
+            if project is None:
+                return {"response_type": "ephemeral", "text": f"Project `{project_id}` was not found."}
+            analysis_run = self.repository.get_latest_analysis_run(project_id)
         return {
             "response_type": "ephemeral",
             "text": f"Status for {escape_slack_text(project['project_name'])}",

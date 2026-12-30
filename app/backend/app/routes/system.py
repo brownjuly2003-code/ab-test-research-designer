@@ -1,19 +1,20 @@
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Request, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
-from app.backend.app.http_runtime import build_runtime_summary
+from app.backend.app.errors import ApiError
+from app.backend.app.http_runtime import build_runtime_summary, require_admin_token
 from app.backend.app.http_utils import (
     AUTH_READ_ONLY_METHODS,
     get_auth_mode,
     get_effective_auth_mode,
     resolve_client_identity,
 )
-from app.backend.app.redaction import mask_inline_credentials
+from app.backend.app.redaction import mask_storage_error
 from app.backend.app.schemas.api import (
     DiagnosticsAuthSummary,
     DiagnosticsFrontendSummary,
@@ -47,10 +48,13 @@ class HealthResponse(BaseModel):
 class RetentionPurgeRequest(BaseModel):
     """Optional per-call retention overrides (days). ``None`` uses Settings."""
 
-    exposures_days: int | None = None
-    conversions_days: int | None = None
-    audit_days: int | None = None
-    webhook_deliveries_days: int | None = None
+    # A typo must never fall back to a configured deletion window.
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    exposures_days: int | None = Field(default=None, ge=0)
+    conversions_days: int | None = Field(default=None, ge=0)
+    audit_days: int | None = Field(default=None, ge=0)
+    webhook_deliveries_days: int | None = Field(default=None, ge=0)
     dry_run: bool = True
 
 
@@ -182,7 +186,7 @@ def create_system_router(
                     name=f"{backend_name}_storage",
                     ok=False,
                     # A driver error can quote the connection string it failed on.
-                    detail=mask_inline_credentials(f"Storage diagnostics failed: {exc}"),
+                    detail=mask_storage_error(f"Storage diagnostics failed: {exc}"),
                 )
             )
         frontend_ready = (not settings.serve_frontend_dist) or frontend_index_path.exists()
@@ -231,10 +235,11 @@ def create_system_router(
     @router.get("/api/v1/diagnostics", response_model=DiagnosticsResponse)
     def diagnostics(request: Request) -> DiagnosticsResponse:
         diagnostics_generated_at = datetime.now(UTC)
-        storage_summary: dict[str, Any] = dict(repository.get_diagnostics_summary())
-        api_keys_enabled = repository.has_api_keys()
-        write_api_keys_enabled = repository.has_active_api_keys(scope="write")
-        read_api_keys_enabled = repository.has_active_api_keys(scope="read")
+        with repository.diagnostics_snapshot() as storage_summary:
+            api_keys_enabled = repository.has_api_keys()
+            write_api_keys_enabled = repository.has_active_api_keys(scope="write")
+            read_api_keys_enabled = repository.has_active_api_keys(scope="read")
+            webhook_stats = repository.get_webhook_queue_stats()
         session_scope = getattr(request.state, "auth_scope", None)
         client_identity = resolve_client_identity(request, settings)
 
@@ -250,10 +255,8 @@ def create_system_router(
         # the public demo is every anonymous visitor — gets none of them.
         #
         # The gate is the scope, not `admin_authenticated`: the admin token is only
-        # recognised on the admin-only paths (`/api/v1/keys`, `/api/v1/webhooks`, see
-        # http_runtime), so on this route it is never set. Whoever holds write scope
-        # owns the installation; with no auth configured at all the only caller is the
-        # owner on their own machine.
+        # recognised on operator endpoints, so on this route it is never set.
+        # Write scope can inspect these details, as can the owner of an open local install.
         operator_detail_visible = session_scope in {"write", "admin"} or not auth_configured
         if not operator_detail_visible:
             for operator_only_field in ("db_path", "db_parent_path", "disk_free_bytes"):
@@ -325,7 +328,7 @@ def create_system_router(
                 resolved_from=client_identity.source,
             ),
             runtime=DiagnosticsRuntimeSummary(**build_runtime_summary(runtime_counters)),
-            webhooks=DiagnosticsWebhooksSummary(**repository.get_webhook_queue_stats()),
+            webhooks=DiagnosticsWebhooksSummary(**webhook_stats),
             topology=DiagnosticsTopologySummary(),
             retention=DiagnosticsRetentionSummary(
                 exposures_days=settings.retention_exposures_days,
@@ -345,38 +348,41 @@ def create_system_router(
 
     @router.post("/api/v1/admin/retention/purge")
     def purge_retention(request: Request, body: RetentionPurgeRequest | None = None) -> dict[str, Any]:
-        """Admin-only retention purge (audit F-12).
+        """Preview or apply retention windows.
 
-        When ``body`` is omitted, cutoffs are derived from ``AB_RETENTION_*_DAYS``.
-        A window of 0 days is a no-op for that table. ``dry_run`` defaults to true
-        (counts only); pass an explicit ``dry_run=false`` to actually delete rows.
+        Requires `AB_ADMIN_TOKEN` except on an open local installation. An omitted
+        body previews the configured windows. Only the JSON boolean `"dry_run": false`
+        deletes rows. The `purged` object gives counts per table in both modes.
+
+        Set `exposures_days`, `conversions_days`, `audit_days` and
+        `webhook_deliveries_days` to nonnegative integers. Omitted or null fields
+        use their `AB_RETENTION_*_DAYS` defaults. Set a field to `0` to skip that
+        table. Unknown fields and invalid windows return `422`.
+
+        Only completed deliveries older than the cutoff qualify. An audit event
+        stays until all its deliveries have been removed.
         """
-        if not bool(getattr(request.state, "admin_authenticated", False)) and getattr(
-            request.state, "auth_scope", None
-        ) not in {"admin", "write"}:
-            # Mirror admin-gated surfaces: require write or admin when auth is on;
-            # open local installs without auth keep operator access.
-            auth_configured = (
-                settings.api_token is not None
-                or settings.readonly_api_token is not None
-                or settings.admin_token is not None
-                or repository.has_api_keys()
-                or settings.public_demo
-            )
-            if auth_configured:
-                from fastapi import HTTPException
-
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+        open_local = (
+            settings.environment == "local"
+            and getattr(request.state, "auth_scope", None) is None
+            and get_effective_auth_mode(settings, repository.has_api_keys()) == "open"
+        )
+        if not open_local:
+            require_admin_token(request, settings)
 
         payload = body or RetentionPurgeRequest()
         now = datetime.now(UTC)
 
         def cutoff_for(days: int | None, configured: int) -> str | None:
             window = configured if days is None else days
-            if window is None or window <= 0:
+            if window == 0:
                 return None
-            from datetime import timedelta
-
+            if window >= now.toordinal():
+                raise ApiError(
+                    "Retention window exceeds the supported date range",
+                    error_code="invalid_retention_window",
+                    status_code=422,
+                )
             return (now - timedelta(days=window)).isoformat()
 
         counts = repository.purge_retention_data(

@@ -20,6 +20,15 @@ def test_runtime_image_installs_trialmark_console_entrypoint() -> None:
     assert dockerfile.rindex("WORKDIR /app/data") > dockerfile.index("USER app")
 
 
+def test_runtime_image_includes_the_frozen_workbench_examples() -> None:
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    runtime = dockerfile.split("WORKDIR /app\n", 1)[1]
+    for example in ("synthetic", "synthetic-guardrails"):
+        path = f"examples/{example}/protocol.yaml"
+        assert (REPO_ROOT / path).is_file()
+        assert f"COPY {path} /app/{path}" in runtime.splitlines()
+
+
 def test_compose_requires_build_sha_and_forwards_startup_seed() -> None:
     compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 

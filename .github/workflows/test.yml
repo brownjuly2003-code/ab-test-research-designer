@@ -22,9 +22,9 @@ concurrency:
 jobs:
   verify:
     runs-on: ${{ matrix.os }}
-    # Ubuntu runs the serial Playwright suite (up to 20 min) after unit tests and the build.
-    # Leave time for setup, the final smoke test and artifact uploads.
-    timeout-minutes: 40
+    # Ubuntu runs Playwright for up to 35 minutes. Reserve another 20 minutes
+    # for setup, unit tests, the build, smoke checks and artifact uploads.
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:

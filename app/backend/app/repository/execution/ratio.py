@@ -28,7 +28,7 @@ class _RatioRollupMixin(_BackendCore):
         rate-spike exclusions. Every in-population exposed user is the analysis unit (Kohavi et
         al.); the holdout tail is excluded by the treated-arm predicate.
         """
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             if not self._project_exists(connection, experiment_id):
                 return None
             rows = connection.execute(

@@ -1,5 +1,6 @@
 import csv
 import sqlite3
+from contextlib import closing
 from io import BytesIO, StringIO
 
 import pytest
@@ -405,7 +406,7 @@ def test_comparison_does_not_guess_the_observation_metric_from_tied_revisions(
 
     original_id, edited_id = ("first", "second") if latest_revision_tied else ("second", "first")
     tied_at = edited.json()["updated_at"]
-    with sqlite3.connect(tmp_path / "comparison.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "comparison.sqlite3")) as db, db:
         db.execute(
             "UPDATE project_revisions SET id = ? WHERE project_id = ? AND created_at = ?",
             (edited_id, project_id, tied_at),
@@ -493,7 +494,7 @@ def test_saved_runs_with_tied_timestamps_use_the_project_link(client, tmp_path, 
     assert first.status_code == second.status_code == 200
     first_run_id = f"z-{project_id}"
     last_run_id = second.json()["last_analysis_run_id"]
-    with sqlite3.connect(tmp_path / "comparison.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "comparison.sqlite3")) as db, db:
         # Restored runs can have the same timestamp and arbitrary ID order.
         db.execute(
             "UPDATE analysis_runs SET id = ?, created_at = ? WHERE id = ?",
@@ -539,7 +540,7 @@ def test_comparison_excludes_observations_from_ambiguous_revision_timestamps(cli
     draft = client.put(project_url, json=_continuous_full_payload())
     assert draft.status_code == 200, draft.text
     observed_at = observations.json()["updated_at"]
-    with sqlite3.connect(tmp_path / "comparison.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "comparison.sqlite3")) as db, db:
         db.execute(
             "UPDATE project_revisions SET id = ? WHERE project_id = ? AND created_at = ?",
             ("observations", project_id, observed_at),
@@ -560,7 +561,7 @@ def test_legacy_comparison_uses_current_inputs_only_when_they_predate_the_run(cl
     analysis = _saved_analysis_payload(metric_type="continuous")
     analysis["report"]["metrics_plan"]["primary"] = []
     assert client.post(f"/api/v1/projects/{project['id']}/analysis", json=analysis).status_code == 200
-    with sqlite3.connect(tmp_path / "comparison.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "comparison.sqlite3")) as db, db:
         db.execute("DELETE FROM project_revisions WHERE project_id = ?", (project["id"],))
     params = {"base_id": project["id"], "candidate_id": other["id"]}
     current = client.get("/api/v1/projects/compare", params=params)

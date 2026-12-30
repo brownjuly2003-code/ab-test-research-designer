@@ -530,6 +530,11 @@ function buildWorkspaceBackupJson() {
     .replaceAll('"audience_share_in_test":0.6', '"audience_share_in_test":1.0');
 }
 
+function workspaceFileWithInvalidNameBytes() {
+  const [start, end] = buildWorkspaceBackupJson().split("Workspace project");
+  return new File([start, new Uint8Array([0xff]), end], "backup.json", { type: "application/json" });
+}
+
 const validatedWorkspace = {
   status: "valid", schema_version: 3, ...buildWorkspaceBundle().integrity, signature_verified: false
 };
@@ -748,6 +753,133 @@ describe("App UI flow", () => {
       expect(view.container.textContent).toContain("API session token");
     } finally {
       await view.unmount();
+    }
+  });
+
+  it.each([
+    { operator: true, writable: true },
+    { operator: true, writable: false },
+    { operator: false, writable: true },
+    { operator: false, writable: false }
+  ])("shows PostgreSQL diagnostics for operator=$operator and writable=$writable", async ({ operator, writable }) => {
+    const diagnostics = operator ? buildDiagnostics() : buildReadonlyDiagnostics();
+    vi.mocked(requestDiagnostics).mockResolvedValueOnce({
+      ...diagnostics,
+      storage: {
+        ...diagnostics.storage,
+        db_path: operator ? "postgresql://db.example/experiments" : null,
+        db_parent_path: operator ? "db.example" : null,
+        disk_free_bytes: operator ? 0 : null,
+        journal_mode: "POSTGRES",
+        synchronous: "READ COMMITTED",
+        busy_timeout_ms: 0,
+        write_probe_ok: writable,
+        write_probe_detail: writable ? "BEGIN succeeded" : "Read-only transaction"
+      }
+    });
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await openSystemTab(view);
+
+      const text = view.container.textContent;
+      expect(text).toContain("PostgreSQL: schema v3 | default isolation level READ COMMITTED");
+      expect(text).not.toMatch(/SQLite|user_version|busy timeout|free disk/);
+      if (operator) {
+        expect(text).toContain("PostgreSQL URL: postgresql://db.example/experiments");
+        expect(text).toContain("PostgreSQL host: db.example");
+      } else {
+        expect(text).not.toMatch(/PostgreSQL URL|PostgreSQL host/);
+      }
+      if (writable) {
+        expect(text).toContain("PostgreSQL write probe: pass | BEGIN succeeded");
+        expect(text).toContain("PostgreSQL writable");
+      } else {
+        expect(text).not.toContain("PostgreSQL writable");
+        expect(text).toContain("PostgreSQL write probe: fail | Read-only transaction");
+      }
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("keeps the SQLite settings and reports zero free bytes when the disk is full", async () => {
+    const diagnostics = buildDiagnostics();
+    diagnostics.storage.disk_free_bytes = 0;
+    vi.mocked(requestDiagnostics).mockResolvedValueOnce(diagnostics);
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await openSystemTab(view);
+
+      const text = view.container.textContent;
+      expect(text).toContain(`SQLite path: ${diagnostics.storage.db_path}`);
+      expect(text).toContain(`SQLite parent: ${diagnostics.storage.db_parent_path}`);
+      expect(text).toContain("SQLite mode: schema v3 | user_version 3 | WAL | NORMAL | busy timeout 5000ms");
+      expect(text).toContain("free disk 0 B");
+      expect(text).toContain("SQLite write probe: pass | BEGIN IMMEDIATE succeeded");
+      expect(text).toContain("SQLite writable");
+      expect(text).toContain("429 0");
+      expect(text).toContain("body rejects 0");
+      expect(text).not.toContain("PostgreSQL");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("omits optional runtime counters absent from older diagnostics", async () => {
+    const diagnostics = buildDiagnostics();
+    vi.mocked(requestDiagnostics).mockResolvedValueOnce({
+      ...diagnostics,
+      runtime: { ...diagnostics.runtime, rate_limited_responses: undefined, request_body_rejections: undefined }
+    });
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await openSystemTab(view);
+      const text = view.container.textContent;
+      expect(text).toContain("4xx 0 | 5xx 0");
+      expect(text).toContain("auth rejects 0");
+      expect(text).not.toMatch(/429 |body rejects|undefined/);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("updates diagnostic units in place when the operator switches languages", async () => {
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    const diagnostics = buildDiagnostics();
+    diagnostics.uptime_seconds = 7.5;
+    diagnostics.storage.db_size_bytes = 1.5 * 1024 ** 2;
+    diagnostics.storage.disk_free_bytes = 0;
+    diagnostics.storage.analysis_runs_total = 12345;
+    diagnostics.runtime.total_requests = 20063;
+    diagnostics.runtime.success_responses = 20000;
+    diagnostics.runtime.client_error_responses = 63;
+    diagnostics.llm.timeout_seconds = 2.5;
+    vi.mocked(requestDiagnostics).mockResolvedValueOnce(diagnostics);
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await openSystemTab(view);
+      expect(view.container.textContent).toContain("1.50 MB");
+      await act(async () => { await i18n.changeLanguage("ru"); });
+
+      const text = view.container.textContent;
+      expect(text).toContain("Время работы: 7,5\u00a0с");
+      expect(text).toContain("запусков анализа: 12\u00a0345");
+      expect(text).toContain("20\u00a0063 запроса | успешных 20\u00a0000");
+      expect(text).toContain("база данных 1,50\u00a0МБ | свободно на диске 0\u00a0Б");
+      expect(text).toContain("ожидание блокировки 5\u00a0000\u00a0мс");
+      expect(text).toContain("Проверка записи в SQLite: успешно");
+      expect(text).toContain("2,5\u00a0с");
+      expect(text).toContain("240/60\u00a0с");
+      expect(text).toContain("20/60\u00a0с");
+      expect(text).toContain("8,00\u00a0МБ");
+      expect(requestDiagnostics).toHaveBeenCalledTimes(1);
+    } finally {
+      await view.unmount();
+      await i18n.changeLanguage("en");
     }
   });
 
@@ -2163,8 +2295,52 @@ describe("App UI flow", () => {
     }
   });
 
+  it.each(["projects", "system"])("downloads a workspace backup with read-only access from %s", async tab => {
+    vi.mocked(requestDiagnostics).mockResolvedValueOnce(buildReadonlyDiagnostics());
+    const raw = buildWorkspaceBackupJson();
+    vi.mocked(exportWorkspaceJsonRequest).mockResolvedValueOnce(raw);
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      if (tab === "system") await openSystemTab(view);
+      expect(useProjectStore.getState().isReadOnlySession).toBe(true);
+      await click(findButton(view.container, "Export workspace JSON"));
+      await flushEffects();
+
+      expect(exportWorkspaceJsonRequest).toHaveBeenCalledTimes(1);
+      expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
+      expect(await (vi.mocked(URL.createObjectURL).mock.calls[0][0] as Blob).text()).toBe(raw);
+      expect(view.container.textContent).toContain("Exported workspace backup with 1 project.");
+      expect(findButton(view.container, "Import workspace JSON").disabled).toBe(true);
+      expect(validateWorkspaceRequest).not.toHaveBeenCalled();
+      expect(importWorkspaceRequest).not.toHaveBeenCalled();
+      expect(useProjectStore.getState().canMutateBackend).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(["unavailable", "unconfirmed"])("blocks workspace export when access is %s", async reason => {
+    if (reason === "unavailable") {
+      vi.mocked(requestHealth).mockRejectedValueOnce(new Error("Offline"));
+      vi.mocked(requestDiagnostics).mockResolvedValueOnce(buildReadonlyDiagnostics());
+    } else {
+      vi.mocked(requestDiagnostics).mockRejectedValueOnce(new Error("Sign in"));
+    }
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      await click(findButton(view.container, "Export workspace JSON"));
+      await flushEffects();
+      expect(exportWorkspaceJsonRequest).not.toHaveBeenCalled();
+      expect(URL.createObjectURL).not.toHaveBeenCalled();
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it("exports the full workspace bundle from the sidebar with its original JSON numbers", async () => {
-    const backupJson = buildWorkspaceBackupJson();
+    const backupJson = "\uFEFF" + buildWorkspaceBackupJson();
     const actual = await vi.importActual<typeof import("./lib/api")>("./lib/api");
     vi.mocked(exportWorkspaceJsonRequest).mockImplementationOnce(actual.exportWorkspaceJsonRequest);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(backupJson)));
@@ -2184,25 +2360,151 @@ describe("App UI flow", () => {
       const contents = await backup.text();
       expect(contents).toContain('"expected_daily_traffic":9007199254740993');
       expect(contents).toContain('"audience_share_in_test":1.0');
-      expect(contents).toBe(backupJson);
-      expect(view.container.textContent).toContain("Exported workspace backup with 1 project(s).");
+      const bytes = new Uint8Array(await backup.arrayBuffer());
+      expect([...bytes]).toEqual([...new TextEncoder().encode(backupJson)]);
+      expect(view.container.textContent).toContain("Exported workspace backup with 1 project.");
     } finally {
       await view.unmount();
     }
   });
 
-  it("surfaces when an exported workspace backup is signed", async () => {
+  it.each([
+    ["en", "Export workspace JSON", "Exported signed workspace backup with 1 project."],
+    ["ru", ruLocale.sidebarPanel.workspaceBackup.export, "Сохранена подписанная резервная копия. В ней 1\u00a0проект."]
+  ])("surfaces when an exported workspace backup is signed (%s)", async (language, button, expected) => {
     vi.mocked(exportWorkspaceJsonRequest).mockResolvedValueOnce(JSON.stringify(buildWorkspaceBundle({ signed: true })));
 
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    await i18n.changeLanguage(language);
     const view = await renderIntoDocument(<App />);
     try {
       await flushEffects();
-      await click(findButton(view.container, "Export workspace JSON"));
+      await click(findButton(view.container, button));
       await flushEffects();
 
-      expect(view.container.textContent).toContain("Exported signed workspace backup with 1 project(s).");
+      expect(view.container.textContent).toContain(expected);
     } finally {
       await view.unmount();
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it.each([
+    ["invalid JSON", "PRIVATE-EXAMPLE!"],
+    ["missing projects", { projects: undefined }],
+    ["missing analysis history", { analysis_runs: undefined }],
+    ["invalid export history", { export_events: { length: 1 } }],
+    ["missing revisions", { project_revisions: undefined }],
+    ["different counts", { projects: [] }],
+    ["missing integrity", { integrity: null }],
+    ["missing legacy history", { schema_version: 1, integrity: undefined, export_events: undefined }],
+    ["missing counts", { integrity: { checksum_sha256: "a".repeat(64) } }],
+    ["invalid checksum", { integrity: { ...buildWorkspaceBundle().integrity, checksum_sha256: "abc" } }],
+    ["invalid signature", { integrity: { ...buildWorkspaceBundle().integrity, signature_hmac_sha256: true } }],
+    ["missing timestamp", { generated_at: "" }],
+    ["unsupported schema", { schema_version: 4 }]
+  ] as const)("rejects an invalid workspace export before downloading (%s)", async (_, change) => {
+    const invalid = typeof change === "string" ? change : JSON.stringify({ ...buildWorkspaceBundle(), ...change });
+    vi.mocked(exportWorkspaceJsonRequest).mockResolvedValueOnce(invalid);
+    const store = useProjectStore.getState();
+    const message = await store.exportWorkspace();
+
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(message).toBeNull();
+    expect(useProjectStore.getState()).toMatchObject({
+      exportingWorkspace: false,
+      projectError: "The server returned an invalid backup. No file was downloaded."
+    });
+    expect(validateWorkspaceRequest).not.toHaveBeenCalled();
+  });
+
+  it("blocks a workspace download if the response contains invalid UTF-8 in a project name", async () => {
+    const response = workspaceFileWithInvalidNameBytes();
+    const actual = await vi.importActual<typeof import("./lib/api")>("./lib/api");
+    vi.mocked(exportWorkspaceJsonRequest).mockImplementationOnce(actual.exportWorkspaceJsonRequest);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(await response.arrayBuffer())));
+
+    expect(await useProjectStore.getState().exportWorkspace()).toBeNull();
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(useProjectStore.getState()).toMatchObject({
+      exportingWorkspace: false,
+      projectError: "The server returned a backup with invalid UTF-8. No file was downloaded."
+    });
+  });
+
+  it("exports a workspace with no revision history when the declared count is zero", async () => {
+    const { integrity } = buildWorkspaceBundle();
+    const raw = JSON.stringify({
+      ...buildWorkspaceBundle(), schema_version: 2, project_revisions: undefined,
+      integrity: { ...integrity, counts: { ...integrity.counts, project_revisions: 0 } }
+    });
+    vi.mocked(exportWorkspaceJsonRequest).mockResolvedValueOnce(raw);
+    expect(await useProjectStore.getState().exportWorkspace()).toContain("Exported workspace backup");
+    expect(await (vi.mocked(URL.createObjectURL).mock.calls[0][0] as Blob).text()).toBe(raw);
+    expect(validateWorkspaceRequest).not.toHaveBeenCalled();
+  });
+
+  it("preserves HTTP errors when the workspace export request fails", async () => {
+    vi.mocked(exportWorkspaceJsonRequest).mockRejectedValueOnce(new ApiHttpError("Export unavailable", 503));
+    expect(await useProjectStore.getState().exportWorkspace()).toBeNull();
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(useProjectStore.getState()).toMatchObject({ exportingWorkspace: false, projectError: "Export unavailable" });
+  });
+
+  it.each([
+    [409, "workspace_export_incompatible", "Incompatible data",
+      "Проект или его история не соответствуют формату резервной копии. Сохраните копию исходной базы данных."],
+    [409, "workspace_project_unknown_analysis_run", "Invalid last_analysis_run_id",
+      "Последний расчёт проекта отсутствует или относится к другому проекту. Резервная копия не создана."],
+    [409, "workspace_export_unknown_analysis_run", "Invalid analysis_run_id",
+      "В истории экспорта указан расчёт, которого нет или который относится к другому проекту. Резервная копия не создана."],
+    [409, "workspace_export_incompatible", undefined,
+      "Проект или его история не соответствуют формату резервной копии. Сохраните копию исходной базы данных."],
+    [409, "workspace_busy", "Another export is running", "Another export is running"],
+    [503, "workspace_export_incompatible", "Service unavailable", "Service unavailable"]
+  ] as const)("localizes only known workspace export conflicts (%i, %s, %s)", async (status, code, detail, expected) => {
+    const actual = await vi.importActual<typeof import("./lib/api")>("./lib/api");
+    vi.mocked(exportWorkspaceJsonRequest).mockImplementationOnce(actual.exportWorkspaceJsonRequest);
+    const response = new Response(JSON.stringify({ error_code: code, detail }), { status });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response));
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    await i18n.changeLanguage("ru");
+    try {
+      expect(await useProjectStore.getState().exportWorkspace()).toBeNull();
+      expect(useProjectStore.getState()).toMatchObject({ exportingWorkspace: false, projectError: expected });
+      expect(URL.createObjectURL).not.toHaveBeenCalled();
+      expect(validateWorkspaceRequest).not.toHaveBeenCalled();
+    } finally {
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it("allows a new workspace export after an incomplete response and saves the original legacy JSON", async () => {
+    const legacy = JSON.stringify({ schema_version: 1, generated_at: "2026-03-09T00:30:00Z",
+      projects: [], analysis_runs: [], export_events: [] }, null, 2);
+    vi.mocked(exportWorkspaceJsonRequest).mockResolvedValueOnce("null").mockResolvedValueOnce(legacy);
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    await i18n.changeLanguage("ru");
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      const store = useProjectStore.getState();
+      await act(async () => { expect(await store.exportWorkspace()).toBeNull(); });
+      expect(useProjectStore.getState().projectError).toBe("Сервер вернул некорректную резервную копию. Файл не скачан.");
+      expect(view.container.textContent).toContain("Файл не скачан.");
+      await act(async () => { await store.importWorkspace("{"); });
+      expect(view.container.textContent).toContain("Импорт не начался.");
+      await act(async () => { expect(await store.exportWorkspace()).toContain("0\u00a0проектов"); });
+      expect(useProjectStore.getState()).toMatchObject({ exportingWorkspace: false, projectError: "" });
+      expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
+      expect(await (vi.mocked(URL.createObjectURL).mock.calls[0][0] as Blob).text()).toBe(legacy);
+      expect(view.container.textContent).not.toContain("Файл не скачан.");
+      expect(view.container.textContent).toContain("Импорт не начался.");
+      await act(async () => { await store.clearRuntimeApiToken(); });
+      expect(view.container.textContent).not.toContain("Импорт не начался.");
+    } finally {
+      await view.unmount();
+      await i18n.changeLanguage("en");
     }
   });
 
@@ -2355,8 +2657,8 @@ describe("App UI flow", () => {
   it("does not upload a workspace file if write access is lost while reading it", async () => {
     window.sessionStorage.removeItem("ab-test:admin");
     const file = new File([], "backup.json");
-    let finish!: (raw: string) => void;
-    vi.spyOn(file, "text").mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    let finish!: (raw: ArrayBuffer) => void;
+    vi.spyOn(file, "arrayBuffer").mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     const view = await renderIntoDocument(<App />);
     try {
       await flushEffects();
@@ -2365,7 +2667,7 @@ describe("App UI flow", () => {
       expect(useProjectStore.getState().importingWorkspace).toBe(true);
       vi.mocked(requestDiagnostics).mockResolvedValueOnce(buildReadonlyDiagnostics());
       await act(async () => { await useProjectStore.getState().loadBackendDiagnostics(); });
-      await act(async () => { finish(buildWorkspaceBackupJson()); });
+      await act(async () => { finish(new TextEncoder().encode(buildWorkspaceBackupJson()).buffer); });
       expect(validateWorkspaceRequest).not.toHaveBeenCalled();
       expect(importWorkspaceRequest).not.toHaveBeenCalled();
       expect(useProjectStore.getState().importingWorkspace).toBe(false);
@@ -2441,9 +2743,9 @@ describe("App UI flow", () => {
     const file = new File([backupJson], "workspace-backup.json", {
       type: "application/json"
     });
-    let completeRead!: (text: string) => void;
-    const reading = new Promise<string>((resolve) => { completeRead = resolve; });
-    const read = vi.spyOn(file, "text").mockReturnValue(reading);
+    let completeRead!: (bytes: ArrayBuffer) => void;
+    const reading = new Promise<ArrayBuffer>((resolve) => { completeRead = resolve; });
+    const read = vi.spyOn(file, "arrayBuffer").mockReturnValue(reading);
 
     const view = await renderIntoDocument(<App />);
     try {
@@ -2457,7 +2759,7 @@ describe("App UI flow", () => {
       await changeFiles(input, [file]);
       await changeFiles(input, [file]);
       const readsWhilePending = read.mock.calls.length;
-      await act(async () => { completeRead(backupJson); });
+      await act(async () => { completeRead(new TextEncoder().encode(backupJson).buffer); });
       await flushEffects();
 
       expect(readsWhilePending).toBe(1);
@@ -2467,7 +2769,7 @@ describe("App UI flow", () => {
       expect(vi.mocked(importWorkspaceRequest).mock.calls[0]?.[0]).toBe(backupJson);
       expect(listProjectsRequest).toHaveBeenCalledTimes(2);
       expect(view.container.textContent).toContain(
-        "Validated workspace backup (schema v3, checksum aaaaaaaaaaaa...). Imported workspace backup: 1 project(s), 1 analysis run(s), 1 export event(s), 1 revision(s)."
+        "Validated workspace backup (schema v3, checksum aaaaaaaaaaaa...). Imported workspace backup: 1 project, 1 analysis run, 1 export event, 1 revision."
       );
       expect(view.container.textContent).toContain("Imported workspace project");
     } finally {
@@ -2475,7 +2777,11 @@ describe("App UI flow", () => {
     }
   });
 
-  it("reports a file read failure and lets the user retry with a signed backup", async () => {
+  it.each([
+    ["en", "Validated signed workspace backup (schema v3, checksum aaaaaaaaaaaa...)."],
+    ["ru", "Подпись резервной копии проверена (схема v3, контрольная сумма aaaaaaaaaaaa…). " +
+      "Результат импорта — 1\u00a0проект, 1\u00a0расчёт, 1\u00a0запись об экспорте и 1\u00a0версия проекта."]
+  ])("reports a file read failure and lets the user retry with a signed backup (%s)", async (language, expected) => {
     vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce({
       status: "valid",
       schema_version: 3,
@@ -2497,10 +2803,11 @@ describe("App UI flow", () => {
     });
     vi.mocked(listProjectsRequest).mockResolvedValueOnce([]).mockResolvedValueOnce([]);
 
-    const file = new File([JSON.stringify(buildWorkspaceBundle({ signed: true }))], "workspace-backup.json", {
+    const raw = "\uFEFF" + JSON.stringify(buildWorkspaceBundle({ signed: true }));
+    const file = new File([raw], "workspace-backup.json", {
       type: "application/json"
     });
-    vi.spyOn(file, "text").mockRejectedValueOnce(new Error("Backup file could not be read"));
+    vi.spyOn(file, "arrayBuffer").mockRejectedValueOnce(new Error("Backup file could not be read"));
 
     const view = await renderIntoDocument(<App />);
     try {
@@ -2517,9 +2824,152 @@ describe("App UI flow", () => {
       expect(view.container.textContent).toContain("Backup file could not be read");
       expect(validateWorkspaceRequest).not.toHaveBeenCalled();
       expect(importWorkspaceRequest).not.toHaveBeenCalled();
+      i18n.addResourceBundle("ru", "common", ruLocale);
+      await act(async () => { await i18n.changeLanguage(language); });
       await changeFiles(input, [file]);
       await flushEffects();
-      expect(view.container.textContent).toContain("Validated signed workspace backup (schema v3, checksum aaaaaaaaaaaa...).");
+      expect(view.container.textContent).toContain(expected);
+      expect(validateWorkspaceRequest).toHaveBeenCalledWith(raw);
+      expect(importWorkspaceRequest).toHaveBeenCalledWith(raw);
+      expect(view.container.textContent).not.toContain("Backup file could not be read");
+    } finally {
+      await view.unmount();
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it("rejects invalid UTF-8 in a workspace file before it can change a project name", async () => {
+    const store = useProjectStore.getState();
+    await store.loadBackendDiagnostics();
+    const file = workspaceFileWithInvalidNameBytes();
+    expect(await store.importWorkspace(file)).toBeNull();
+    expect(validateWorkspaceRequest).not.toHaveBeenCalled();
+    expect(importWorkspaceRequest).not.toHaveBeenCalled();
+    expect(useProjectStore.getState().projectError).toBe("The backup is not valid UTF-8. Choose another exported file.");
+    expect(useProjectStore.getState().importingWorkspace).toBe(false);
+  });
+
+  it.each([
+    ["en", "The backup file contains invalid JSON. Nothing was imported."],
+    ["ru", "В файле резервной копии ошибка JSON. Импорт не начался."]
+  ])("reports invalid workspace JSON in %s without exposing file contents", async (language, expected) => {
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    await i18n.changeLanguage(language);
+    try {
+      const store = useProjectStore.getState();
+      await store.loadBackendDiagnostics();
+      const file = new File(["PRIVATE-EXAMPLE!"], "backup.json", { type: "application/json" });
+      expect(await store.importWorkspace(file)).toBeNull();
+      expect(useProjectStore.getState().projectError).toBe(expected);
+      expect(validateWorkspaceRequest).not.toHaveBeenCalled();
+      expect(importWorkspaceRequest).not.toHaveBeenCalled();
+      expect(useProjectStore.getState().importingWorkspace).toBe(false);
+      expect(useProjectStore.getState().workspaceRetry).toBeNull();
+    } finally {
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it.each([
+    [422, "validation_error", "invalidFormat"],
+    [400, "workspace_invalid_record", "invalidFormat"],
+    [400, "workspace_project_version_invalid", "invalidProjectVersion"],
+    [400, "workspace_schema_unsupported", "unsupportedSchema"],
+    [400, "workspace_integrity_required", "missingIntegrity"],
+    [400, "workspace_integrity_checksum_missing", "missingIntegrity"],
+    [400, "workspace_integrity_counts_mismatch", "integrityMismatch"],
+    [400, "workspace_integrity_checksum_mismatch", "integrityMismatch"],
+    [400, "workspace_signature_required", "signatureRequired"],
+    [400, "workspace_signature_mismatch", "signatureMismatch"],
+    [400, "workspace_signature_verification_unavailable", "signatureUnavailable"],
+    [400, "workspace_duplicate_project_id", "duplicateRecords"],
+    [400, "workspace_duplicate_analysis_run_id", "duplicateRecords"],
+    [400, "workspace_duplicate_export_event_id", "duplicateRecords"],
+    [400, "workspace_duplicate_project_revision_id", "duplicateRecords"],
+    [400, "workspace_analysis_unknown_project", "invalidLinks"],
+    [400, "workspace_export_unknown_project", "invalidLinks"],
+    [400, "workspace_revision_unknown_project", "invalidLinks"],
+    [400, "workspace_project_unknown_analysis_run", "invalidLinks"],
+    [400, "workspace_export_unknown_analysis_run", "invalidLinks"],
+    [400, "unknown_workspace_error", null],
+    [400, "validation_error", null],
+    [413, "other_upload_error", null],
+    [422, "workspace_signature_mismatch", null],
+    [503, "workspace_integrity_required", null]
+  ] as const)("explains workspace validation rejections before writing (%i, %s)", async (status, code, key) => {
+    const actual = await vi.importActual<typeof import("./lib/api")>("./lib/api");
+    vi.mocked(validateWorkspaceRequest).mockImplementationOnce(actual.validateWorkspaceRequest);
+    const detail = status === 422 && code === "validation_error"
+      ? [{ loc: ["body", "generated_at"], msg: "Field required" }]
+      : "Server explanation";
+    const response = new Response(JSON.stringify({ error_code: code, detail }), { status });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response));
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    await i18n.changeLanguage("ru");
+    try {
+      const store = useProjectStore.getState();
+      await store.loadBackendDiagnostics();
+      expect(await store.importWorkspace(buildWorkspaceBackupJson())).toBeNull();
+      expect(importWorkspaceRequest).not.toHaveBeenCalled();
+      expect(useProjectStore.getState()).toMatchObject({
+        importingWorkspace: false, workspaceImportSubmitted: false, workspaceRetry: null,
+        projectError: key ? ruLocale.sidebarPanel.workspaceBackup[key] : detail
+      });
+    } finally {
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it.each([
+    ["validate", "Request body exceeds limit of 32768 bytes", "32,768 bytes"],
+    ["import", "Request body exceeds limit of 8388608 bytes", "8,388,608 bytes"],
+    ["validate", "Request body exceeds limit of 9007199254740993 bytes", null],
+    ["validate", "Limit on proxy 42 exceeded", null],
+    ["validate", undefined, null]
+  ] as const)("reports the workspace size limit without suggesting edits (%s, %s)", async (stage, detail, limit) => {
+    const actual = await vi.importActual<typeof import("./lib/api")>("./lib/api");
+    if (stage === "validate") {
+      vi.mocked(validateWorkspaceRequest).mockImplementationOnce(actual.validateWorkspaceRequest);
+    } else {
+      vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce(validatedWorkspace);
+      vi.mocked(importWorkspaceRequest).mockImplementationOnce(actual.importWorkspaceRequest);
+    }
+    const response = new Response(JSON.stringify({ error_code: "request_body_too_large", detail }), { status: 413 });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response));
+    const store = useProjectStore.getState();
+    await store.loadBackendDiagnostics();
+    expect(await store.importWorkspace(buildWorkspaceBackupJson())).toBeNull();
+    expect(importWorkspaceRequest).toHaveBeenCalledTimes(stage === "import" ? 1 : 0);
+    expect(useProjectStore.getState()).toMatchObject({
+      importingWorkspace: false, workspaceImportSubmitted: false, workspaceRetry: null,
+      projectError: `The backup exceeds the import limit${limit ? ` (${limit})` : ""}. Keep the file unchanged and contact your administrator.`
+    });
+  });
+
+  it("explains a signature rejection at workspace import and allows another file", async () => {
+    const actual = await vi.importActual<typeof import("./lib/api")>("./lib/api");
+    vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce(validatedWorkspace)
+      .mockResolvedValueOnce({ ...validatedWorkspace, signature_verified: true });
+    vi.mocked(importWorkspaceRequest).mockImplementationOnce(actual.importWorkspaceRequest)
+      .mockResolvedValueOnce(importedWorkspace);
+    const response = new Response(JSON.stringify({ error_code: "workspace_signature_required" }), { status: 400 });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response));
+    const view = await renderIntoDocument(<App />);
+    try {
+      await flushEffects();
+      const store = useProjectStore.getState();
+      const raw = buildWorkspaceBackupJson();
+      const rejection = "This server requires a signed backup. Choose a signed export.";
+      await act(async () => { expect(await store.importWorkspace(raw)).toBeNull(); });
+      expect(useProjectStore.getState()).toMatchObject({ projectError: rejection, workspaceRetry: null });
+      expect(view.container.textContent).toContain(rejection);
+      expect(importWorkspaceRequest).toHaveBeenCalledTimes(1);
+      const signed = JSON.stringify(buildWorkspaceBundle({ signed: true }));
+      await act(async () => { expect(await store.importWorkspace(signed)).toContain("Validated signed workspace backup"); });
+      expect(useProjectStore.getState().projectError).toBe("");
+      expect(validateWorkspaceRequest).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(importWorkspaceRequest).mock.calls).toEqual([[raw], [signed]]);
+      expect(view.container.textContent).not.toContain(rejection);
     } finally {
       await view.unmount();
     }
@@ -2547,7 +2997,10 @@ describe("App UI flow", () => {
     expect(useProjectStore.getState().importingWorkspace).toBe(false);
   });
 
-  it("accepts a legacy empty workspace without revisions or integrity metadata", async () => {
+  it.each([
+    [{}, "revision count unavailable"],
+    [{ imported_project_revisions: 0 }, "0 revisions"]
+  ] as const)("accepts a legacy empty workspace and reports the revision count from %j", async (revisions, expected) => {
     const raw = JSON.stringify({ schema_version: 1, projects: [], analysis_runs: [], export_events: [],
       generated_at: "2026-03-09T00:30:00Z" });
     vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce({
@@ -2555,18 +3008,47 @@ describe("App UI flow", () => {
       counts: { projects: 0, analysis_runs: 0, export_events: 0, project_revisions: 0 }
     });
     vi.mocked(importWorkspaceRequest).mockResolvedValueOnce({
-      status: "imported", imported_projects: 0, imported_analysis_runs: 0, imported_export_events: 0
+      status: "imported", imported_projects: 0, imported_analysis_runs: 0, imported_export_events: 0, ...revisions
     });
     const store = useProjectStore.getState();
     await store.loadBackendDiagnostics();
-    expect(await store.importWorkspace(raw)).toContain("Imported workspace backup: 0 project");
+    const message = await store.importWorkspace(raw);
+    expect(message).toContain(`Imported workspace backup: 0 projects, 0 analysis runs, 0 export events, ${expected}.`);
     expect(importWorkspaceRequest).toHaveBeenCalledWith(raw);
+  });
+
+  it.each([2, 3])("checks the reported %i revisions when only one project has history", async reported => {
+    const backup = buildWorkspaceBundle();
+    const counts = { ...backup.integrity.counts, projects: 2, project_revisions: 2 };
+    const raw = JSON.stringify({
+      ...backup,
+      projects: [...backup.projects, { ...backup.projects[0], id: "project-2", last_analysis_run_id: null }],
+      project_revisions: [...backup.project_revisions, { ...backup.project_revisions[0], id: "rev-2" }],
+      integrity: { ...backup.integrity, counts }
+    });
+    vi.mocked(validateWorkspaceRequest).mockResolvedValueOnce({ ...validatedWorkspace, counts });
+    vi.mocked(importWorkspaceRequest).mockResolvedValueOnce({
+      ...importedWorkspace, imported_projects: 2, imported_project_revisions: reported
+    });
+    const store = useProjectStore.getState();
+    await store.loadBackendDiagnostics();
+    const message = await store.importWorkspace(raw);
+    if (reported === 3) {
+      expect(message).toContain("3 revisions");
+    } else {
+      expect(message).toBeNull();
+      expect(useProjectStore.getState().projectError).toContain("Import could not be confirmed");
+    }
+    expect(importWorkspaceRequest).toHaveBeenCalledTimes(1);
+    expect(importWorkspaceRequest).toHaveBeenCalledWith(raw);
+    expect(useProjectStore.getState().workspaceRetry).toBeNull();
   });
 
   it.each([
     { ...importedWorkspace, status: "failed" },
     { ...importedWorkspace, imported_analysis_runs: 2 },
     { ...importedWorkspace, imported_project_revisions: -1 },
+    { ...importedWorkspace, imported_project_revisions: 2 },
     { ...importedWorkspace, imported_export_events: undefined },
     new SyntaxError("invalid response"),
     new ApiHttpError("Gateway error", 502)
@@ -2610,7 +3092,7 @@ describe("App UI flow", () => {
       vi.mocked(importWorkspaceRequest).mockRejectedValueOnce(limited).mockResolvedValueOnce(importedWorkspace);
       const raw = buildWorkspaceBackupJson();
       const file = new File([raw], "backup.json");
-      const read = vi.spyOn(file, "text").mockResolvedValueOnce(raw);
+      const read = vi.spyOn(file, "arrayBuffer").mockResolvedValueOnce(new TextEncoder().encode(raw).buffer);
       const store = useProjectStore.getState();
       await store.loadBackendDiagnostics();
       await store.importWorkspace(file);
@@ -3561,12 +4043,12 @@ describe("App UI flow", () => {
   it.each(["valid", "malformed", "unreadable"])("ignores a late %s draft file after a manual edit", async (kind) => {
     const text = kind === "valid" ? JSON.stringify(buildDraftTransferFile(buildLoadedPayload())) : "{broken";
     const file = new File([text], `slow-${kind}-draft.json`, { type: "application/json" });
-    let finish!: (value: string) => void;
-    const reading = new Promise<string>(resolve => { finish = resolve; });
-    file.text = async () => {
-      const raw = await reading;
+    let finish!: () => void;
+    const reading = new Promise<void>(resolve => { finish = resolve; });
+    file.arrayBuffer = async () => {
+      await reading;
       if (kind === "unreadable") throw new DOMException("File unavailable", "NotReadableError");
-      return raw;
+      return new TextEncoder().encode(text).buffer;
     };
     const view = await renderIntoDocument(<App />);
     try {
@@ -3576,7 +4058,7 @@ describe("App UI flow", () => {
       expect(findButton(view.container, "Importing...").disabled).toBe(true);
       const name = view.container.querySelector<HTMLInputElement>("#project-project_name")!;
       await changeValue(name, "Edited during import");
-      await act(async () => finish(text));
+      await act(async () => finish());
       expect(name.value).toBe("Edited during import");
       expect(localStorage.getItem(browserDraftStorageKey)).toContain("Edited during import");
       expect(view.container.textContent).not.toContain(file.name);
@@ -3592,7 +4074,7 @@ describe("App UI flow", () => {
     ["{}", "Imported JSON does not match the experiment payload format.", ruLocale.wizardDraft.validation.invalidDraftFormat]
   ])("translates a draft import error in place for %s", async (text, english, russian) => {
     const file = new File([text], "invalid.json", { type: "application/json" });
-    const read = vi.spyOn(file, "text");
+    const read = vi.spyOn(file, "arrayBuffer");
     i18n.addResourceBundle("ru", "common", ruLocale);
     const view = await renderIntoDocument(<App />);
     try {
@@ -3625,10 +4107,36 @@ describe("App UI flow", () => {
     }
   });
 
+  it("keeps the saved draft when an uploaded project name contains malformed UTF-8", async () => {
+    const imported = buildLoadedPayload();
+    imported.project.project_name = "Invalid name";
+    const [start, end] = JSON.stringify(buildDraftTransferFile(imported)).split("Invalid name");
+    const file = new File([start, new Uint8Array([0xff]), end], "damaged-draft.json");
+    i18n.addResourceBundle("ru", "common", ruLocale);
+    const view = await renderIntoDocument(<App />);
+    try {
+      await startNewExperiment(view);
+      await changeValue(view.container.querySelector<HTMLInputElement>("#project-project_name")!, "My draft");
+      const before = localStorage.getItem(browserDraftStorageKey);
+      expect(before).toContain("My draft");
+      const draft = useDraftStore.getState().draft;
+      await changeFiles(view.container.querySelector<HTMLInputElement>("#global-draft-import-input")!, [file]);
+      expect(useAnalysisStore.getState().analysisError).toBe("Choose a draft file saved in UTF-8. Your current draft is unchanged.");
+      expect(findButton(view.container, "Import draft JSON").disabled).toBe(false);
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      expect(view.container.querySelector(".error")?.textContent).toBe(ruLocale.wizardPanel.errors.invalidDraftEncoding);
+      expect(useDraftStore.getState().draft).toBe(draft);
+      expect(localStorage.getItem(browserDraftStorageKey)).toBe(before);
+    } finally {
+      await view.unmount();
+      await i18n.changeLanguage("en");
+    }
+  });
+
   it("shows a localized error without the file system exception when reading a draft fails", async () => {
     const file = new File([], "unreadable.json");
-    file.text = async () => { throw new Error("Internal file path"); };
-    const read = vi.spyOn(file, "text");
+    file.arrayBuffer = async () => { throw new Error("Internal file path"); };
+    const read = vi.spyOn(file, "arrayBuffer");
     i18n.addResourceBundle("ru", "common", ruLocale);
     const view = await renderIntoDocument(<App />);
     try {
@@ -3659,12 +4167,12 @@ describe("App UI flow", () => {
 
     const file = new File(
       [
-        JSON.stringify(buildDraftTransferFile(imported))
+        "\uFEFF" + JSON.stringify(buildDraftTransferFile(imported))
       ],
       "imported-draft.json",
       { type: "application/json" }
     );
-    const read = vi.spyOn(file, "text");
+    const read = vi.spyOn(file, "arrayBuffer");
     i18n.addResourceBundle("ru", "common", ruLocale);
 
     const view = await renderIntoDocument(<App />);

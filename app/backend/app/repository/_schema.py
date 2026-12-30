@@ -185,7 +185,11 @@ def create_webhook_tables(connection: sqlite3.Connection) -> None:
         ON webhook_deliveries (status, last_attempt_at DESC, id DESC)
         """
     )
-    # idx_webhook_deliveries_due is created in migrate_db: on a legacy database the
+    # Audit retention and SQLite's cascade check both look up the event's recipients.
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_event ON webhook_deliveries (event_id)"
+    )
+    # Queue indexes are created in migrate_db: on a legacy database the
     # next_attempt_at column does not exist until the ALTER there has run.
 
 
@@ -507,12 +511,36 @@ def migrate_db(connection: sqlite3.Connection) -> None:
         UPDATE webhook_deliveries
         SET next_attempt_at = COALESCE(last_attempt_at, '1970-01-01T00:00:00+00:00')
         WHERE next_attempt_at IS NULL AND status IN ('pending', 'retrying')
+          AND NOT EXISTS (
+              SELECT 1 FROM audit_log WHERE id = webhook_deliveries.event_id AND action = 'webhook.test'
+          )
         """
     )
     connection.execute(
         """
         CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
         ON webhook_deliveries (status, next_attempt_at)
+        """
+    )
+    # Keep both statuses in delivery order for the worker's single-row claims.
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_ready
+        ON webhook_deliveries (next_attempt_at, id)
+        WHERE status IN ('pending', 'retrying') AND next_attempt_at IS NOT NULL
+        """
+    )
+
+    # Earlier SQLite builds could already have scheduled a synchronous
+    # test. Preserve the recorded outcome and revoke any worker lease.
+    connection.execute(
+        """
+        UPDATE webhook_deliveries
+        SET next_attempt_at = NULL, lease_expires_at = NULL
+        WHERE next_attempt_at IS NOT NULL AND status IN ('pending', 'retrying')
+          AND EXISTS (
+              SELECT 1 FROM audit_log WHERE id = webhook_deliveries.event_id AND action = 'webhook.test'
+          )
         """
     )
 
@@ -522,7 +550,9 @@ def migrate_db(connection: sqlite3.Connection) -> None:
         elif isinstance(payload_json, str):
             try:
                 payload = json.loads(payload_json)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
+                # Leave unreadable designs untouched. Oversized integers and
+                # excessive nesting can fail before the decoder reports syntax.
                 return None
         else:
             return None
@@ -530,8 +560,16 @@ def migrate_db(connection: sqlite3.Connection) -> None:
         if not isinstance(payload, dict):
             return None
         normalized_payload = migrate_named_guardrails(payload)
-        # JsonParam so PostgreSQL JSONB columns get typed Jsonb, not a guessed string.
-        return None if normalized_payload is payload else JsonParam(normalized_payload)
+        if normalized_payload is payload:
+            return None
+        if isinstance(payload_json, dict):
+            return JsonParam(normalized_payload)
+        # An SQLite design can decode but exceed the encoder's nesting limit.
+        # Serialize before binding so an unwritable migration leaves the row intact.
+        try:
+            return JsonParam(json.dumps(normalized_payload))
+        except RecursionError:
+            return None
 
     create_history_tables(connection)
     create_audit_tables(connection)

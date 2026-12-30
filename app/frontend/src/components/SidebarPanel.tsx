@@ -60,7 +60,7 @@ const SidebarPanel = memo(function SidebarPanel() {
       ) : null}
 
       {activeTab === "apiKeys" ? (
-        <ApiKeysTab />
+        <ApiKeysTab adminSession={adminToken.sessionVersion} />
       ) : activeTab === "system" ? (
         <SystemTab auditLog={auditLog} adminToken={adminToken} onImportWorkspace={onImportWorkspace} />
       ) : (

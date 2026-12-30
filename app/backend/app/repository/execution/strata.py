@@ -27,7 +27,7 @@ class _StrataRollupMixin(_BackendCore):
         without a stratum are excluded; the holdout tail is excluded. ``too_many_strata`` flags
         more than ``MAX_STRATA`` distinct strata (rollup skipped).
         """
-        with self._transaction() as connection:
+        with self.read_snapshot() as connection:
             if not self._project_exists(connection, experiment_id):
                 return None
             stratum_rows = connection.execute(

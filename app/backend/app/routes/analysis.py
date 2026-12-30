@@ -546,12 +546,13 @@ def create_analysis_router(
         dependencies=[Depends(require_write_auth)],
     )
     def assign_experiment(experiment_id: str, payload: ExperimentAssignmentRequest) -> ExperimentAssignmentResponse:
-        project = repository.get_project(experiment_id, include_archived=True)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Experiment not found")
-        # Sticky bucketing: honour a previously recorded exposure so the user keeps their
-        # variation even if weights/coverage changed since.
-        existing_exposure = repository.get_user_exposure(experiment_id, payload.user_id)
+        with repository.read_snapshot():
+            project = repository.get_project(experiment_id, include_archived=True)
+            if project is None:
+                raise HTTPException(status_code=404, detail="Experiment not found")
+            # Sticky bucketing: honour a previously recorded exposure so the user keeps their
+            # variation even if weights/coverage changed since.
+            existing_exposure = repository.get_user_exposure(experiment_id, payload.user_id)
         result = build_experiment_assignment(
             experiment_id=experiment_id,
             payload=project["payload"],

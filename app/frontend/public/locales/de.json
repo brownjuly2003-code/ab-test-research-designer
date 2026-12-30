@@ -1434,6 +1434,7 @@
       "analysisCompletedSnapshotFailed": "Analyse abgeschlossen, aber die Snapshot-Metadaten des Projekts konnten nicht gespeichert werden."
     },
     "errors": {
+      "invalidDraftEncoding": "Wählen Sie eine in UTF-8 gespeicherte Entwurfsdatei. Ihr aktueller Entwurf bleibt unverändert.",
       "unexpectedDraftImport": "Unerwarteter Entwurfsimportfehler"
     }
   },
@@ -1517,7 +1518,8 @@
       "saving": "Speichern...",
       "close": "Schließen",
       "test": "Prüfen",
-      "deliveries": "Lieferungen",
+      "deliveries": "Zustellungen",
+      "refreshList": "Webhook-Liste aktualisieren",
       "delete": "Löschen"
     },
     "status": {
@@ -1525,9 +1527,14 @@
       "deleted": "Webhook-Abonnement gelöscht.",
       "loadFailed": "Webhook-Abonnements nicht verfügbar.",
       "createFailed": "Die Erstellung des Webhooks ist fehlgeschlagen.",
-      "testSuccess": "Testlieferung mit HTTP {{code}} abgeschlossen.",
+      "invalidFilter": "Geben Sie einen Ereignisnamen ein oder lassen Sie den Filter leer, um alle Ereignisse zu erhalten.",
+      "testSuccess": "Testereignis zugestellt.",
+      "testPending": "Die Testzustellung steht noch aus.",
+      "testRetrying": "Der Server versucht erneut, das Testereignis zuzustellen.",
+      "testUnconfirmed": "Prüfen Sie vor einem weiteren Test den Zustellungsverlauf.",
       "testFailed": "Der Webhook-Test ist fehlgeschlagen.",
       "deliveriesFailed": "Der Webhook-Übermittlungsverlauf ist nicht verfügbar.",
+      "unconfirmed": "Der Server hat die Änderung nicht bestätigt. Prüfen Sie die Webhook-Liste, bevor Sie es erneut versuchen.",
       "deleteFailed": "Das Löschen des Webhooks ist fehlgeschlagen."
     },
     "fields": {
@@ -1536,7 +1543,7 @@
       "secret": "Geheimnis",
       "format": "Format",
       "scope": "Umfang",
-      "apiKeyId": "API Schlüssel-ID",
+      "apiKeyId": "API-Schlüssel-ID",
       "eventFilter": "Ereignisfilter"
     },
     "placeholders": {
@@ -1547,21 +1554,21 @@
       "eventFilter": "api_key_created, project.archive"
     },
     "formats": {
-      "generic": "generisch",
-      "slack": "locker"
+      "generic": "Generisches JSON",
+      "slack": "Slack"
     },
     "scopes": {
       "global": "Global",
-      "apiKey": "API Schlüssel"
+      "apiKey": "API-Schlüssel"
     },
     "labels": {
-      "enabled": "Ermöglicht",
+      "enabled": "Aktiviert",
       "disabled": "Deaktiviert",
       "targetUrl": "Ziel-URL",
-      "events": "Veranstaltungen",
-      "allEvents": "Alle Veranstaltungen",
-      "apiKeyId": "API Schlüssel-ID",
-      "lastDelivered": "Zuletzt geliefert",
+      "events": "Ereignisse",
+      "allEvents": "Alle Ereignisse",
+      "apiKeyId": "API-Schlüssel-ID",
+      "lastDelivered": "Zuletzt zugestellt",
       "lastError": "Letzter Fehler",
       "never": "Niemals"
     },
@@ -1570,10 +1577,16 @@
       "description": "Konfigurieren Sie einen eingehenden Slack-Webhook oder einen generischen JSON-Endpunkt."
     },
     "drawer": {
-      "title": "Lieferungen: {{name}}",
+      "title": "Zustellungen: {{name}}",
       "description": "Letzte Zustellversuche für dieses Abonnement.",
       "loading": "Lieferungen werden geladen...",
       "empty": "Es wurden noch keine Lieferungen registriert.",
+      "status": {
+        "pending": "Ausstehend",
+        "delivered": "Zugestellt",
+        "failed": "Fehlgeschlagen",
+        "retrying": "Neuer Versuch geplant"
+      },
       "labels": {
         "responseCode": "Antwortcode",
         "attempts": "Versuche",
@@ -1641,6 +1654,38 @@
       "disabled": "Administratorzugriff deaktiviert"
     },
     "workspaceBackup": {
+      "tooLarge": "Die Sicherung überschreitet die Größenbeschränkung für den Import. Lassen Sie die Datei unverändert und wenden Sie sich an die Administration.",
+      "tooLargeWithLimit": "Die Sicherung überschreitet die Größenbeschränkung für den Import ({{limit}} Byte). Lassen Sie die Datei unverändert und wenden Sie sich an die Administration.",
+      "invalidExportEncoding": "Der Server hat eine Sicherung mit ungültiger UTF-8-Kodierung gesendet. Es wurde keine Datei heruntergeladen.",
+      "invalidExport": "Der Server hat eine ungültige Sicherung geliefert. Es wurde keine Datei heruntergeladen.",
+      "incompatibleExport": "Ein Projekt oder sein Verlauf ist mit dem Sicherungsformat nicht kompatibel. Bewahren Sie eine Kopie der Quelldatenbank auf.",
+      "missingProjectAnalysis": "Die letzte Analyse des Projekts fehlt oder gehört zu einem anderen Projekt. Es wurde keine Sicherung erstellt.",
+      "missingExportAnalysis": "Der Exportverlauf verweist auf eine Analyse, die fehlt oder zu einem anderen Projekt gehört. Es wurde keine Sicherung erstellt.",
+      "invalidImportEncoding": "Die Sicherung enthält ungültige UTF-8-Daten. Wählen Sie eine andere Exportdatei.",
+      "invalidJson": "Die Sicherungsdatei enthält ungültiges JSON. Es wurde nichts importiert.",
+      "invalidFormat": "Die Datei entspricht nicht dem Sicherungsformat. Wählen Sie eine aus dem Arbeitsbereich exportierte JSON-Datei.",
+      "invalidProjectVersion": "Die Versionsnummer eines Projekts liegt außerhalb des zulässigen Bereichs dieser Datenbank. Wählen Sie eine andere Sicherung.",
+      "unsupportedSchema": "Dieser Server unterstützt die Version der Sicherung nicht. Prüfen Sie, ob die App-Versionen kompatibel sind.",
+      "missingIntegrity": "In der Sicherung fehlen Angaben zur Integritätsprüfung. Wählen Sie die ursprüngliche Exportdatei.",
+      "integrityMismatch": "Die Integritätsprüfung der Sicherung ist fehlgeschlagen. Wählen Sie die unveränderte Originaldatei.",
+      "signatureRequired": "Dieser Server erfordert eine signierte Sicherung. Wählen Sie eine signierte Exportdatei.",
+      "signatureMismatch": "Die Signatur der Sicherung stimmt nicht überein. Prüfen Sie die Originaldatei und die Signatureinstellungen beider Server.",
+      "signatureUnavailable": "Dieser Server ist nicht für die Signaturprüfung eingerichtet. Wenden Sie sich an die Administration.",
+      "duplicateRecords": "Die Sicherung enthält doppelte Datensatz-IDs. Wählen Sie eine andere Sicherung.",
+      "invalidLinks": "Die Verknüpfungen zwischen Projekten und ihrem Verlauf sind fehlerhaft. Wählen Sie eine andere Sicherung.",
+      "exported": "Arbeitsbereich als Sicherung exportiert ({{projects}}).",
+      "exportedSigned": "Arbeitsbereich als signierte Sicherung exportiert ({{projects}}).",
+      "imported": "Sicherung geprüft (Schema v{{schema}}, Prüfsumme {{checksum}}…). Importiert wurden {{projects}}, {{analysisRuns}}, {{exportEvents}} und {{revisions}}.",
+      "importedSigned": "Signatur der Sicherung geprüft (Schema v{{schema}}, Prüfsumme {{checksum}}…). Importiert wurden {{projects}}, {{analysisRuns}}, {{exportEvents}} und {{revisions}}.",
+      "revisionsUnavailable": "eine unbekannte Anzahl an Versionen",
+      "projects_one": "{{total}} Projekt",
+      "projects_other": "{{total}} Projekte",
+      "analysisRuns_one": "{{total}} Analyselauf",
+      "analysisRuns_other": "{{total}} Analyseläufe",
+      "exportEvents_one": "{{total}} Exportereignis",
+      "exportEvents_other": "{{total}} Exportereignisse",
+      "revisions_one": "{{total}} Version",
+      "revisions_other": "{{total}} Versionen",
       "paused": "Import angehalten.",
       "resume": "Import fortsetzen",
       "cancel": "Import abbrechen",
@@ -1648,7 +1693,7 @@
       "importUnconfirmed": "Der Import konnte nicht bestätigt werden. Prüfen Sie vor einem erneuten Versuch Ihre Projekte, um Duplikate zu vermeiden.",
       "accessChanged": "Import des Arbeitsbereichs gestoppt. Prüfen Sie Ihre Schreibrechte und wählen Sie die Datei erneut aus.",
       "title": "Sicherung des Arbeitsbereichs",
-      "systemDescription": "Exportieren oder importieren Sie den gesamten SQLite-Arbeitsbereich, einschließlich gespeicherter Projekte, Verlauf, Exporte und Revisionen.",
+      "systemDescription": "Exportieren oder importieren Sie den Arbeitsbereich mit gespeicherten Projekten, Verlauf, Exporten und Revisionen.",
       "projectsDescription": "Speichere deinen gesamten Arbeitsbereich in einer Datei oder stelle ihn aus einem Backup wieder her.",
       "exporting": "Exportieren...",
       "export": "Arbeitsbereich exportieren JSON",
@@ -1674,10 +1719,12 @@
         "storage": "Lagerung",
         "latestProjectUpdate": "Neuestes Projekt-Update",
         "sqlitePath": "SQLite-Pfad",
-        "sqliteParent": "SQLite-Elternteil",
+        "sqliteParent": "SQLite-Verzeichnis",
+        "postgresUrl": "PostgreSQL-URL",
+        "postgresHost": "PostgreSQL-Host",
         "storageFootprint": "Speicherbedarf",
         "sqliteMode": "SQLite-Modus",
-        "sqliteWriteProbe": "SQLite-Schreibprobe",
+        "writeProbe": "{{database}}-Schreibtest",
         "workspaceBackups": "Arbeitsbereich-Backups",
         "frontendDist": "Frontend-Dist",
         "timingHeaders": "Timing-Header",
@@ -1691,12 +1738,14 @@
         "bodyLimits": "Körperliche Grenzen"
       },
       "values": {
-        "db": "db",
-        "freeDisk": "freie Festplatte",
+        "db": "Datenbank",
+        "freeDisk": "freier Speicherplatz",
+        "schemaVersion": "Schemaversion {{version}}",
+        "isolationLevel": "Standardisolationsstufe",
         "userVersion": "user_version",
-        "busyTimeout": "beschäftigte Auszeit",
-        "pass": "passieren",
-        "fail": "scheitern",
+        "busyTimeout": "Wartezeit bei Sperren",
+        "pass": "erfolgreich",
+        "fail": "fehlgeschlagen",
         "hmacSigned": "HMAC unterzeichnet",
         "checksumOnly": "Nur Prüfsumme",
         "enabled": "ermöglicht",
@@ -1705,7 +1754,8 @@
         "missing": "fehlen",
         "timeout": "Time-out",
         "attempts": "Versuche",
-        "requests": "Anfragen",
+        "requests_one": "{{total}} Anfrage",
+        "requests_other": "{{total}} Anfragen",
         "ok": "OK",
         "none": "keiner",
         "authRejects": "Auth lehnt ab",
@@ -1731,7 +1781,7 @@
       "withSnapshotsCount_one": "{{count}} mit Schnappschüssen",
       "withSnapshotsCount_other": "{{count}} mit Schnappschüssen",
       "draftChanged": "Entwurf geändert",
-      "sqliteWritable": "SQLite beschreibbar",
+      "writable": "{{database}} beschreibbar",
       "readOnlyApi": "Schreibgeschützt API",
       "snapshotCoverage": "{{ready}} bereit | {{withoutSavedAnalysis}} ohne gespeicherte Analyse",
       "exportCoverage_one": "{{count}} wurde mindestens einmal exportiert",
@@ -1755,24 +1805,24 @@
     },
     "auditLog": {
       "title": "Audit-Protokoll",
-      "description": "Aktuelle Schreibaktivitäten im gesamten Arbeitsbereich, mit optionaler Filterung nach gespeichertem Projekt.",
-      "refreshing": "Erfrischend...",
+      "description": "Letzte Änderungen im Arbeitsbereich. Wählen Sie ein Projekt aus, um nur dessen Einträge zu sehen.",
+      "refreshing": "Wird aktualisiert…",
       "refresh": "Audit-Protokoll aktualisieren",
-      "export": "Audit-CSV exportieren",
+      "export": "Protokoll als CSV exportieren",
       "projectFilter": "Projektfilter",
       "allProjects": "Alle Projekte",
       "unavailable": "Audit-Protokoll nicht verfügbar.",
-      "loading": "Prüfprotokoll wird geladen...",
+      "loading": "Audit-Protokoll wird geladen…",
       "showingEntries_one": "{{visible}} von {{total}} Eintrag wird angezeigt.",
-      "showingEntries_other": "Zeigt {{visible}} von {{total}} Einträgen.",
-      "workspace": "Arbeitsplatz",
+      "showingEntries_other": "Angezeigte Einträge ({{visible}} von {{total}})",
+      "workspace": "Arbeitsbereich",
       "unknownActor": "unbekannt",
       "noEntries": "Es wurden noch keine Audit-Einträge erfasst.",
       "columns": {
         "time": "Zeit",
         "action": "Aktion",
         "project": "Projekt",
-        "actor": "Schauspieler"
+        "actor": "Ausgeführt von"
       }
     },
     "activeProject": {
@@ -1928,7 +1978,8 @@
       "unknownWorkspace": "Workspace",
       "notConfigured": "Lege Slack-Client-ID, Client-Secret und Signing-Secret vor der Installation fest.",
       "readyToInstall": "Bereit zur Installation in einem Slack-Workspace.",
-      "statusUnavailable": "Slack-Status nicht verfügbar."
+      "statusUnavailable": "Slack-Status nicht verfügbar.",
+      "sessionRequired": "Geben Sie unter „System“ ein API-Sitzungstoken mit Lese- oder Schreibzugriff ein, um den Slack-Status zu prüfen."
     }
   },
   "livePreview": {
@@ -1981,10 +2032,13 @@
       "revoking": "Wird widerrufen...",
       "delete": "Löschen",
       "deleting": "Wird gelöscht...",
+      "refreshList": "Schlüsselliste aktualisieren",
       "copyKey": "Schlüssel kopieren"
     },
     "status": {
       "loadFailed": "API-Schlüssel-Liste nicht verfügbar.",
+      "unconfirmed": "Die Änderung konnte nicht bestätigt werden. Prüfen Sie die Schlüsselliste, bevor Sie es erneut versuchen.",
+      "lostSecret": "Wenn der neue Schlüssel aufgeführt ist, widerrufen Sie ihn, bevor Sie einen Ersatz erstellen. Sein Geheimnis lässt sich nicht wiederherstellen.",
       "createFailed": "API-Schlüssel konnte nicht erstellt werden.",
       "revokeFailed": "API-Schlüssel konnte nicht widerrufen werden.",
       "deleteFailed": "API-Schlüssel konnte nicht gelöscht werden.",

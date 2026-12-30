@@ -39,9 +39,10 @@ This is a **local-first** tool; the documented threat model and its accepted tra
   `AB_API_TOKEN` and remains allowed for recovery). Auth stays enabled whatever the key table
   holds, so deleting key rows outside the API cannot reopen anonymous writes; `/readyz` then
   reports `auth_mode=closed` instead of `open` (I-02, `docs/specs/production-auth.md`).
-- Issued API keys are **read** or **write** only. Operator surfaces (`/api/v1/keys`,
-  `/api/v1/webhooks`) require the static `AB_ADMIN_TOKEN`; a database key never grants
-  operator access (legacy `scope=admin` keys are normalized to `write` on startup).
+- Issued API keys are **read** or **write** only. Managing keys or webhooks requires
+  the static `AB_ADMIN_TOKEN`. Both preview and deletion at `/api/v1/admin/retention/purge`
+  require the same token, except on an open `AB_ENV=local` installation without authentication.
+  A database key never grants operator access. Startup converts legacy `scope=admin` keys to `write`.
 
 ## Dependency and code scanning
 

@@ -1427,6 +1427,7 @@
       "analysisCompletedSnapshotFailed": "分析已完成，但项目快照元数据未能保存。"
     },
     "errors": {
+      "invalidDraftEncoding": "请选择以 UTF-8 编码保存的草稿文件。当前草稿未更改。",
       "unexpectedDraftImport": "意外的草稿导入错误"
     }
   },
@@ -1500,17 +1501,18 @@
     }
   },
   "webhooks": {
-    "title": "网络钩子",
+    "title": "Webhook",
     "description": "将审核事件发送到 Slack 或通用 HTTP 端点。",
     "loading": "正在加载 webhook 订阅...",
     "empty": "还没有 webhook 订阅。",
     "actions": {
-      "create": "创建网络钩子",
-      "save": "保存网络钩子",
+      "create": "创建 Webhook",
+      "save": "保存 Webhook",
       "saving": "保存...",
       "close": "关闭",
       "test": "测试",
-      "deliveries": "交货",
+      "deliveries": "投递记录",
+      "refreshList": "刷新 Webhook 列表",
       "delete": "删除"
     },
     "status": {
@@ -1518,59 +1520,70 @@
       "deleted": "Webhook 订阅已删除。",
       "loadFailed": "Webhook 订阅不可用。",
       "createFailed": "Webhook 创建失败。",
-      "testSuccess": "测试交付已完成，HTTP {{code}}。",
+      "invalidFilter": "请输入事件名称。若要接收所有事件，请将筛选条件留空。",
+      "testSuccess": "测试事件已送达。",
+      "testPending": "测试事件等待投递。",
+      "testRetrying": "服务器将重新投递测试事件。",
+      "testUnconfirmed": "再次发送测试事件前，请先查看投递历史。",
       "testFailed": "Webhook 测试失败。",
       "deliveriesFailed": "Webhook 传送历史记录不可用。",
+      "unconfirmed": "服务器未确认更改。请先检查 Webhook 列表，再重试。",
       "deleteFailed": "Webhook 删除失败。"
     },
     "fields": {
-      "name": "姓名",
-      "targetUrl": "目标URL",
-      "secret": "秘密",
+      "name": "名称",
+      "targetUrl": "目标 URL",
+      "secret": "签名密钥",
       "format": "格式",
       "scope": "范围",
       "apiKeyId": "API 密钥 ID",
-      "eventFilter": "事件过滤器"
+      "eventFilter": "事件筛选条件"
     },
     "placeholders": {
       "name": "合作伙伴提醒",
       "targetUrl": "https://example.com/webhook",
       "secret": "共享签名秘密",
       "apiKeyId": "粘贴现有的 API 密钥 ID",
-      "eventFilter": "api_key_created，项目.archive"
+      "eventFilter": "api_key_created, project.archive"
     },
     "formats": {
-      "generic": "通用的",
-      "slack": "松弛"
+      "generic": "通用 JSON",
+      "slack": "Slack"
     },
     "scopes": {
-      "global": "全球的",
-      "apiKey": "API钥匙"
+      "global": "全局",
+      "apiKey": "API 密钥"
     },
     "labels": {
-      "enabled": "启用",
-      "disabled": "残疾人",
-      "targetUrl": "目标URL",
-      "events": "活动",
-      "allEvents": "所有活动",
+      "enabled": "已启用",
+      "disabled": "已停用",
+      "targetUrl": "目标 URL",
+      "events": "事件",
+      "allEvents": "所有事件",
       "apiKeyId": "API 密钥 ID",
-      "lastDelivered": "最后交付",
-      "lastError": "最后一个错误",
-      "never": "绝不"
+      "lastDelivered": "上次送达时间",
+      "lastError": "上次出错时间",
+      "never": "暂无"
     },
     "createDialog": {
-      "title": "创建网络钩子",
+      "title": "创建 Webhook",
       "description": "配置 Slack 传入 Webhook 或通用 JSON 端点。"
     },
     "drawer": {
-      "title": "交货：{{name}}",
-      "description": "此订阅的最近交付尝试。",
-      "loading": "正在加载交货...",
-      "empty": "尚未记录交货情况。",
+      "title": "投递记录：{{name}}",
+      "description": "此订阅最近的投递尝试。",
+      "loading": "正在加载投递记录…",
+      "empty": "暂无投递记录。",
+      "status": {
+        "pending": "等待投递",
+        "delivered": "已送达",
+        "failed": "投递失败",
+        "retrying": "等待重试"
+      },
       "labels": {
         "responseCode": "响应码",
-        "attempts": "尝试",
-        "lastAttempt": "最后一次尝试",
+        "attempts": "尝试次数",
+        "lastAttempt": "上次尝试时间",
         "error": "错误"
       }
     }
@@ -1634,6 +1647,34 @@
       "disabled": "管理员访问权限已禁用"
     },
     "workspaceBackup": {
+      "tooLarge": "备份大小超过导入限制。请保留原始文件并联系管理员。",
+      "tooLargeWithLimit": "备份大小超过导入限制（{{limit}} 字节）。请保留原始文件并联系管理员。",
+      "invalidExportEncoding": "服务器返回的备份含有无效的 UTF-8 编码。未下载任何文件。",
+      "invalidExport": "服务器返回的备份无效。未下载任何文件。",
+      "incompatibleExport": "项目或其历史记录不符合备份格式。请保留源数据库的副本。",
+      "missingProjectAnalysis": "项目的上次分析不存在或属于其他项目。未创建备份。",
+      "missingExportAnalysis": "导出记录引用的分析不存在或属于其他项目。未创建备份。",
+      "invalidImportEncoding": "备份的 UTF-8 编码无效。请选择其他导出文件。",
+      "invalidJson": "备份文件的 JSON 格式有误。未导入任何数据。",
+      "invalidFormat": "文件不符合备份格式。请选择从工作区导出的 JSON 文件。",
+      "invalidProjectVersion": "某个项目的版本号超出了此数据库支持的范围。请选择其他备份。",
+      "unsupportedSchema": "此服务器不支持该备份版本。请检查应用版本是否兼容。",
+      "missingIntegrity": "备份缺少验证完整性所需的信息。请选择原始导出文件。",
+      "integrityMismatch": "备份未通过完整性验证。请选择未经修改的原始导出文件。",
+      "signatureRequired": "此服务器要求备份带有签名。请选择带签名的导出文件。",
+      "signatureMismatch": "备份签名不匹配。请检查原始文件和两台服务器的签名设置。",
+      "signatureUnavailable": "此服务器尚未配置签名验证。请联系管理员。",
+      "duplicateRecords": "备份中有重复的记录 ID。请选择其他备份。",
+      "invalidLinks": "备份中的项目与历史记录之间的关联无效。请选择其他备份。",
+      "exported": "已导出工作区备份，包含{{projects}}。",
+      "exportedSigned": "已导出带签名的工作区备份，包含{{projects}}。",
+      "imported": "工作区备份已验证（架构版本 v{{schema}}，校验和 {{checksum}}…）。已导入{{projects}}、{{analysisRuns}}、{{exportEvents}}和{{revisions}}。",
+      "importedSigned": "工作区备份签名已验证（架构版本 v{{schema}}，校验和 {{checksum}}…）。已导入{{projects}}、{{analysisRuns}}、{{exportEvents}}和{{revisions}}。",
+      "revisionsUnavailable": "数量未知的修订版本",
+      "projects": "{{total}} 个项目",
+      "analysisRuns": "{{total}} 次分析",
+      "exportEvents": "{{total}} 条导出记录",
+      "revisions": "{{total}} 个修订版本",
       "paused": "导入已暂停。",
       "resume": "继续导入",
       "cancel": "取消导入",
@@ -1641,7 +1682,7 @@
       "importUnconfirmed": "无法确认导入结果。请先检查项目列表再重试，以免重复导入。",
       "accessChanged": "工作区导入已停止。请检查写入权限并重新选择文件。",
       "title": "工作区备份",
-      "systemDescription": "导出或导入完整的 SQLite 工作区，包括保存的项目、历史记录、导出和修订。",
+      "systemDescription": "导出或导入工作区，包括已保存的项目、历史记录、导出记录和修订版本。",
       "projectsDescription": "将整个工作区保存为文件，或从备份中恢复。",
       "exporting": "出口...",
       "export": "导出工作区 JSON",
@@ -1667,10 +1708,12 @@
         "storage": "贮存",
         "latestProjectUpdate": "最新项目更新",
         "sqlitePath": "SQLite路径",
-        "sqliteParent": "SQLite家长",
+        "sqliteParent": "SQLite 所在目录",
+        "postgresUrl": "PostgreSQL 连接地址",
+        "postgresHost": "PostgreSQL 主机",
         "storageFootprint": "存储占用空间",
         "sqliteMode": "SQLite模式",
-        "sqliteWriteProbe": "SQLite写探针",
+        "writeProbe": "{{database}} 写入测试",
         "workspaceBackups": "工作区备份",
         "frontendDist": "前端分布",
         "timingHeaders": "计时标头",
@@ -1685,10 +1728,12 @@
       },
       "values": {
         "db": "数据库",
-        "freeDisk": "空闲磁盘",
-        "userVersion": "用户版本",
-        "busyTimeout": "繁忙超时",
-        "pass": "经过",
+        "freeDisk": "可用磁盘空间",
+        "schemaVersion": "架构版本 {{version}}",
+        "isolationLevel": "默认隔离级别",
+        "userVersion": "user_version",
+        "busyTimeout": "锁等待超时",
+        "pass": "通过",
         "fail": "失败",
         "hmacSigned": "HMAC 已签名",
         "checksumOnly": "仅校验和",
@@ -1698,8 +1743,8 @@
         "missing": "丢失的",
         "timeout": "暂停",
         "attempts": "尝试",
-        "requests": "要求",
-        "ok": "好的",
+        "requests": "{{total}} 个请求",
+        "ok": "成功",
         "none": "没有任何",
         "authRejects": "授权拒绝",
         "bodyRejects": "身体排斥",
@@ -1724,7 +1769,7 @@
       "withSnapshotsCount_one": "{{count}} 带快照",
       "withSnapshotsCount_other": "{{count}} 带快照",
       "draftChanged": "草稿已更改",
-      "sqliteWritable": "SQLite可写",
+      "writable": "{{database}} 可写",
       "readOnlyApi": "只读 API",
       "snapshotCoverage": "{{ready}} 准备好了 | {{withoutSavedAnalysis}} 不保存分析",
       "exportCoverage_one": "{{count}} 至少导出一次",
@@ -1747,25 +1792,25 @@
       }
     },
     "auditLog": {
-      "title": "审核日志",
-      "description": "工作区中最近的写入活动，可以选择按保存的项目进行过滤。",
-      "refreshing": "清爽...",
-      "refresh": "刷新审核日志",
-      "export": "出口审核CSV",
-      "projectFilter": "项目过滤器",
+      "title": "审计日志",
+      "description": "查看工作区最近的更改。选择项目后，仅显示该项目的事件。",
+      "refreshing": "正在刷新…",
+      "refresh": "刷新审计日志",
+      "export": "导出 CSV 日志",
+      "projectFilter": "按项目筛选",
       "allProjects": "所有项目",
-      "unavailable": "审核日志不可用。",
-      "loading": "正在加载审核日志...",
-      "showingEntries_one": "显示 {{total}} 条目的 {{visible}}。",
-      "showingEntries_other": "显示 {{total}} 条目中的 {{visible}}。",
-      "workspace": "工作空间",
+      "unavailable": "审计日志暂不可用。",
+      "loading": "正在加载审计日志…",
+      "showingEntries_one": "共 {{total}} 条记录，已显示 {{visible}} 条。",
+      "showingEntries_other": "共 {{total}} 条记录，已显示 {{visible}} 条。",
+      "workspace": "工作区",
       "unknownActor": "未知",
-      "noEntries": "尚未记录审核条目。",
+      "noEntries": "暂无审计记录。",
       "columns": {
         "time": "时间",
-        "action": "行动",
+        "action": "操作",
         "project": "项目",
-        "actor": "演员"
+        "actor": "操作人"
       }
     },
     "activeProject": {
@@ -1890,8 +1935,8 @@
     },
     "status": {
       "readOnlyMode": "后端以只读模式运行。",
-      "auditExported": "审核日志导出为 CSV.",
-      "auditExportFailed": "审核导出失败。",
+      "auditExported": "审计日志已导出为 CSV 文件。",
+      "auditExportFailed": "审计日志导出失败。",
       "returnedToCurrentResults": "返回当前内存中的分析结果。",
       "closedSnapshotPreview": "关闭保存的快照预览。",
       "openedSnapshotFromHistory": "从项目历史记录中打开保存的分析快照。",
@@ -1920,7 +1965,8 @@
       "unknownWorkspace": "工作区",
       "notConfigured": "在安装前设置 Slack 客户端 ID、客户端密钥和签名密钥。",
       "readyToInstall": "可安装到 Slack 工作区。",
-      "statusUnavailable": "Slack 状态不可用。"
+      "statusUnavailable": "Slack 状态不可用。",
+      "sessionRequired": "请在“系统”选项卡中输入具有读取或写入权限的 API 会话令牌，以查看 Slack 状态。"
     }
   },
   "livePreview": {
@@ -1973,10 +2019,13 @@
       "revoking": "撤销中...",
       "delete": "删除",
       "deleting": "删除中...",
+      "refreshList": "刷新密钥列表",
       "copyKey": "复制密钥"
     },
     "status": {
       "loadFailed": "无法加载 API 密钥列表。",
+      "unconfirmed": "无法确认更改是否生效。请先检查密钥列表，再重试。",
+      "lostSecret": "如果列表中有新密钥，请先撤销它，再创建替代密钥。密钥的秘密值无法恢复。",
       "createFailed": "创建 API 密钥失败。",
       "revokeFailed": "撤销 API 密钥失败。",
       "deleteFailed": "删除 API 密钥失败。",

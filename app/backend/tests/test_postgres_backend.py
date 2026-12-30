@@ -1,14 +1,19 @@
 import json
 import sys
+import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -24,6 +29,7 @@ from app.backend.app.evidence.jobs import (
     create_evidence_job,
     succeed_evidence_job,
 )
+from app.backend.app.evidence.review_handoff import verify_review_handoff
 from app.backend.app.evidence.sql_job_store import SqlEvidenceJobStore
 from app.backend.app.evidence.sql_run_store import SqlEvidenceRunStore
 from app.backend.app.evidence.storage import EvidenceJobCoordinator
@@ -31,19 +37,65 @@ from app.backend.app.main import create_app
 from app.backend.app.repository import ProjectRepository, create_backend
 from app.backend.app.repository._migrations import (
     EXPECTED_POSTGRES_SCHEMA_VERSION,
+    MIGRATION_ADVISORY_LOCK_KEY,
     POSTGRES_MIGRATIONS,
+    apply_pending_migrations,
 )
 from app.backend.app.repository._utils import JsonParam
+from app.backend.app.routes.system import create_system_router
+from app.backend.app.services.webhook_service import WebhookService
 from app.backend.tests.evidence_run_fixtures import completed_asos_run
 from app.backend.tests.postgres_fixtures import isolated_postgres
+from app.backend.tests.test_audit_export import check_complete_audit_export
+from app.backend.tests.test_audited_writes import (
+    AUDITED_WRITES,
+    KEY_WRITES,
+    check_audited_write,
+)
 from app.backend.tests.test_project_list_snapshots import (
     check_legacy_analysis_snapshot_visibility,
     check_listed_analysis_duration,
     check_listed_planned_durations,
     check_tied_project_pages,
 )
+from app.backend.tests.test_read_snapshot_routes import API_READS, check_api_snapshot
+from app.backend.tests.test_read_snapshots import (
+    EXECUTION_READS,
+    WORKSPACE_READS,
+    WRITE_RESULTS,
+    check_audit_page_during_insert,
+    check_independent_readers,
+    check_nested_reads,
+)
+from app.backend.tests.test_retention_purge import (
+    check_audit_retention_preserves_queue,
+    check_purge_retention_dry_run_and_delete,
+    check_retention_admin_api,
+    check_retention_preview_snapshot,
+    check_retention_rollback,
+    check_webhook_retention,
+)
+from app.backend.tests.test_webhook_service import (
+    WORKER_RACES,
+    _create_subscription,
+    _deliveries,
+    _log_event,
+    check_binary_webhook_response,
+    check_contended_webhook_claim,
+    check_manual_retry_upgrade,
+    check_slow_webhook_body,
+    check_subscription_timestamps,
+    check_trickling_webhook_body,
+    check_webhook_batch_handoff,
+    check_webhook_history_order,
+    check_webhook_lease_per_attempt,
+    check_webhook_queue_age_without_timezone,
+    check_worker_race,
+)
 from app.backend.tests.test_workspace_snapshot import (
     check_export_during_project_creation,
+    check_restore_preserves_tied_project_pages,
+    check_workspace_project_version_bounds,
 )
 
 
@@ -116,8 +168,26 @@ def _payload(name: str, metric_type: str) -> dict:
 
 
 @pytest.fixture(scope="module")
-def postgres_repository():
-    with isolated_postgres() as url, closing(ProjectRepository(url, pool_size=4)) as repository:
+def postgres_server():
+    with isolated_postgres() as url:
+        yield url
+
+
+@pytest.fixture
+def postgres_database(postgres_server):
+    # Real commits from other connections survive a transaction rollback in the test.
+    # Share only the disposable server. Each test gets its own empty workspace.
+    import psycopg
+
+    schema = f"test_{uuid.uuid4().hex}"
+    with psycopg.connect(postgres_server) as admin:
+        admin.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(psycopg.sql.Identifier(schema)))
+    return f"{postgres_server}?options=-csearch_path%3D{schema}"
+
+
+@pytest.fixture
+def postgres_repository(postgres_database):
+    with closing(ProjectRepository(postgres_database, pool_size=4)) as repository:
         yield repository
 
 
@@ -133,6 +203,42 @@ def test_postgres_backend_round_trips_project_reads_and_queries() -> None:
             binary_project["id"],
             continuous_project["id"],
         }
+
+
+def test_postgres_replicas_can_initialize_the_same_empty_schema(postgres_database):
+    start = Barrier(3)
+
+    def initialize():
+        start.wait(timeout=10)
+        with closing(ProjectRepository(postgres_database, pool_size=1)) as repo:
+            return repo.read_applied_schema_version()
+
+    with ThreadPoolExecutor(max_workers=start.parties) as executor:
+        replicas = [executor.submit(initialize) for _ in range(start.parties)]
+        for replica in replicas:
+            assert replica.result() == EXPECTED_POSTGRES_SCHEMA_VERSION
+
+
+def test_postgres_startup_timeout_closes_the_failed_pool(postgres_database):
+    import psycopg
+
+    name = f"startup_{uuid.uuid4().hex}"
+    # Append a timeout to the fixture's search_path connection option.
+    url = f"{postgres_database}%20-clock_timeout%3D200ms&application_name={name}"
+    with psycopg.connect(postgres_database, autocommit=True) as peer:
+        with peer.transaction():
+            peer.execute("SELECT pg_advisory_xact_lock(%s)", (MIGRATION_ADVISORY_LOCK_KEY,))
+            # A caller can retain the exception for logging or retry diagnostics.
+            with pytest.raises(psycopg.errors.LockNotAvailable) as failure:
+                ProjectRepository(url, pool_size=1)
+
+        # The server can take a moment to notice that the client closed the socket.
+        deadline = time.monotonic() + 3
+        while peer.execute("SELECT 1 FROM pg_stat_activity WHERE application_name = %s", (name,)).fetchone():
+            assert time.monotonic() < deadline, "Failed startup left a database connection open"
+            time.sleep(0.01)
+        assert failure.value.sqlstate == "55P03"
+        assert peer.execute("SELECT to_regclass('projects')").fetchone() == (None,)
 
 
 def test_postgres_backend_handles_concurrent_writes() -> None:
@@ -151,6 +257,25 @@ def test_postgres_backend_handles_concurrent_writes() -> None:
 
 def test_postgres_workspace_export_reads_one_snapshot(postgres_repository, monkeypatch) -> None:
     check_export_during_project_creation(postgres_repository, monkeypatch)
+
+
+def test_postgres_workspace_restore_preserves_tied_project_pages(tmp_path, postgres_repository) -> None:
+    source = ProjectRepository(str(tmp_path / "source.sqlite3"))
+    check_restore_preserves_tied_project_pages(source, postgres_repository)
+
+
+def test_postgres_workspace_project_version_bounds(tmp_path, postgres_database, monkeypatch) -> None:
+    from app.backend.tests.test_projects_api import _payload as project_payload
+
+    monkeypatch.setenv("AB_DATABASE_URL", postgres_database)
+    get_settings.cache_clear()
+    try:
+        with closing(ProjectRepository(str(tmp_path / "source.sqlite3"))) as source, TestClient(create_app()) as client:
+            source.create_project(project_payload("First"))
+            source.create_project(project_payload("Second"))
+            check_workspace_project_version_bounds(source, client, 32)
+    finally:
+        get_settings.cache_clear()
 
 
 def test_postgres_backend_workspace_export_import_round_trip(postgres_repository) -> None:
@@ -230,6 +355,508 @@ def test_postgres_backend_audit_log_round_trip(postgres_repository) -> None:
     listed = repo.list_audit_entries(project_id=project["id"])
     actions = [entry["action"] for entry in listed["entries"]]
     assert "project_updated" in actions
+
+
+def test_postgres_audit_retention_preserves_queue(postgres_repository):
+    check_audit_retention_preserves_queue(postgres_repository)
+
+
+def test_postgres_webhook_retention(postgres_repository):
+    check_webhook_retention(postgres_repository)
+
+
+def test_postgres_retention_rollback(postgres_repository):
+    from psycopg.errors import ForeignKeyViolation
+
+    check_retention_rollback(postgres_repository, ForeignKeyViolation)
+
+
+def test_postgres_retention_preview_snapshot(postgres_repository, monkeypatch):
+    check_retention_preview_snapshot(postgres_repository, monkeypatch)
+
+
+def test_postgres_purge_retention_dry_run_and_delete(postgres_repository):
+    check_purge_retention_dry_run_and_delete(postgres_repository)
+
+
+def test_postgres_retention_admin_api(postgres_database, monkeypatch):
+    check_retention_admin_api(postgres_database, monkeypatch)
+
+
+@pytest.fixture
+def outbox_repository(request, postgres_database):
+    with closing(ProjectRepository(postgres_database, pool_size=request.param)) as repo:
+        repo._backend._pool.timeout = 1.0
+        service = WebhookService(repo, environment="test")
+        repo.set_webhook_service(service)
+        try:
+            yield repo
+        finally:
+            service.shutdown()
+
+
+@pytest.mark.parametrize("outbox_repository", [2], indirect=True)
+@pytest.mark.parametrize("scenario", WORKER_RACES)
+def test_postgres_webhook_worker_race(outbox_repository, monkeypatch, scenario):
+    check_worker_race(outbox_repository, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("outbox_repository", [2], indirect=True)
+def test_postgres_contended_webhook_claim(outbox_repository, monkeypatch):
+    check_contended_webhook_claim(outbox_repository, monkeypatch)
+
+
+@pytest.mark.parametrize("version", [14, 19])
+def test_postgres_upgrade_keeps_manual_tests_out_of_the_queue(postgres_repository, version):
+    repo = postgres_repository
+    sub_id = _create_subscription(repo)["id"]
+    # Before the outbox, a crash could leave both deliveries pending with
+    # no schedule. Migration 15 scheduled both, including the manual test.
+    due = None if version == 14 else "1970-01-01T00:00:00+00:00"
+    manual = repo.create_webhook_delivery(
+        subscription_id=sub_id, event_id=_log_event(repo, action="webhook.test")["id"],
+        next_attempt_at=due, enqueue=False,
+    )
+    normal = repo.create_webhook_delivery(
+        subscription_id=sub_id, event_id=_log_event(repo)["id"], next_attempt_at=due, enqueue=False,
+    )
+    now = datetime.now(UTC)
+    with repo._transaction() as connection:
+        connection.execute("DELETE FROM schema_migrations WHERE version > ?", (version,))
+        apply_pending_migrations(connection, applied_at=now.isoformat())
+
+    claimed = repo.claim_due_webhook_deliveries(
+        now=now.isoformat(), lease_expires_at=(now + timedelta(seconds=60)).isoformat(),
+    )
+    assert [row["id"] for row in claimed] == [normal["id"]]
+    assert repo.get_webhook_delivery(manual["id"]) == {**manual, "next_attempt_at": None}
+
+
+def test_postgres_upgrade_cancels_only_the_manual_retry_lease(postgres_repository):
+    def upgrade(connection):
+        connection.execute("DELETE FROM schema_migrations WHERE version > 19")
+        apply_pending_migrations(connection, applied_at=datetime.now(UTC).isoformat())
+
+    check_manual_retry_upgrade(postgres_repository, upgrade)
+
+
+@pytest.fixture
+def before_webhook_index(postgres_repository):
+    with postgres_repository._transaction() as connection:
+        connection.execute("DROP INDEX IF EXISTS idx_webhook_deliveries_ready")
+        connection.execute("DELETE FROM schema_migrations WHERE version >= 19")
+    return postgres_repository
+
+
+def _try_migration_lock(connection):
+    return connection.execute("SELECT pg_try_advisory_xact_lock(%s)", (MIGRATION_ADVISORY_LOCK_KEY,)).fetchone()[0]
+
+
+def test_postgres_migration_lock_covers_commit(before_webhook_index):
+    import psycopg
+
+    repo = before_webhook_index
+    with psycopg.connect(repo.database_url) as peer:
+        with repo._transaction() as connection:
+            applied = apply_pending_migrations(connection, applied_at=datetime.now(UTC).isoformat())
+            assert applied[0] == 19
+            # Another replica still sees the old version until the transaction commits.
+            assert peer.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (18,)
+            assert not _try_migration_lock(peer)
+        assert _try_migration_lock(peer)
+        (version,) = peer.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+        assert version == EXPECTED_POSTGRES_SCHEMA_VERSION
+
+
+def test_postgres_migration_timeout_releases_lock_on_rollback(before_webhook_index):
+    import psycopg
+
+    repo = before_webhook_index
+    with psycopg.connect(repo.database_url) as writer:
+        writer.execute("LOCK TABLE webhook_deliveries IN ROW EXCLUSIVE MODE")
+        with pytest.raises(psycopg.errors.LockNotAvailable), repo._transaction() as connection:
+            connection.execute("SET LOCAL lock_timeout = '100ms'")
+            apply_pending_migrations(connection, applied_at=datetime.now(UTC).isoformat())
+        # A pooled session may stay open after rollback. It must not block the next migration.
+        assert _try_migration_lock(writer)
+        assert repo.read_applied_schema_version() == 18
+    with closing(ProjectRepository(repo.database_url)) as restarted:
+        assert restarted.read_applied_schema_version() == EXPECTED_POSTGRES_SCHEMA_VERSION
+
+
+def test_postgres_webhook_queue_index_on_upgrade(before_webhook_index):
+    postgres_database = before_webhook_index.database_url
+    with closing(ProjectRepository(postgres_database)) as repo, repo._transaction() as connection:
+        index = connection.execute(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() "
+            "AND tablename = 'webhook_deliveries' AND indexname = 'idx_webhook_deliveries_ready'"
+        ).fetchone()
+        assert index is not None
+        assert "(next_attempt_at, id) WHERE" in index["indexdef"]
+        assert "pending" in index["indexdef"] and "retrying" in index["indexdef"]
+
+
+@pytest.mark.parametrize("outbox_repository", [1], indirect=True)
+def test_postgres_webhook_claim_skips_locked_delivery(outbox_repository):
+    import psycopg
+
+    repo = outbox_repository
+    subscription = _create_subscription(repo)
+    _log_event(repo)
+    _log_event(repo)
+    rows = sorted(_deliveries(repo, subscription["id"]), key=lambda row: (row["next_attempt_at"], row["id"]))
+    now = datetime.now(UTC)
+
+    def claim():
+        return repo.claim_due_webhook_deliveries(
+            now=now.isoformat(), lease_expires_at=(now + timedelta(seconds=60)).isoformat(), limit=1,
+        )
+
+    with psycopg.connect(repo.database_url) as editor:
+        editor.execute("SELECT id FROM webhook_deliveries WHERE id = %s FOR UPDATE", (rows[0]["id"],))
+        with repo.audited_write() as connection:
+            connection.execute("SET LOCAL lock_timeout = '1s'")
+            (available,) = claim()
+            assert available["id"] == rows[1]["id"]
+    (released,) = claim()
+    assert released["id"] == rows[0]["id"]
+
+
+@pytest.mark.parametrize("outbox_repository", [1], indirect=True)
+def test_postgres_webhook_lease_per_attempt(outbox_repository):
+    check_webhook_lease_per_attempt(outbox_repository)
+
+
+@pytest.mark.parametrize("outbox_repository", [1], indirect=True)
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_postgres_webhook_batch_handoff(outbox_repository, shutdown):
+    check_webhook_batch_handoff(outbox_repository, shutdown)
+
+
+@pytest.mark.parametrize("outbox_repository", [1], indirect=True)
+@pytest.mark.parametrize("code", [202, 410, 503])
+def test_postgres_slow_webhook_body(outbox_repository, code):
+    check_slow_webhook_body(outbox_repository, code)
+
+
+@pytest.mark.parametrize("outbox_repository", [1], indirect=True)
+@pytest.mark.parametrize(("code", "compressed"), [(202, False), (410, False), (503, True)])
+def test_postgres_trickling_webhook_body(outbox_repository, monkeypatch, code, compressed):
+    check_trickling_webhook_body(outbox_repository, monkeypatch, code, compressed)
+
+
+def test_postgres_binary_webhook_response(postgres_repository):
+    check_binary_webhook_response(postgres_repository)
+
+
+def test_postgres_webhook_history_order(postgres_repository):
+    check_webhook_history_order(postgres_repository)
+
+
+def test_postgres_webhook_queue_age_without_timezone(postgres_repository):
+    check_webhook_queue_age_without_timezone(postgres_repository)
+
+
+@pytest.mark.parametrize("outbox_repository", [2], indirect=True)
+@pytest.mark.parametrize("status", ["delivered", "failed", "edit"])
+def test_postgres_subscription_timestamps(outbox_repository, monkeypatch, status):
+    check_subscription_timestamps(outbox_repository, monkeypatch, status)
+
+
+@pytest.mark.parametrize("outbox_repository", [1], indirect=True)
+def test_postgres_audit_and_outbox_share_the_only_connection(outbox_repository) -> None:
+    repo = outbox_repository
+    first = _log_event(repo, action="workspace_imported")
+    match = _create_subscription(repo, event_filter=["workspace_imported"])
+    other = _create_subscription(repo, event_filter=["project_updated"])
+    second = _log_event(repo, action="workspace_imported")
+
+    assert [row["id"] for row in repo.list_audit_entries()["entries"]] == [second["id"], first["id"]]
+    assert _deliveries(repo, other["id"]) == []
+    (delivery,) = _deliveries(repo, match["id"])
+    assert (delivery["event_id"], delivery["status"]) == (second["id"], "pending")
+    with repo.read_snapshot():
+        matches = repo.list_matching_webhook_subscriptions(event_type="workspace_imported")
+        assert [row["id"] for row in matches] == [match["id"]]
+
+
+def _wait_for_blocked_writer(editor, pending):
+    # Release the first transaction only when PostgreSQL reports the second is waiting on it.
+    deadline = time.monotonic() + 5
+    while not editor.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+        "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+    ).fetchone()[0]:
+        assert not pending.done(), "The write did not wait for the pending transaction"
+        assert time.monotonic() < deadline, "No lock contention observed"
+        time.sleep(0.01)
+
+
+@pytest.mark.parametrize("outbox_repository", [2], indirect=True)
+def test_postgres_deleting_subscription_during_delivery_outcome(outbox_repository):
+    import psycopg
+
+    repo = outbox_repository
+    subscription_id = _create_subscription(repo)["id"]
+    event = _log_event(repo)
+    (delivery,) = _deliveries(repo, subscription_id)
+    with ThreadPoolExecutor(max_workers=1) as worker, psycopg.connect(repo.database_url) as editor:
+        with editor.transaction():
+            # Deletion locks the subscription first, then cascades to its deliveries.
+            editor.execute("SELECT id FROM webhook_subscriptions WHERE id = %s FOR UPDATE", (subscription_id,))
+            pending = worker.submit(
+                repo.update_webhook_delivery, delivery["id"], subscription_id=subscription_id, status="delivered",
+            )
+            _wait_for_blocked_writer(editor, pending)
+            editor.execute("DELETE FROM webhook_subscriptions WHERE id = %s", (subscription_id,))
+        assert pending.result(timeout=5) is None
+
+    assert repo.get_webhook_delivery(delivery["id"]) is None
+    assert repo.get_audit_entry(event["id"]) == event
+
+
+@pytest.mark.parametrize("outbox_repository", [2], indirect=True)
+def test_postgres_deleting_a_subscription_keeps_audit_and_other_deliveries(outbox_repository) -> None:
+    import psycopg
+
+    repo = outbox_repository
+    retained = _create_subscription(repo)
+    removed = _create_subscription(repo)
+    with ThreadPoolExecutor(max_workers=1) as worker, psycopg.connect(repo.database_url) as editor:
+        with editor.transaction():
+            editor.execute("DELETE FROM webhook_subscriptions WHERE id = %s", (removed["id"],))
+            pending = worker.submit(_log_event, repo)
+            _wait_for_blocked_writer(editor, pending)
+        event = pending.result(timeout=5)
+
+    assert repo.get_audit_entry(event["id"]) == event
+    assert _deliveries(repo, removed["id"]) == []
+    (delivery,) = _deliveries(repo, retained["id"])
+    assert (delivery["event_id"], delivery["status"]) == (event["id"], "pending")
+
+
+@pytest.mark.parametrize("existing", [0, 1])
+def test_postgres_audit_page_reads_one_snapshot(postgres_repository, monkeypatch, existing) -> None:
+    check_audit_page_during_insert(postgres_repository, monkeypatch, existing)
+
+
+@pytest.mark.parametrize("scenario", WRITE_RESULTS)
+def test_postgres_write_result(postgres_database, monkeypatch, scenario):
+    with closing(ProjectRepository(postgres_database, pool_size=2)) as repo:
+        scenario(repo, monkeypatch)
+
+
+@pytest.mark.parametrize("scenario", KEY_WRITES)
+def test_postgres_key_write(postgres_database, monkeypatch, scenario):
+    with closing(ProjectRepository(postgres_database, pool_size=2)) as repo:
+        scenario(repo, monkeypatch)
+
+
+@pytest.mark.parametrize("action", AUDITED_WRITES)
+def test_postgres_audited_write_rolls_back_with_delivery(postgres_database, monkeypatch, action) -> None:
+    check_audited_write(postgres_database, monkeypatch, action)
+
+
+def test_postgres_nested_reads_use_the_same_snapshot(postgres_database):
+    check_nested_reads(postgres_database)
+
+
+@pytest.mark.parametrize("operation", ["update", "archive", "delete"])
+def test_postgres_audit_uses_last_committed_project(postgres_database, monkeypatch, operation):
+    import psycopg
+    from psycopg.types.json import Jsonb
+
+    from app.backend.tests.test_api_routes import _full_payload
+
+    monkeypatch.setenv("AB_DATABASE_URL", postgres_database)
+    monkeypatch.setenv("AB_API_TOKEN", "audit-test-writer")
+    monkeypatch.setenv("AB_DB_POOL_SIZE", "1")
+    monkeypatch.setenv("AB_ENV", "test")
+    monkeypatch.setenv("AB_SEED_DEMO_ON_STARTUP", "false")
+    get_settings.cache_clear()
+    try:
+        with (
+            closing(ProjectRepository(postgres_database)) as repo,
+            TestClient(create_app()) as client,
+            ThreadPoolExecutor(max_workers=1) as worker,
+            psycopg.connect(postgres_database) as editor,
+        ):
+            payload = _full_payload()
+            project_id = repo.create_project(payload)["id"]
+            path = f"/api/v1/projects/{project_id}"
+            with editor.transaction():
+                payload["project"]["project_name"] = "Committed by first writer"
+                editor.execute(
+                    "UPDATE projects SET project_name = %s, payload_json = %s WHERE id = %s",
+                    (payload["project"]["project_name"], Jsonb(payload), project_id),
+                )
+                payload["project"]["project_name"] = "Second writer"
+                method = {"update": "PUT", "archive": "POST", "delete": "DELETE"}[operation]
+                pending = worker.submit(
+                    client.request, method, path + ("/archive" if operation == "archive" else ""),
+                    headers={"Authorization": "Bearer audit-test-writer"},
+                    json=payload if operation == "update" else None,
+                )
+                _wait_for_blocked_writer(editor, pending)
+            response = pending.result(timeout=5)
+            assert response.status_code == 200, response.text
+            (event,) = repo.list_audit_entries(project_id=project_id, action=f"project.{operation}")["entries"]
+            if operation == "update":
+                assert event["payload_diff"]["project.project_name"] == ["Committed by first writer", "Second writer"]
+            else:
+                assert event["project_name"] == "Committed by first writer"
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("after_close", [False, True], ids=["worker", "after-error"])
+def test_postgres_independent_readers(postgres_repository, after_close) -> None:
+    check_independent_readers(postgres_repository, after_close=after_close)
+
+
+@pytest.mark.parametrize("scenario", WORKSPACE_READS)
+def test_postgres_workspace_read_snapshot(postgres_repository, monkeypatch, scenario) -> None:
+    scenario(postgres_repository, monkeypatch)
+
+
+@pytest.mark.parametrize("scenario", EXECUTION_READS)
+def test_postgres_execution_read_snapshot(postgres_repository, monkeypatch, scenario) -> None:
+    scenario(postgres_repository, monkeypatch)
+
+
+def test_postgres_snapshot_rolls_back_and_releases_the_only_connection(postgres_database) -> None:
+    import psycopg
+
+    with (
+        closing(ProjectRepository(postgres_database, pool_size=1)) as repo,
+        psycopg.connect(postgres_database, autocommit=True) as other,
+    ):
+        with other.transaction():
+            other.execute("LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE")
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                with repo.read_snapshot() as connection:
+                    connection.execute("SET LOCAL lock_timeout = '200ms'")
+                    backend_pid = connection.execute("SELECT pg_backend_pid()").fetchone()[0]
+                    repo.list_audit_entries()
+        state = other.execute(
+            "SELECT state, xact_start FROM pg_stat_activity WHERE pid = %s", (backend_pid,)
+        ).fetchone()
+        assert state == ("idle", None)
+        repo.log_audit_entry(action="project.update", actor="operator", request_id="after-lock", ip_address=None)
+        assert repo.list_audit_entries(limit=1)["entries"][0]["request_id"] == "after-lock"
+
+
+def test_postgres_write_probe_tracks_the_session_read_only_setting(postgres_database) -> None:
+    with closing(ProjectRepository(postgres_database, pool_size=1)) as repo:
+        with repo._transaction() as connection:
+            connection.execute("SET default_transaction_read_only = on")
+        with repo.diagnostics_snapshot() as summary:
+            assert summary["write_probe_ok"] is False
+            assert "read-only" in summary["write_probe_detail"]
+        with repo._transaction() as connection:
+            connection.execute("SET default_transaction_read_only = off")
+        assert repo.get_diagnostics_summary()["write_probe_ok"] is True
+
+
+def test_postgres_write_probe_detects_a_read_only_role_without_a_read_only_transaction(postgres_database) -> None:
+    with closing(ProjectRepository(postgres_database, pool_size=1)) as repo:
+        with repo._transaction() as connection:
+            connection.execute("SET ROLE pg_read_all_data")
+            assert connection.execute("SHOW transaction_read_only").fetchone()[0] == "off"
+        with repo.diagnostics_snapshot() as summary:
+            assert summary["write_probe_ok"] is False
+            assert "INSERT" in summary["write_probe_detail"]
+        with repo._transaction() as connection:
+            connection.execute("RESET ROLE")
+        assert repo.get_diagnostics_summary()["write_probe_ok"] is True
+
+
+def test_postgres_write_probe_respects_project_column_grants(postgres_database) -> None:
+    with closing(ProjectRepository(postgres_database, pool_size=1)) as repo:
+        # All grants are on this test's private projects table.
+        with repo._transaction() as connection:
+            connection.execute(
+                "GRANT INSERT(id, project_name, payload_json, payload_schema_version, created_at, updated_at) "
+                "ON projects TO pg_read_all_data"
+            )
+            connection.execute("GRANT UPDATE(payload_json) ON projects TO pg_read_all_data")
+            connection.execute("SET ROLE pg_read_all_data")
+        summary = repo.get_diagnostics_summary()
+        assert summary["write_probe_ok"] is False
+        assert "UPDATE" in summary["write_probe_detail"]
+
+        with repo._transaction() as connection:
+            connection.execute("RESET ROLE")
+            connection.execute(
+                "GRANT UPDATE(project_name, payload_schema_version, updated_at) ON projects TO pg_read_all_data"
+            )
+            connection.execute("SET ROLE pg_read_all_data")
+        assert repo.get_diagnostics_summary()["write_probe_ok"] is True
+
+
+def test_postgres_diagnostics_leave_unmeasured_disk_space_unknown(postgres_repository) -> None:
+    with postgres_repository.diagnostics_snapshot() as summary:
+        assert summary["db_size_bytes"] > 0
+        assert summary["disk_free_bytes"] is None
+
+
+def test_postgres_diagnostics_hide_write_probe_connection_details(postgres_repository) -> None:
+    # The probe runs before the read snapshot. Its detail also reaches readiness
+    # and read-only sessions, where even a credential-free location is private.
+    for url in (
+        "postgresql://example:fixture@database.invalid:5432/workspace",
+        "postgres://database.invalid/workspace?sslpassword=fixture",
+        "postgresql://database.invalid/workspace",
+    ):
+        summary = postgres_repository.get_diagnostics_summary(
+            write_probe=(False, f'Could not connect to "{url}" after timeout')
+        )
+        assert summary["write_probe_ok"] is False
+        assert summary["write_probe_detail"] == 'Could not connect to "***" after timeout'
+
+
+def test_postgres_readiness_hides_database_urls_in_driver_errors(postgres_database) -> None:
+    with closing(ProjectRepository(postgres_database, pool_size=1)) as repo:
+        # Make a real query fail with the fixture URL in PostgreSQL's error text.
+        # The view and setting last only for this connection.
+        with repo._transaction() as connection:
+            connection.execute("SET application_name = 'postgresql://example:fixture@database.invalid/workspace'")
+            connection.execute(
+                "CREATE TEMP VIEW project_revisions AS "
+                "SELECT 1 AS id WHERE current_setting('application_name')::integer = 1"
+            )
+        app = FastAPI()
+        app.include_router(create_system_router(get_settings(), repo, {}, datetime.now(UTC)))
+        with TestClient(app) as client:
+            response = client.get("/readyz")
+
+        assert response.status_code == 503
+        check = next(item for item in response.json()["checks"] if item["name"] == "postgres_storage")
+        assert check["ok"] is False
+        assert "Storage diagnostics failed" in check["detail"]
+        assert "example:fixture" not in response.text
+        assert "database.invalid" not in response.text
+
+
+def test_postgres_diagnostics_report_default_isolation_outside_the_read_snapshot(postgres_database) -> None:
+    with closing(ProjectRepository(postgres_database, pool_size=1)) as repo:
+        with repo._transaction() as connection:
+            connection.execute("SET default_transaction_isolation = 'serializable'")
+        with repo.diagnostics_snapshot() as summary:
+            assert summary["synchronous"] == "SERIALIZABLE"
+            assert summary["write_probe_ok"] is True
+            with repo.read_snapshot() as connection:
+                assert connection.execute("SHOW transaction_isolation").fetchone()[0] == "repeatable read"
+
+
+@pytest.mark.parametrize("scenario", API_READS)
+def test_postgres_api_read_snapshot(postgres_database, monkeypatch, scenario) -> None:
+    check_api_snapshot(postgres_database, monkeypatch, scenario)
+
+
+def test_postgres_audit_csv_includes_all_matching_events(monkeypatch) -> None:
+    with isolated_postgres() as url:
+        check_complete_audit_export(url, monkeypatch)
 
 
 def test_postgres_backend_slack_installation_upsert(postgres_repository) -> None:
@@ -1186,3 +1813,56 @@ def test_postgres_evidence_run_store_round_trips_an_append_only_artifact_set(
     assert store.create(run) is True
     assert store.create(run) is False
     assert store.get(run.run_id) == run
+
+
+def test_postgres_modelled_review_survives_restart(
+    postgres_database, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    writer, reader = uuid.uuid4().hex, uuid.uuid4().hex
+    monkeypatch.setenv("AB_ENV", "production")
+    monkeypatch.setenv("AB_DATABASE_URL", postgres_database)
+    monkeypatch.setenv("AB_ARTIFACT_ROOT", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("AB_API_TOKEN", writer)
+    monkeypatch.setenv("AB_READONLY_API_TOKEN", reader)
+    monkeypatch.setenv("AB_API_KEYS_ONLY", "false")
+    monkeypatch.setenv("AB_SEED_DEMO_ON_STARTUP", "false")
+    payload = {
+        "example": "synthetic-guardrails",
+        "unit": "assigned_users",
+        "csv_row": "2000,240,2000,270,10,40,100,110",
+    }
+    get_settings.cache_clear()
+    try:
+        with TestClient(create_app(), headers={"Authorization": f"Bearer {writer}"}) as client:
+            response = client.post("/api/v2/runs", json=payload)
+            assert response.status_code == 201, response.text
+            parent = response.json()
+            path = f"/api/v2/runs/{parent['run_id']}"
+            request = {"verdict": "hold", "rationale": "Review the refund breach.", "idempotency_key": uuid.uuid4().hex}
+            decision = client.post(f"{path}/decisions", json=request)
+            assert decision.status_code == 201, decision.text
+            child = decision.json()
+
+        with TestClient(create_app(), headers={"Authorization": f"Bearer {reader}"}) as client:
+            assert client.post(f"{path}/decisions", json=request).status_code == 403
+            retry = client.post(
+                f"{path}/decisions", json=request, headers={"Authorization": f"Bearer {writer}"},
+            )
+            assert retry.status_code == 201, retry.text
+            assert retry.json() == child
+            reopened = client.get(path)
+            assert reopened.status_code == 200, reopened.text
+            assert reopened.json()["decisions"][0]["state"] == "proposed"
+            download = client.get(f"/api/v2/runs/{child['run_id']}:review")
+            assert download.status_code == 200, download.content[:200]
+    finally:
+        get_settings.cache_clear()
+
+    recipient = tmp_path / "recipient"
+    with ZipFile(BytesIO(download.content)) as archive:
+        assert set(archive.namelist()) == {"analysis.tmk", "decision.tmk", "review.md"}
+        archive.extractall(recipient)
+    assert verify_review_handoff(recipient) == {
+        "analysis_bundle_id": parent["bundle"]["bundle_id"],
+        "decision_bundle_id": child["bundle"]["bundle_id"],
+    }

@@ -1427,6 +1427,7 @@
       "analysisCompletedSnapshotFailed": "اكتمل التحليل، لكن تعذّر حفظ بيانات لقطة المشروع الوصفية."
     },
     "errors": {
+      "invalidDraftEncoding": "اختر ملف مسودة محفوظًا بترميز UTF-8. لم تتغير المسودة الحالية.",
       "unexpectedDraftImport": "خطأ غير متوقع في استيراد المسودة"
     }
   },
@@ -1506,53 +1507,59 @@
     "actions": {
       "create": "إنشاء خطاف على الويب",
       "save": "حفظ خطاف الويب",
-      "saving": "توفير...",
-      "close": "يغلق",
-      "test": "امتحان",
+      "saving": "جارٍ الحفظ…",
+      "close": "إغلاق",
+      "test": "اختبار",
       "deliveries": "التسليم",
-      "delete": "يمسح"
+      "refreshList": "تحديث قائمة Webhook",
+      "delete": "حذف"
     },
     "status": {
       "created": "تم إنشاء اشتراك Webhook.",
       "deleted": "تم حذف اشتراك Webhook.",
       "loadFailed": "اشتراكات Webhook غير متاحة.",
       "createFailed": "فشل إنشاء الرد التلقائي على الويب.",
-      "testSuccess": "انتهى اختبار التسليم بـ HTTP {{code}}.",
+      "invalidFilter": "أدخل اسم حدث أو اترك الحقل فارغًا لتلقّي جميع الأحداث.",
+      "testSuccess": "تم تسليم حدث الاختبار.",
+      "testPending": "حدث الاختبار بانتظار التسليم.",
+      "testRetrying": "سيعيد الخادم محاولة تسليم حدث الاختبار.",
+      "testUnconfirmed": "تحقّق من سجل التسليم قبل إرسال اختبار آخر.",
       "testFailed": "فشل اختبار Webhook.",
       "deliveriesFailed": "سجل تسليم الرد التلقائي على الويب غير متاح.",
+      "unconfirmed": "لم يؤكد الخادم التغيير. تحقّق من قائمة Webhook قبل إعادة المحاولة.",
       "deleteFailed": "فشل حذف Webhook."
     },
     "fields": {
-      "name": "اسم",
-      "targetUrl": "الهدف URL",
+      "name": "الاسم",
+      "targetUrl": "عنوان URL للوجهة",
       "secret": "سر",
-      "format": "شكل",
-      "scope": "نِطَاق",
-      "apiKeyId": "معرف المفتاح API",
-      "eventFilter": "مرشح الحدث"
+      "format": "التنسيق",
+      "scope": "النطاق",
+      "apiKeyId": "معرّف مفتاح API",
+      "eventFilter": "عامل تصفية الأحداث"
     },
     "placeholders": {
       "name": "تنبيهات الشركاء",
       "targetUrl": "https://example.com/webhook",
       "secret": "سر التوقيع المشترك",
       "apiKeyId": "قم بلصق معرف مفتاح API الموجود",
-      "eventFilter": "api_key_created، project.archive"
+      "eventFilter": "api_key_created, project.archive"
     },
     "formats": {
-      "generic": "نوعي",
-      "slack": "الركود"
+      "generic": "تنسيق JSON عام",
+      "slack": "Slack"
     },
     "scopes": {
-      "global": "عالمي",
+      "global": "عام",
       "apiKey": "مفتاح API"
     },
     "labels": {
       "enabled": "ممكّن",
-      "disabled": "عاجز",
-      "targetUrl": "الهدف URL",
+      "disabled": "معطّل",
+      "targetUrl": "عنوان URL للوجهة",
       "events": "الأحداث",
       "allEvents": "جميع الأحداث",
-      "apiKeyId": "معرف المفتاح API",
+      "apiKeyId": "معرّف مفتاح API",
       "lastDelivered": "آخر تسليم",
       "lastError": "الخطأ الأخير",
       "never": "أبداً"
@@ -1566,9 +1573,15 @@
       "description": "محاولات التسليم الأخيرة لهذا الاشتراك.",
       "loading": "جارٍ تحميل عمليات التسليم...",
       "empty": "لم يتم تسجيل أي تسليمات حتى الآن.",
+      "status": {
+        "pending": "بانتظار التسليم",
+        "delivered": "تم التسليم",
+        "failed": "فشل التسليم",
+        "retrying": "إعادة المحاولة مجدولة"
+      },
       "labels": {
         "responseCode": "رمز الاستجابة",
-        "attempts": "محاولات",
+        "attempts": "عدد المحاولات",
         "lastAttempt": "المحاولة الأخيرة",
         "error": "خطأ"
       }
@@ -1633,6 +1646,34 @@
       "disabled": "تم تعطيل وصول المشرف"
     },
     "workspaceBackup": {
+      "tooLarge": "تتجاوز النسخة الاحتياطية حدّ حجم الاستيراد. احتفظ بالملف دون تعديل وتواصل مع المسؤول.",
+      "tooLargeWithLimit": "تتجاوز النسخة الاحتياطية حدّ حجم الاستيراد ({{limit}} بايت). احتفظ بالملف دون تعديل وتواصل مع المسؤول.",
+      "invalidExportEncoding": "أعاد الخادم نسخة احتياطية بترميز UTF-8 غير صالح. لم يتم تنزيل أي ملف.",
+      "invalidExport": "أعاد الخادم نسخة احتياطية غير صالحة. لم يتم تنزيل أي ملف.",
+      "incompatibleExport": "لا يتوافق أحد المشاريع أو سجلّه مع تنسيق النسخة الاحتياطية. احتفظ بنسخة من قاعدة البيانات الأصلية.",
+      "missingProjectAnalysis": "التحليل الأخير للمشروع غير موجود أو يخص مشروعًا آخر. لم تُنشأ نسخة احتياطية.",
+      "missingExportAnalysis": "يشير سجل التصدير إلى تحليل غير موجود أو يخص مشروعًا آخر. لم تُنشأ نسخة احتياطية.",
+      "invalidImportEncoding": "ترميز UTF-8 للنسخة الاحتياطية غير صالح. اختر ملفًا آخر من الملفات المُصدّرة.",
+      "invalidJson": "يحتوي ملف النسخة الاحتياطية على بيانات JSON غير صالحة. لم يتم استيراد أي بيانات.",
+      "invalidFormat": "لا يتطابق تنسيق الملف مع تنسيق النسخة الاحتياطية. اختر ملف JSON الذي صدّرته من مساحة العمل.",
+      "invalidProjectVersion": "رقم إصدار أحد المشاريع خارج النطاق الذي تدعمه قاعدة البيانات هذه. اختر نسخة احتياطية أخرى.",
+      "unsupportedSchema": "لا يدعم هذا الخادم إصدار النسخة الاحتياطية. تحقّق من توافق إصدارات التطبيق.",
+      "missingIntegrity": "تفتقر النسخة الاحتياطية إلى بيانات ضرورية للتحقّق من سلامتها. اختر ملف التصدير الأصلي.",
+      "integrityMismatch": "لم تجتز النسخة الاحتياطية فحص السلامة. اختر ملف التصدير الأصلي دون تعديل.",
+      "signatureRequired": "يتطلب هذا الخادم نسخة احتياطية موقّعة. اختر ملف تصدير موقّعًا.",
+      "signatureMismatch": "توقيع النسخة الاحتياطية غير مطابق. تحقّق من الملف الأصلي وإعدادات التوقيع على كلا الخادمين.",
+      "signatureUnavailable": "لم يُضبط هذا الخادم للتحقّق من التوقيعات. تواصل مع المسؤول.",
+      "duplicateRecords": "تحتوي النسخة الاحتياطية على معرّفات سجلات مكرّرة. اختر نسخة احتياطية أخرى.",
+      "invalidLinks": "الروابط بين المشاريع وسجلّاتها غير صالحة. اختر نسخة احتياطية أخرى.",
+      "exported": "اكتمل تصدير نسخة احتياطية لمساحة العمل. {{projects}}.",
+      "exportedSigned": "اكتمل تصدير نسخة احتياطية موقّعة لمساحة العمل. {{projects}}.",
+      "imported": "تم التحقق من النسخة الاحتياطية (إصدار المخطط \u2066v{{schema}}\u2069، المجموع الاختباري \u2066{{checksum}}…\u2069). اكتمل الاستيراد. {{projects}}، {{analysisRuns}}، {{exportEvents}}، {{revisions}}.",
+      "importedSigned": "تم التحقق من توقيع النسخة الاحتياطية (إصدار المخطط \u2066v{{schema}}\u2069، المجموع الاختباري \u2066{{checksum}}…\u2069). اكتمل الاستيراد. {{projects}}، {{analysisRuns}}، {{exportEvents}}، {{revisions}}.",
+      "revisionsUnavailable": "عدد المراجعات غير متاح",
+      "projects": "عدد المشاريع {{total}}",
+      "analysisRuns": "عدد التحليلات {{total}}",
+      "exportEvents": "عدد عمليات التصدير {{total}}",
+      "revisions": "عدد المراجعات {{total}}",
       "paused": "توقّف الاستيراد مؤقتًا.",
       "resume": "متابعة الاستيراد",
       "cancel": "إلغاء الاستيراد",
@@ -1640,7 +1681,7 @@
       "importUnconfirmed": "تعذّر تأكيد الاستيراد. راجع مشاريعك قبل إعادة المحاولة لتجنّب التكرار.",
       "accessChanged": "توقّف استيراد مساحة العمل. تحقّق من صلاحية الكتابة واختر الملف مرة أخرى.",
       "title": "النسخ الاحتياطي لمساحة العمل",
-      "systemDescription": "قم بتصدير أو استيراد مساحة عمل SQLite الكاملة، بما في ذلك المشاريع المحفوظة والتاريخ والصادرات والمراجعات.",
+      "systemDescription": "صدّر مساحة العمل أو استوردها مع المشاريع المحفوظة وسجلّها وعمليات التصدير والمراجعات.",
       "projectsDescription": "احفظ مساحة عملك بالكامل في ملف، أو استعدها من نسخة احتياطية.",
       "exporting": "جارٍ التصدير...",
       "export": "تصدير مساحة العمل JSON",
@@ -1666,10 +1707,12 @@
         "storage": "تخزين",
         "latestProjectUpdate": "آخر تحديث للمشروع",
         "sqlitePath": "مسار SQLite",
-        "sqliteParent": "SQLite الوالد",
+        "sqliteParent": "مجلد قاعدة SQLite",
+        "postgresUrl": "عنوان URL لقاعدة PostgreSQL",
+        "postgresHost": "خادم PostgreSQL",
         "storageFootprint": "بصمة التخزين",
         "sqliteMode": "وضع SQLite",
-        "sqliteWriteProbe": "SQLite مسبار الكتابة",
+        "writeProbe": "اختبار الكتابة في {{database}}",
         "workspaceBackups": "النسخ الاحتياطية لمساحة العمل",
         "frontendDist": "منطقة الواجهة الأمامية",
         "timingHeaders": "رؤوس التوقيت",
@@ -1683,12 +1726,14 @@
         "bodyLimits": "حدود الجسم"
       },
       "values": {
-        "db": "ديسيبل",
-        "freeDisk": "قرص مجاني",
+        "db": "قاعدة البيانات",
+        "freeDisk": "المساحة المتاحة على القرص",
+        "schemaVersion": "إصدار المخطط {{version}}",
+        "isolationLevel": "مستوى العزل الافتراضي",
         "userVersion": "user_version",
-        "busyTimeout": "مهلة مشغولة",
-        "pass": "يمر",
-        "fail": "يفشل",
+        "busyTimeout": "مهلة انتظار رفع القفل",
+        "pass": "ناجح",
+        "fail": "فاشل",
         "hmacSigned": "وقع HMAC",
         "checksumOnly": "المجموع الاختباري فقط",
         "enabled": "ممكّن",
@@ -1697,8 +1742,8 @@
         "missing": "مفتقد",
         "timeout": "نفذ الوقت",
         "attempts": "محاولات",
-        "requests": "طلبات",
-        "ok": "نعم",
+        "requests": "عدد الطلبات {{total}}",
+        "ok": "الناجحة",
         "none": "لا أحد",
         "authRejects": "المصادقة ترفض",
         "bodyRejects": "يرفض الجسم",
@@ -1721,7 +1766,7 @@
       "savedCount": "محفوظة ({{count}})",
       "withSnapshotsCount": "مع لقطات ({{count}})",
       "draftChanged": "تم تغيير المسودة",
-      "sqliteWritable": "SQLite قابل للكتابة",
+      "writable": "الكتابة متاحة في {{database}}",
       "readOnlyApi": "للقراءة فقط API",
       "snapshotCoverage": "{{ready}} جاهز | {{withoutSavedAnalysis}} بدون تحليل محفوظ",
       "exportCoverage": "مشاريع سبق تصديرها ({{count}})",
@@ -1743,11 +1788,11 @@
     },
     "auditLog": {
       "title": "سجل التدقيق",
-      "description": "نشاط الكتابة الأخير عبر مساحة العمل، مع التصفية الاختيارية حسب المشروع المحفوظ.",
-      "refreshing": "منعش...",
+      "description": "آخر التغييرات في مساحة العمل. اختر مشروعًا لعرض أحداثه فقط.",
+      "refreshing": "جارٍ التحديث…",
       "refresh": "تحديث سجل التدقيق",
-      "export": "تدقيق التصدير CSV",
-      "projectFilter": "مرشح المشروع",
+      "export": "تصدير السجل بصيغة CSV",
+      "projectFilter": "تصفية حسب المشروع",
       "allProjects": "جميع المشاريع",
       "unavailable": "سجل التدقيق غير متاح.",
       "loading": "جارٍ تحميل سجل التدقيق...",
@@ -1756,10 +1801,10 @@
       "unknownActor": "مجهول",
       "noEntries": "لم يتم تسجيل إدخالات التدقيق حتى الآن.",
       "columns": {
-        "time": "وقت",
-        "action": "فعل",
-        "project": "مشروع",
-        "actor": "ممثل"
+        "time": "الوقت",
+        "action": "الإجراء",
+        "project": "المشروع",
+        "actor": "منفّذ الإجراء"
       }
     },
     "activeProject": {
@@ -1879,8 +1924,8 @@
     },
     "status": {
       "readOnlyMode": "يتم تشغيل الواجهة الخلفية في وضع القراءة فقط.",
-      "auditExported": "تم تصدير سجل التدقيق كـ CSV.",
-      "auditExportFailed": "فشل تصدير التدقيق.",
+      "auditExported": "تم تصدير سجل التدقيق بصيغة CSV.",
+      "auditExportFailed": "تعذّر تصدير سجل التدقيق.",
       "returnedToCurrentResults": "تم العودة إلى نتائج التحليل الحالية في الذاكرة.",
       "closedSnapshotPreview": "تم إغلاق معاينة اللقطة المحفوظة.",
       "openedSnapshotFromHistory": "تم فتح لقطة تحليلية محفوظة من سجل المشروع.",
@@ -1909,7 +1954,8 @@
       "unknownWorkspace": "مساحة العمل",
       "notConfigured": "حدِّد معرّف عميل Slack وسر العميل وسر التوقيع قبل التثبيت.",
       "readyToInstall": "جاهز للتثبيت في مساحة عمل Slack.",
-      "statusUnavailable": "حالة Slack غير متوفرة."
+      "statusUnavailable": "حالة Slack غير متوفرة.",
+      "sessionRequired": "للتحقق من حالة Slack، أدخل رمز جلسة API بصلاحية القراءة أو الكتابة في علامة التبويب «نظام»."
     }
   },
   "livePreview": {
@@ -1961,10 +2007,13 @@
       "revoking": "جارٍ الإلغاء...",
       "delete": "حذف",
       "deleting": "جارٍ الحذف...",
+      "refreshList": "تحديث قائمة المفاتيح",
       "copyKey": "نسخ المفتاح"
     },
     "status": {
       "loadFailed": "قائمة مفاتيح API غير متاحة.",
+      "unconfirmed": "تعذّر تأكيد التغيير. راجع قائمة المفاتيح قبل المحاولة مرة أخرى.",
+      "lostSecret": "إذا ظهر المفتاح الجديد في القائمة، فألغِه قبل إنشاء بديل له. لا يمكن استعادة سرّه.",
       "createFailed": "فشل إنشاء مفتاح API.",
       "revokeFailed": "فشل إلغاء مفتاح API.",
       "deleteFailed": "فشل حذف مفتاح API.",

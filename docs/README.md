@@ -7,6 +7,7 @@ published legacy product with the experimental Trialmark prerelease.
 
 Trialmark is the active evidence-layer work. This prerelease has no backward compatibility guarantee.
 
+- [Review a modelled experiment and verify its ZIP](../README.md#review-a-modelled-experiment)
 - [Target architecture](architecture/TRIALMARK_ARCHITECTURE.md)
 - [Modular-monolith ADR](adr/0003-evidenceos-modular-monolith.md)
 - [Bundle and integrity ADR](adr/0004-abx-container-and-integrity.md)

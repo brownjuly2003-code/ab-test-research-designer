@@ -33,21 +33,22 @@ def create_keys_router(
         dependencies=[Depends(require_admin_auth)],
     )
     def create_api_key(request: Request, payload: ApiKeyCreateRequest) -> ApiKeyCreateResponse:
-        api_key = repository.create_api_key(
-            name=payload.name,
-            scope=payload.scope,
-            role=payload.role,
-            rate_limit_requests=payload.rate_limit_requests,
-            rate_limit_window_seconds=payload.rate_limit_window_seconds,
-        )
-        repository.log_audit_entry(
-            action="api_key_created",
-            key_id=api_key["id"],
-            actor="admin_token",
-            request_id=getattr(request.state, "request_id", None),
-            ip_address=_request_ip(request),
-        )
-        return ApiKeyCreateResponse.model_validate(api_key)
+        with repository.audited_write():
+            api_key = repository.create_api_key(
+                name=payload.name,
+                scope=payload.scope,
+                role=payload.role,
+                rate_limit_requests=payload.rate_limit_requests,
+                rate_limit_window_seconds=payload.rate_limit_window_seconds,
+            )
+            repository.log_audit_entry(
+                action="api_key_created",
+                key_id=api_key["id"],
+                actor="admin_token",
+                request_id=getattr(request.state, "request_id", None),
+                ip_address=_request_ip(request),
+            )
+            return ApiKeyCreateResponse.model_validate(api_key)
 
     @router.get(
         "/api/v1/keys",
@@ -63,17 +64,18 @@ def create_keys_router(
         dependencies=[Depends(require_admin_auth)],
     )
     def revoke_api_key(request: Request, api_key_id: str) -> ApiKeyRecord:
-        api_key = repository.revoke_api_key(api_key_id)
-        if api_key is None:
-            raise HTTPException(status_code=404, detail="API key not found")
-        repository.log_audit_entry(
-            action="api_key_revoked",
-            key_id=api_key["id"],
-            actor="admin_token",
-            request_id=getattr(request.state, "request_id", None),
-            ip_address=_request_ip(request),
-        )
-        return ApiKeyRecord.model_validate(api_key)
+        with repository.audited_write():
+            api_key = repository.revoke_api_key(api_key_id)
+            if api_key is None:
+                raise HTTPException(status_code=404, detail="API key not found")
+            repository.log_audit_entry(
+                action="api_key_revoked",
+                key_id=api_key["id"],
+                actor="admin_token",
+                request_id=getattr(request.state, "request_id", None),
+                ip_address=_request_ip(request),
+            )
+            return ApiKeyRecord.model_validate(api_key)
 
     @router.delete(
         "/api/v1/keys/{api_key_id}",
@@ -81,16 +83,17 @@ def create_keys_router(
         dependencies=[Depends(require_admin_auth)],
     )
     def delete_api_key(request: Request, api_key_id: str) -> ApiKeyDeleteResponse:
-        deleted = repository.delete_api_key(api_key_id)
-        if deleted is None:
-            raise HTTPException(status_code=404, detail="API key not found")
-        repository.log_audit_entry(
-            action="api_key_deleted",
-            key_id=api_key_id,
-            actor="admin_token",
-            request_id=getattr(request.state, "request_id", None),
-            ip_address=_request_ip(request),
-        )
-        return ApiKeyDeleteResponse.model_validate(deleted)
+        with repository.audited_write():
+            deleted = repository.delete_api_key(api_key_id)
+            if deleted is None:
+                raise HTTPException(status_code=404, detail="API key not found")
+            repository.log_audit_entry(
+                action="api_key_deleted",
+                key_id=api_key_id,
+                actor="admin_token",
+                request_id=getattr(request.state, "request_id", None),
+                ip_address=_request_ip(request),
+            )
+            return ApiKeyDeleteResponse.model_validate(deleted)
 
     return router

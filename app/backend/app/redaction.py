@@ -21,6 +21,8 @@ _SENSITIVE_QUERY_RE = re.compile(r"(?i)(?<![\w-])(password|passwd|pwd|sslpasswor
 # Free-text fallback for arbitrary log lines. The greedy authority match ends at
 # the last `@`, including an unencoded `@` inside userinfo.
 _INLINE_CREDENTIALS_RE = re.compile(r"(?i)([a-zA-Z][a-zA-Z0-9+.\-]*://)[^\s/?#]*@")
+# A driver can quote the offending value. Leave closing quotes in the message.
+_POSTGRES_URL_RE = re.compile(r"""(?i)\bpostgres(?:ql)?://\S*[^\s'"]""")
 
 
 def redact_database_url(database_url: str) -> str:
@@ -62,3 +64,8 @@ def mask_inline_credentials(value: str) -> str:
     """Mask URL authority and libpq query credentials inside free text."""
     redacted = _SENSITIVE_QUERY_RE.sub(rf"\1={REDACTED}", value)
     return _INLINE_CREDENTIALS_RE.sub(rf"\1{REDACTED}@", redacted)
+
+
+def mask_storage_error(value: str) -> str:
+    """Readiness and read-only diagnostics must also hide the database location."""
+    return mask_inline_credentials(_POSTGRES_URL_RE.sub(REDACTED, value))

@@ -1,8 +1,10 @@
+import hmac
 import json
 import sqlite3
 import sys
 import uuid
-from contextlib import closing, contextmanager
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from app.backend.app.errors import ApiError
 from app.backend.app.repository import ProjectRepository
 from app.backend.app.repository import _projects as projects_module
-from app.backend.app.repository import _workspace as workspace_module
 from app.backend.app.schemas.api import WorkspaceBundle
 
 
@@ -126,7 +127,7 @@ def test_repository_backfills_legacy_analysis_snapshot_into_history() -> None:
     assert history["analysis_runs"][0]["summary"]["sample_size_per_variant"] == 100
 
 
-def test_legacy_analysis_backfill_preserves_default_run_across_restart(tmp_path) -> None:
+def test_legacy_analysis_backfill_preserves_default_run_across_restart(tmp_path: Path) -> None:
     database = str(tmp_path / "legacy.sqlite3")
     repository = ProjectRepository(database)
     project_id = repository.create_project({"project": {"project_name": "Legacy analysis"}})["id"]
@@ -428,7 +429,9 @@ def test_repository_normalizes_legacy_guardrail_metric_strings_for_workspace_exp
 
 
 @pytest.mark.parametrize("operation", ["create", "update"])
-def test_project_save_returns_its_own_revision(tmp_path, monkeypatch, operation):
+def test_project_save_returns_its_own_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
     path = str(tmp_path / "project-saves.sqlite3")
     repository = ProjectRepository(path)
     other_client = ProjectRepository(path)
@@ -439,7 +442,7 @@ def test_project_save_returns_its_own_revision(tmp_path, monkeypatch, operation)
     transaction = repository._backend._transaction
 
     @contextmanager
-    def save_again_after_commit():
+    def save_again_after_commit() -> Iterator[sqlite3.Connection]:
         with transaction() as connection:
             yield connection
         scoped.setattr(repository._backend, "_transaction", transaction)
@@ -460,16 +463,16 @@ def test_project_save_returns_its_own_revision(tmp_path, monkeypatch, operation)
     assert current["revision_count"] == response["revision_count"] + 1
 
 
-def test_record_analysis_returns_the_run_from_its_own_write(tmp_path, monkeypatch):
+def test_record_analysis_returns_the_run_from_its_own_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repository = ProjectRepository(str(tmp_path / "two-runs.sqlite3"))
     project = repository.create_project({"project": {"project_name": "Two runs"}})
     project_id = project["id"]
     backend = repository._backend
     transaction = backend._transaction
-    second_record = None
+    second_record: dict[str, object] | None = None
 
     @contextmanager
-    def write_second_run_after_commit():
+    def write_second_run_after_commit() -> Iterator[sqlite3.Connection]:
         nonlocal second_record
         with transaction() as connection:
             yield connection
@@ -483,11 +486,14 @@ def test_record_analysis_returns_the_run_from_its_own_write(tmp_path, monkeypatc
     history = repository.get_project_history(project_id)
     summaries = {run["id"]: run["analysis"]["report"]["executive_summary"] for run in history["analysis_runs"]}
     assert summaries[first_record["last_analysis_run_id"]] == "First"
+    assert second_record is not None
     assert summaries[second_record["last_analysis_run_id"]] == "Second"
 
 
 @pytest.mark.parametrize("operation", ["analysis", "export"])
-def test_archiving_before_a_history_write_leaves_no_event(tmp_path, monkeypatch, operation):
+def test_archiving_before_a_history_write_leaves_no_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
     path = str(tmp_path / "archive-before-write.sqlite3")
     repository = ProjectRepository(path)
     other_client = ProjectRepository(path)
@@ -495,16 +501,17 @@ def test_archiving_before_a_history_write_leaves_no_event(tmp_path, monkeypatch,
     transaction = repository._backend._transaction
 
     @contextmanager
-    def archive_before_first_write():
+    def archive_before_first_write() -> Iterator[SimpleNamespace]:
+        connection: sqlite3.Connection
         with transaction() as connection:
-            def execute(sql, *args):
+            def execute(sql: str, *args: tuple[str, ...]) -> sqlite3.Cursor:
                 if sql.lstrip().startswith(("INSERT", "UPDATE")) and not archived:
                     archived.append(other_client.archive_project(project_id))
                 return connection.execute(sql, *args)
 
             yield SimpleNamespace(execute=execute)
 
-    archived = []
+    archived: list[dict[str, object]] = []
     with monkeypatch.context() as scoped:
         scoped.setattr(repository._backend, "_transaction", archive_before_first_write)
         with pytest.raises(ApiError) as failure:
@@ -584,7 +591,9 @@ def test_repository_records_analysis_and_export_history() -> None:
     assert history["export_events"][0]["analysis_run_id"] is None
 
 
-def test_export_timestamp_follows_history_when_writes_commit_out_of_order(tmp_path, monkeypatch):
+def test_export_timestamp_follows_history_when_writes_commit_out_of_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path = str(tmp_path / "out-of-order-exports.sqlite3")
     repository = ProjectRepository(path)
     other_client = ProjectRepository(path)
@@ -596,7 +605,7 @@ def test_export_timestamp_follows_history_when_writes_commit_out_of_order(tmp_pa
     transaction = repository._backend._transaction
 
     @contextmanager
-    def commit_later_export_first():
+    def commit_later_export_first() -> Iterator[sqlite3.Connection]:
         other_client.record_export(project_id, "pdf", run_id)
         with transaction() as connection:
             yield connection
@@ -615,7 +624,7 @@ def test_export_timestamp_follows_history_when_writes_commit_out_of_order(tmp_pa
     assert repository.get_project(project_id)["last_exported_at"] == history[0]["created_at"]
 
 
-def test_export_timestamp_follows_newer_restored_history(tmp_path, monkeypatch):
+def test_export_timestamp_follows_newer_restored_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repository = ProjectRepository(str(tmp_path / "restored-exports.sqlite3"))
     earlier = datetime(2026, 1, 1, 12, tzinfo=UTC)
     later = earlier.replace(day=3).isoformat()
@@ -682,6 +691,26 @@ def test_repository_records_project_revisions_for_create_update_and_history() ->
     assert revisions["revisions"][0]["payload"]["project"]["project_name"] == "Checkout redesign v2"
     assert revisions["revisions"][1]["source"] == "create"
     assert revisions["revisions"][1]["payload"]["project"]["project_name"] == "Checkout redesign"
+
+
+@pytest.mark.parametrize("error_code", [sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_BUSY], ids=["invalid", "locked"])
+def test_repository_releases_database_after_failed_setup(tmp_path: Path, error_code: int) -> None:
+    db_path = tmp_path / "projects.sqlite3"
+    with ExitStack() as stack:
+        if error_code == sqlite3.SQLITE_BUSY:
+            writer = stack.enter_context(closing(sqlite3.connect(db_path)))
+            writer.execute("CREATE TABLE existing (id INTEGER PRIMARY KEY)")
+            writer.execute("BEGIN EXCLUSIVE")
+        else:
+            db_path.write_bytes(b"This file is not a SQLite database.")
+        original = db_path.read_bytes()
+        with pytest.raises(sqlite3.DatabaseError) as failure:
+            ProjectRepository(str(db_path), busy_timeout_ms=10)
+
+    # On Windows an open connection prevents recovery while the traceback is still alive.
+    preserved = db_path.rename(tmp_path / "preserved.sqlite3")
+    assert preserved.read_bytes() == original
+    assert failure.value.sqlite_errorcode == error_code
 
 
 def test_repository_reports_sqlite_runtime_and_schema_metadata() -> None:
@@ -1025,7 +1054,7 @@ def test_repository_rejects_unsigned_workspace_bundle_when_signing_is_required()
     assert exc_info.value.error_code == "workspace_signature_required"
 
 
-def test_repository_uses_constant_time_workspace_signature_comparison(monkeypatch) -> None:
+def test_repository_uses_constant_time_workspace_signature_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
     temp_dir = Path(__file__).resolve().parent / ".tmp"
     temp_dir.mkdir(exist_ok=True)
     source_db_path = temp_dir / f"{uuid.uuid4()}-source.sqlite3"
@@ -1049,13 +1078,13 @@ def test_repository_uses_constant_time_workspace_signature_comparison(monkeypatc
     bundle = source_repository.export_workspace()
 
     compare_digest_calls: list[tuple[str, str]] = []
-    original_compare_digest = workspace_module.hmac.compare_digest
+    original_compare_digest = hmac.compare_digest
 
     def tracking_compare_digest(expected: str, actual: str) -> bool:
         compare_digest_calls.append((expected, actual))
         return original_compare_digest(expected, actual)
 
-    monkeypatch.setattr(workspace_module.hmac, "compare_digest", tracking_compare_digest)
+    monkeypatch.setattr(hmac, "compare_digest", tracking_compare_digest)
 
     target_repository = ProjectRepository(
         str(target_db_path),

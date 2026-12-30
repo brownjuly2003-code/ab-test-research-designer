@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
@@ -103,7 +104,7 @@ def test_sql_store_factory_creates_explicit_schema_and_survives_restart(
     restarted_store = restarted_repository.create_evidence_job_store()
 
     assert restarted_store.get("job_sql_01") == _job()
-    with sqlite3.connect(database_path) as connection:
+    with closing(sqlite3.connect(database_path)) as connection:
         column_rows = connection.execute(
             "PRAGMA table_info(evidence_jobs)"
         ).fetchall()
@@ -189,7 +190,7 @@ def test_evidence_schema_v4_migrates_legacy_jobs_without_inventing_input(
         "budget_max_scan_rows",
         "budget_max_output_bytes",
     )
-    with sqlite3.connect(database_path) as connection, connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         for column in added_columns:
             connection.execute(f"ALTER TABLE evidence_jobs DROP COLUMN {column}")
         connection.execute(
@@ -263,7 +264,7 @@ def test_sql_store_rejects_partial_runnable_contract_rows(
     runnable = _runnable_job()
     assert store.create(runnable) is True
 
-    with sqlite3.connect(database_path) as connection, connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute(
             f"UPDATE evidence_jobs SET {column} = NULL WHERE job_id = ?",
             (runnable.job_id,),
@@ -428,7 +429,7 @@ def test_sql_store_rejects_invalid_revision_and_corrupt_rows(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="next revision"):
         store.compare_and_swap(_job(), expected_revision=0)
 
-    with sqlite3.connect(database_path) as connection, connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute(
             "UPDATE evidence_jobs SET lease_token = ? WHERE job_id = ?",
             ("orphaned-lease", "job_sql_01"),
@@ -480,7 +481,7 @@ def test_sql_store_rejects_a_partial_schema_with_a_current_ledger(
     repository = _repository(database_path)
     repository.create_evidence_job_store()
     repository.close()
-    with sqlite3.connect(database_path) as connection, connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute("DROP TABLE evidence_jobs")
         connection.execute(
             "CREATE TABLE evidence_jobs (job_id TEXT NOT NULL PRIMARY KEY)"
@@ -497,7 +498,7 @@ def test_sql_store_rejects_a_noncanonical_migration_ledger(tmp_path: Path) -> No
     repository = _repository(database_path)
     repository.create_evidence_job_store()
     repository.close()
-    with sqlite3.connect(database_path) as connection, connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute(
             "UPDATE evidence_schema_migrations SET name = 'unexpected' WHERE version = 1"
         )

@@ -225,6 +225,8 @@ def test_persisted_run_portfolio_detail_bundle_and_decision_routes(
             verification = verify_bundle(downloaded)
             assert verification["valid"] is True
             assert verification["bundle_id"] == portfolio["runs"][0]["bundle_id"]
+            for field in ("additional_checks", "coverage"):
+                assert detail["bundle"][field] == verification[field]
 
             decision_response = client.post(
                 f"/api/v2/runs/{parent.run_id}/decisions",
@@ -251,6 +253,26 @@ def test_persisted_run_portfolio_detail_bundle_and_decision_routes(
             assert client.get(f"/api/v2/runs/{parent.run_id}").json() == detail
     finally:
         get_settings.cache_clear()
+
+
+def test_workbench_inspects_archive_without_importing_or_trusting_edited_replay(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    fixture = Path(__file__).resolve().parents[3] / (
+        "conformance/abx/0.1/additional/replay-edited.tmk"
+    )
+    headers = {"Content-Type": "application/octet-stream"}
+    with TestClient(create_workbench_app(monkeypatch, tmp_path / "inspect.sqlite3")) as client:
+        response = client.post("/api/v2/runs:verify", content=fixture.read_bytes(), headers=headers)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["verdicts"]["integrity"] == "pass"
+        assert result["additional_checks"]["statistical_replay"]["status"] == "fail"
+        assert result["coverage"]["statistical_replay"]["in_scope"] == 1
+        assert "archive" not in result
+        malformed = client.post("/api/v2/runs:verify", content=b"not an archive", headers=headers)
+        assert malformed.status_code == 422
+        assert client.get("/api/v2/runs").json() == {"runs": []}
 
 
 def test_persisted_finding_actions_create_verified_append_only_child_runs(

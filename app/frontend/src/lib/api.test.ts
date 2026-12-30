@@ -29,6 +29,7 @@ import {
   setLlmSessionToken
 } from "./api";
 import { ApiConnectionError } from "./api/client";
+import { verifyRunBundle, verifyRunReview } from "./api/workbench";
 import { buildApiPayload, buildCalculationPayload, cloneInitialState } from "./experiment";
 
 function jsonResponse(payload: unknown, init?: ResponseInit): Response {
@@ -584,6 +585,14 @@ describe("frontend api wrapper", () => {
     );
   });
 
+  it("retains the workspace export error code alongside the server detail", async () => {
+    const code = "workspace_export_incompatible";
+    const detail = "Saved projects do not match the backup format.";
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ error_code: code, detail }, { status: 409 }));
+
+    await expect(exportWorkspaceJsonRequest()).rejects.toMatchObject({ status: 409, message: detail, code });
+  });
+
   it("validates the full workspace bundle before import", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(
       jsonResponse({
@@ -649,6 +658,31 @@ describe("frontend api wrapper", () => {
     });
   });
 
+  it("distinguishes a dropped archive upload from a rejected bundle", async () => {
+    const file = new File(["PK"], "review.tmk");
+    vi.mocked(fetch)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(jsonResponse({ detail: "Archive failed base ABX verification." }, { status: 422 }));
+
+    await expect(verifyRunBundle(file)).rejects.toBeInstanceOf(ApiConnectionError);
+    await expect(verifyRunBundle(file)).rejects.toMatchObject({
+      status: 422, message: "Archive failed base ABX verification."
+    });
+  });
+
+  it("retains the HTTP status when an archive upload returns a non-JSON error", async () => {
+    const file = new File(["PK"], "review.zip");
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("<h1>Unavailable</h1>", {
+      status: 503, headers: { "Retry-After": "15" }
+    }));
+    await expect(verifyRunReview(file)).rejects.toMatchObject({
+      status: 503, retryAfterSeconds: 15, message: "Unable to verify this review ZIP."
+    });
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/api/v2/runs:verify-review"), expect.objectContaining({
+      method: "POST", body: file, headers: expect.objectContaining({ "Content-Type": "application/octet-stream" })
+    }));
+  });
+
   it("falls back to backend error_code when string detail is absent", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(
       jsonResponse({ error_code: "workspace_integrity_checksum_mismatch" }, { status: 400 })
@@ -669,7 +703,7 @@ describe("frontend api wrapper", () => {
 
     const response = requestDiagnostics();
     await expect(response).rejects.toThrow("Too many requests. Retry after 17s.");
-    await expect(response).rejects.toMatchObject({ status: 429, retryAfterSeconds: 17 });
+    await expect(response).rejects.toMatchObject({ status: 429, retryAfterSeconds: 17, code: "rate_limited" });
   });
 
   it.each([429, 503])("respects the gateway's Retry-After even when the %i body is not JSON", async status => {
@@ -714,9 +748,11 @@ describe("frontend api wrapper", () => {
       )
     );
 
-    await expect(importWorkspaceRequest(buildWorkspaceBundle())).rejects.toThrow(
+    const response = importWorkspaceRequest(buildWorkspaceBundle());
+    await expect(response).rejects.toThrow(
       "Request body exceeds limit of 1024 bytes. Reduce the payload size or raise the backend limit."
     );
+    await expect(response).rejects.toMatchObject({ status: 413, code: "request_body_too_large" });
   });
 
   it("surfaces workspace validation errors before import", async () => {
